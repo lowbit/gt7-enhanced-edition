@@ -109,7 +109,6 @@ h3{font-weight:400;font-size:1.375rem;padding-bottom:.75rem;border-bottom:1px so
 .steps li{counter-increment:n;position:relative;padding:1rem 0 1rem 3rem;border-bottom:1px solid var(--line);color:#c4c4ca}.steps li:last-child{border:0}
 .steps li:before{content:counter(n);position:absolute;left:0;top:.62rem;font-weight:300;font-size:1.750rem;color:#fff}
 .steps b{font-weight:400;color:#fff}
-[data-open]:after{content:"Not confirmed with GT7 yet.";display:block;color:#e8a33a;font-size:1rem}
 #help .more{margin:3.500rem 0 1.250rem}
 details{background:var(--panel);border-radius:var(--rad);margin-bottom:.5rem}
 summary{list-style:none;cursor:pointer;padding:1rem 1.500rem;font-size:1.25rem;display:flex;justify-content:space-between;align-items:center}summary::-webkit-details-marker{display:none}
