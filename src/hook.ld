@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 ENTRY(launch_hook)
 SECTIONS {
  . = 0;

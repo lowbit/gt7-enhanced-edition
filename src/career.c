@@ -82,6 +82,94 @@ size_t gt7_records_bytes(const gt7_records *r)
     return n;
 }
 
+static uint64_t be(const uint8_t *p, unsigned bytes)
+{
+    uint64_t v = 0;
+    while (bytes--)
+        v = v << 8 | *p++;
+    return v;
+}
+
+/* Bodies start with a 46-byte header (magic, version, size, 32-byte id). The
+ * places were found in saves of version 01.710 (GARAGE 4, GMSTATS 13 and 14);
+ * the names are the game's own (garage entries; totalPlayTime_,
+ * totalEarnedCredits_, totalSpentCredits_, totalDrivingDistance_). */
+static int read_garage(const gt7_record *r, uint32_t *cars)
+{
+    static const uint8_t magic[] = {0xd0, 0x06, 0xb5, 0xd7}, entry[] = {0xd0, 0x06, 0xb5, 0xd8, 0x00, 0x0c};
+    if (r->size < 0x62 || memcmp(r->body, magic, 4) || gt7_record_version(r) != 4)
+        return 0;
+    uint32_t count = (uint32_t)be(r->body + 0x60, 2), found = 0;
+    size_t at = 0x62 + (size_t)count * 2;
+    if (at > r->size)
+        return 0;
+    for (uint32_t i = 1; i < count; i++)
+        if (be(r->body + 0x62 + i * 2, 2) <= be(r->body + 0x60 + i * 2, 2))
+            return 0;
+    for (; at + sizeof(entry) <= r->size; at++)
+        found += !memcmp(r->body + at, entry, sizeof(entry));
+    *cars = count;
+    return found == count;
+}
+
+void gt7_read_stats(const gt7_records *r, gt7_stats *out)
+{
+    memset(out, 0, sizeof(*out));
+    const gt7_record *garage = gt7_find(r, "GARAGE"), *stats = gt7_find(r, "GMSTATS");
+    if (garage)
+        out->has_garage = read_garage(garage, &out->cars);
+    if (!stats || stats->size < 0x62 || memcmp(stats->body, "GMST", 4) ||
+        (gt7_record_version(stats) != 13 && gt7_record_version(stats) != 14))
+        return;
+    out->play_seconds = be(stats->body + 0x2e, 8);
+    out->earned = be(stats->body + 0x36, 8);
+    out->spent = be(stats->body + 0x3e, 8);
+    out->driven_metres = be(stats->body + 0x5a, 8);
+    out->has_stats = out->play_seconds < 1000000000 && out->earned < 1000000000000 && out->spent < 1000000000000 &&
+                     out->driven_metres < 1000000000000;
+}
+
+int gt7_has_career(const gt7_records *r)
+{
+    gt7_stats s;
+    gt7_read_stats(r, &s);
+    return gt7_find(r, "GARAGE") && (!s.has_garage || s.cars || (s.has_stats && (s.play_seconds || s.earned)));
+}
+
+static uint64_t hash_bytes(uint64_t h, const void *data, size_t n)
+{
+    const uint8_t *p = data;
+    while (n--)
+        h = (h ^ *p++) * 0x100000001b3ull;
+    return h;
+}
+
+static uint64_t records_hash(const gt7_records *r, int all)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < r->count; i++)
+    {
+        const gt7_record *rec = &r->items[i];
+        if (!all && (!strcmp(rec->name, "DRIVERIV") || !strcmp(rec->name, "STYLEIV")))
+            continue;
+        h = hash_bytes(h, &rec->index, sizeof(rec->index));
+        h = hash_bytes(h, &rec->kind, sizeof(rec->kind));
+        h = hash_bytes(h, &rec->flag, sizeof(rec->flag));
+        h = hash_bytes(h, &rec->size, sizeof(rec->size));
+        h = hash_bytes(h, rec->name, sizeof(rec->name));
+        h = hash_bytes(h, rec->body, rec->size);
+    }
+    return h;
+}
+uint64_t gt7_content_hash(const gt7_records *r)
+{
+    return records_hash(r, 1);
+}
+uint64_t gt7_online_hash(const gt7_records *r)
+{
+    return records_hash(r, 0);
+}
+
 /* A record name: upper-case letters, digits and '_', then only NUL bytes. */
 static int read_name(const uint8_t *p, size_t n, char *out)
 {
@@ -109,12 +197,13 @@ int gt7_parse_offline(const uint8_t *data, size_t len, gt7_records *out, char *e
     {
         const uint8_t *h = data + off;
         gt7_record rec = {0};
-        rec.index = le64(h);
+        rec.index = le32(h);
+        rec.kind = le32(h + 4);
         rec.flag = le32(h + 8);
         rec.size = le32(h + 12);
         rec.stamp = le64(h + 16);
         rec.offset = off;
-        if (!rec.index && !rec.flag && !rec.size && !rec.stamp && !h[24])
+        if (!rec.index && !rec.kind && !rec.flag && !rec.size && !rec.stamp && !h[24])
             break;
         if (!read_name(h + 24, GT7_NAME_MAX, rec.name))
         {
@@ -176,6 +265,7 @@ size_t gt7_parse_memory(const uint8_t *data, size_t len, const gt7_records *patt
         off += GT7_MEMORY_HEADER + rec.size;
     }
     out->end = off;
+    out->cut = off + 4 <= len && le32(data + off) != 0;
     if (gt7_find(out, "GARAGE") || !pattern)
         return out->count;
 
@@ -209,6 +299,35 @@ static void append_name(char *list, size_t cap, const char *name)
 {
     size_t n = strlen(list);
     snprintf(list + n, cap - n, "%s%s", n ? ", " : "", name);
+}
+
+static int in(const char *const *names, size_t count, const char *name)
+{
+    while (count--)
+        if (!strcmp(names[count], name))
+            return 1;
+    return 0;
+}
+
+void gt7_missing(const gt7_records *online, const gt7_records *offline, char *out, size_t len)
+{
+    static const char *const needed[] = {"GARAGE", "PROGRESS", "QUEST", "GAMECTX", "GMSTATS", "EVTRECIV", "STGDBK"};
+    /* Not in a whole online save either (seen in the one of 1.71). */
+    static const char *const offline_only[] = {"DATALOGGER", "LRDTINV", "LRTTINV", "PPRECIV"};
+    const size_t n = sizeof(needed) / sizeof(needed[0]);
+    out[0] = 0;
+    for (size_t i = 0; i < n; i++)
+        if (!gt7_find(online, needed[i]))
+            append_name(out, len, needed[i]);
+    if (!offline || (!online->cut && !online->salvaged))
+        return;
+    for (size_t i = 0; i < offline->count; i++)
+    {
+        const gt7_record *r = &offline->items[i];
+        if (r->flag != GT7_EXTERNAL && !gt7_find(online, r->name) && !in(needed, n, r->name) &&
+            !in(offline_only, sizeof(offline_only) / sizeof(offline_only[0]), r->name))
+            append_name(out, len, r->name);
+    }
 }
 
 int gt7_merge(const gt7_records *online, const gt7_records *offline, uint8_t **out, size_t *outlen,
@@ -247,7 +366,8 @@ int gt7_merge(const gt7_records *online, const gt7_records *offline, uint8_t **o
             free(buf);
             return -1;
         }
-        put64(buf + at, r->index);
+        put32(buf + at, r->index);
+        put32(buf + at + 4, r->kind);
         put32(buf + at + 8, r->flag);
         put32(buf + at + 12, src->size);
         put64(buf + at + 16, r->stamp);
@@ -268,6 +388,8 @@ int gt7_merge(const gt7_records *online, const gt7_records *offline, uint8_t **o
             if (line->online_version > line->offline_version && line->offline_version >= 0)
                 append_name(rep->newer, sizeof(rep->newer), r->name);
         }
+        else if (r->flag != GT7_EXTERNAL)
+            append_name(rep->kept, sizeof(rep->kept), r->name);
     }
     for (size_t i = 0; i < online->count; i++)
     {

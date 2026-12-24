@@ -1,40 +1,38 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "config.h"
 #include <errno.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdint.h>
 #include <unistd.h>
 #include <pthread.h>
 #include "assets.h"
+#include "career_hook.h"
+#include "career_hook_blob.h"
+#include "event_hook.h"
 #include "live_bridge.h"
+
+_Static_assert(sizeof(patch_sources) / sizeof(patch_sources[0]) == PATCH_COUNT, "feature list");
 
 static pthread_mutex_t config_io_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* The country patch needs a code cave in executable padding. That padding
- * is shared with the payload's live-settings bootstrap, so the cave must
- * sit beyond the reserved bootstrap region. */
+/* The country patch needs a little code in the executable padding, which it
+ * shares with the live bridge's bootstrap and Offline Mode's code. The aspect
+ * ratio's two numbers sit after the event hook, in the padding behind GT7's
+ * read-only data. */
 enum
 {
     COUNTRY_CAVE = 0x430ea10,
-    ASPECT_CAVE = 0x430eaa0
+    ASPECT_CAVE = LIVE_IMAGE_BASE + EVENT_HOOK_RVA + EVENT_HOOK_SIZE
 };
 _Static_assert(COUNTRY_CAVE >= LIVE_IMAGE_BASE + LIVE_BOOT_RVA + LIVE_BOOT_RESERVED,
-               "country code cave overlaps the live-settings bootstrap region");
-_Static_assert(ASPECT_CAVE >= COUNTRY_CAVE + 56 && ASPECT_CAVE >= LIVE_IMAGE_BASE + LIVE_BOOT_RVA + LIVE_BOOT_RESERVED,
-               "aspect cave must clear the country cave and the live-settings bootstrap");
+               "country code cave overlaps the live bridge's bootstrap region");
+_Static_assert(ASPECT_CAVE + 8 <= LIVE_IMAGE_BASE + EVENT_HOOK_LIMIT, "aspect ratio cave fits");
+_Static_assert(ASPECT_CAVE + 8 <= LIVE_IMAGE_BASE + CAREER_DATA_RVA && CAREER_DATA_RVA + CAREER_DATA_SIZE <= EVENT_HOOK_LIMIT,
+               "career hook data fits behind it");
 
-/* Player-country table. Order MUST match the <select id="country"> options in
- * web/index.html. GT7's profile/flag dependency uses ISO alpha-3 identifiers;
- * the UI continues to display the corresponding alpha-2 labels. */
-static const char *const country_codes[COUNTRY_COUNT] = {
-    "AUS", "AUT", "BEL", "BRA", "CAN", "CHE", "CHL", "CHN", "CZE", "DEU", "DNK", "ESP", "FIN", "FRA", "GBR",
-    "GRC", "HKG", "HRV", "HUN", "IDN", "IRL", "ISR", "IND", "ITA", "JPN", "KOR", "MEX", "MYS", "NLD", "NOR",
-    "NZL", "PHL", "POL", "PRT", "ROU", "RUS", "SWE", "SGP", "SVK", "THA", "TUR", "TWN", "UKR", "USA", "ZAF", "ARG"};
-const char *country_code(int i)
-{
-    return (i >= 0 && i < COUNTRY_COUNT) ? country_codes[i] : "";
-}
 
 /* Video-output aspect-ratio overrides. GT7 keeps its design aspect as a
  * shared 16:9 float literal at RVA 0x04af7478 that feeds the camera
@@ -54,103 +52,123 @@ _Static_assert(sizeof(aspect_ratios) / sizeof(aspect_ratios[0]) == ASPECT_COUNT,
                "aspect ratio table size must match ASPECT_COUNT");
 static float aspect_value(int i) { return (float)aspect_ratios[i].w / (float)aspect_ratios[i].h; }
 
-Config defaults(void) { return (Config){1, 1, 1, 2, -1, 0, 0, 2, 2, 1, 0, 0, -1}; }
+/* A fresh install: Offline Mode, the clock fix and the way to skip the opening movie, started with the payload.
+ * Everything that changes the game's own display settings stays off. */
+Config defaults(void)
+{
+    return (Config){.mask = FEATURE_BIT(FEATURE_OFFLINE_MODE) | FEATURE_BIT(FEATURE_CLOCK_FIX) |
+                            FEATURE_BIT(FEATURE_OPENING_MOVIE_SKIP),
+                    .language = -1, .country = -1, .power = 2, .torque = 2, .temperature = 1,
+                    .autostart = 1, .aspect = -1, .career_check = 1};
+}
 int valid_config(const Config *c)
 {
     return c->mask <= (1U << PATCH_COUNT) - 1 &&
            c->preset >= 0 && c->preset <= 5 && c->units >= 0 && c->units <= 1 &&
-           c->language >= -1 && c->language <= 26 && c->country >= -1 && c->country < COUNTRY_COUNT &&
+           c->language >= -1 && c->language <= 26 && c->country >= -1 && c->country < (int)(sizeof(country_codes) / sizeof(country_codes[0])) &&
            c->speed >= 0 && c->speed <= 1 &&
            c->mass >= 0 && c->mass <= 1 && c->power >= 0 && c->power <= 2 &&
-           c->torque >= 0 && c->torque <= 2 && c->temperature >= 1 && c->temperature <= 2 && c->autostart >= 0 && c->autostart <= 1 && c->important_dismissed >= 0 && c->important_dismissed <= 1 && c->aspect >= -1 && c->aspect < ASPECT_COUNT;
+           c->torque >= 0 && c->torque <= 2 && c->temperature >= 1 && c->temperature <= 2 && c->autostart >= 0 && c->autostart <= 1 && c->important_dismissed >= 0 && c->important_dismissed <= 1 && c->aspect >= -1 && c->aspect < ASPECT_COUNT &&
+           c->career_check >= 0 && c->career_check <= 1;
 }
-int parse_config(const char *body, Config *c)
+/* The numeric settings: form keys and config.json keys are the same. */
+static const struct
 {
-    unsigned seen = 0;
-    char copy[512];
-    if (strlen(body) >= sizeof(copy))
-        return -1;
-    strcpy(copy, body);
-    memset(c, 0, sizeof(*c));
-    c->country = -1;
-    c->aspect = -1;
-    for (char *item = strtok(copy, "&"); item; item = strtok(NULL, "&"))
+    const char *key;
+    size_t offset;
+} settings[] = {
+    {"preset", offsetof(Config, preset)},
+    {"units", offsetof(Config, units)},
+    {"language", offsetof(Config, language)},
+    {"speed", offsetof(Config, speed)},
+    {"mass", offsetof(Config, mass)},
+    {"power", offsetof(Config, power)},
+    {"torque", offsetof(Config, torque)},
+    {"temperature", offsetof(Config, temperature)},
+    {"autostart", offsetof(Config, autostart)},
+    {"country", offsetof(Config, country)},
+    {"aspect", offsetof(Config, aspect)},
+    {"important", offsetof(Config, important_dismissed)},
+    {"career_check", offsetof(Config, career_check)},
+};
+enum
+{
+    SETTING_COUNT = sizeof(settings) / sizeof(settings[0])
+};
+static int *setting(Config *c, unsigned i) { return (int *)((char *)c + settings[i].offset); }
+
+/* Reads a comma-separated list of feature names. Names that do not exist are
+ * added to unknown, or refused when unknown is NULL. */
+static int read_features(char *list, unsigned *mask, char *unknown, size_t unknown_size)
+{
+    char *state = NULL;
+    *mask = 0;
+    for (char *name = strtok_r(list, " ,", &state); name; name = strtok_r(NULL, " ,", &state))
     {
-        char *eq = strchr(item, '=');
-        if (!eq)
+        unsigned i = 0;
+        while (i < PATCH_COUNT && strcmp(name, feature_source(i)))
+            i++;
+        if (i < PATCH_COUNT)
+            *mask |= FEATURE_BIT(i);
+        else if (!unknown)
             return -1;
-        *eq++ = 0;
-        if (!*eq)
-            return -1;
-        char *end;
-        long v = strtol(eq, &end, 10);
-        if (*end || v < -1 || v > (long)((1U << PATCH_COUNT) - 1U))
-            return -1;
-        const char *keys[] = {"mask", "preset", "units", "language", "speed", "mass", "power", "torque", "temperature", "autostart", "country", "aspect", "important"};
-        int k;
-        for (k = 0; k < 13; k++)
-            if (!strcmp(item, keys[k]))
-                break;
-        if (k == 13 || (seen & (1U << k)))
-            return -1;
-        seen |= 1U << k;
-        switch (k)
+        else
         {
-        case 0:
-            c->mask = (unsigned)v;
-            break;
-        case 1:
-            c->preset = (int)v;
-            break;
-        case 2:
-            c->units = (int)v;
-            break;
-        case 3:
-            c->language = (int)v;
-            break;
-        case 4:
-            c->speed = (int)v;
-            break;
-        case 5:
-            c->mass = (int)v;
-            break;
-        case 6:
-            c->power = (int)v;
-            break;
-        case 7:
-            c->torque = (int)v;
-            break;
-        case 8:
-            c->temperature = (int)v;
-            break;
-        case 9:
-            c->autostart = (int)v;
-            break;
-        case 10:
-            c->country = (int)v;
-            break;
-        case 11:
-            c->aspect = (int)v;
-            break;
-        case 12:
-            c->important_dismissed = (int)v;
-            break;
+            size_t used = strlen(unknown);
+            snprintf(unknown + used, unknown_size - used, "%s%s", used ? "," : "", name);
         }
     }
-    /* Accept the full 12-key payload, plus the 9/10/11-key payloads written by
-     * older builds (which had no country and/or aspect field). */
-    unsigned full = (1U << 13) - 1;
-    if (!(LIVE_SETTINGS_RELEASE_ENABLED))
-        c->mask &= ~LIVE_SETTINGS_BIT;
-    return (seen == full || seen == ((1U << 12) - 1) || seen == ((1U << 11) - 1) || seen == ((1U << 10) - 1) || seen == ((1U << 9) - 1)) && valid_config(c) ? 0 : -1;
+    return 0;
 }
-/*static void line(FILE *f, uint32_t a, const unsigned char *b, size_t n)
+
+int parse_config(const char *body, Config *c)
 {
-    fprintf(f, "<Line Type=\"bytes\" Address=\"0x%08x\" Value=\"", a);
-    for (size_t i = 0; i < n; i++)
-        fprintf(f, "%02x", b[i]);
-    fputs("\"/>\n", f);
-}*/
+    char copy[1024], *state = NULL;
+    unsigned seen = 0;
+    Config next = *c;
+    size_t length = 0;
+    /* Browsers send the commas of the feature list as %2C. */
+    for (const char *p = body; *p; length++)
+    {
+        if (length + 1 >= sizeof(copy))
+            return -1;
+        int comma = !strncasecmp(p, "%2C", 3);
+        copy[length] = comma ? ',' : *p;
+        p += comma ? 3 : 1;
+    }
+    copy[length] = 0;
+    for (char *item = strtok_r(copy, "&", &state); item; item = strtok_r(NULL, "&", &state))
+    {
+        char *value = strchr(item, '=');
+        if (!value)
+            return -1;
+        *value++ = 0;
+        unsigned i = 0;
+        if (!strcmp(item, "patches"))
+        {
+            i = SETTING_COUNT;
+            if (read_features(value, &next.mask, NULL, 0))
+                return -1;
+        }
+        else
+        {
+            char *end;
+            long number = strtol(value, &end, 10);
+            while (i < SETTING_COUNT && strcmp(item, settings[i].key))
+                i++;
+            if (i == SETTING_COUNT || !*value || *end || number < -1 || number > 255)
+                return -1;
+            *setting(&next, i) = (int)number;
+        }
+        if (seen & (1U << i))
+            return -1;
+        seen |= 1U << i;
+    }
+    if (!seen || !valid_config(&next))
+        return -1;
+    *c = next;
+    return 0;
+}
 static void store(unsigned char *b, uint32_t a, uint32_t target, uint32_t value)
 {
     b[0] = 0xc7;
@@ -160,15 +178,45 @@ static void store(unsigned char *b, uint32_t a, uint32_t target, uint32_t value)
     memcpy(b + 6, &value, 4);
 }
 static void put32(unsigned char *b, int32_t v) { memcpy(b, &v, 4); }
-static int plan_add(PatchPlan *plan, PatchOperationType type, uintptr_t address,
-                    const unsigned char *expected, const unsigned char *replacement,
-                    size_t length, unsigned feature, const char *name)
+uint64_t site_checksum(const unsigned char *bytes, size_t length)
+{
+    uint64_t sum = UINT64_C(0xcbf29ce484222325); /* FNV-1a */
+    for (size_t i = 0; i < length; i++)
+        sum = (sum ^ bytes[i]) * UINT64_C(0x100000001b3);
+    return sum;
+}
+static int plan_add(PatchPlan *plan, uintptr_t address, const unsigned char *replacement,
+                    size_t length, const char *name)
 {
     if (plan->count >= PATCH_PLAN_MAX_OPERATIONS)
         return -1;
-    plan->operations[plan->count++] = (PatchOperation){type, address, expected,
-                                                       replacement, length, feature, name};
-    return 0;
+    for (size_t i = 0; i < sizeof(clean_sites) / sizeof(clean_sites[0]); i++)
+        if (clean_sites[i].address == address && clean_sites[i].length == length)
+        {
+            plan->operations[plan->count++] = (PatchOperation){PATCH_OPERATION_BYTES, address, clean_sites[i].checksum,
+                                                               replacement, length, name};
+            return 0;
+        }
+    return -1; /* tools/clean_sites.py does not know this site */
+}
+int patch_site_ready(const PatchPlan *plan, size_t index, const unsigned char *current)
+{
+    const PatchOperation *op = &plan->operations[index];
+    if (site_checksum(current, op->length) == op->clean)
+        return 1;
+    for (size_t i = 0; i < op->length; i++)
+    {
+        unsigned char last = op->replacement[i];
+        for (size_t j = index + 1; j < plan->count; j++)
+        {
+            const PatchOperation *later = &plan->operations[j];
+            if (later->type == PATCH_OPERATION_BYTES && op->address + i - later->address < later->length)
+                last = later->replacement[op->address + i - later->address];
+        }
+        if (current[i] != last)
+            return 0;
+    }
+    return 1;
 }
 static unsigned char *plan_bytes(PatchPlan *plan, size_t length)
 {
@@ -180,24 +228,17 @@ static unsigned char *plan_bytes(PatchPlan *plan, size_t length)
     return result;
 }
 static int add_generated(PatchPlan *plan, uintptr_t address, const unsigned char *bytes,
-                         size_t length, unsigned feature, const char *name)
+                         size_t length, const char *name)
 {
     unsigned char *copy = plan_bytes(plan, length);
     if (!copy)
         return -1;
     memcpy(copy, bytes, length);
-    return plan_add(plan, PATCH_OPERATION_BYTES, address, NULL, copy, length, feature, name);
+    return plan_add(plan, address, copy, length, name);
 }
 static int add_country(PatchPlan *plan, int country)
 {
-    static const char codes[][3] = {
-        "AU", "AT", "BE", "BR", "CA", "CH", "CL", "CN", "CZ", "DE", "DK", "ES", "FI", "FR", "GB",
-        "GR", "HK", "HR", "HU", "ID", "IE", "IL", "IN", "IT", "JP", "KR", "MX", "MY", "NL", "NO",
-        "NZ", "PH", "PL", "PT", "RO", "RU", "SE", "SG", "SK", "TH", "TR", "TW", "UA", "US", "ZA", "AR"};
-    _Static_assert(sizeof(codes) / sizeof(codes[0]) == COUNTRY_COUNT, "country table");
     const uint32_t site = 0x3b97047;
-    static const unsigned char expected[] = {
-        0xc4, 0xa1, 0x7c, 0x11, 0x84, 0x20, 0xd8, 0x03, 0x00, 0x00};
     unsigned char stub[] = {
         0xc4, 0xa1, 0x7c, 0x11, 0x84, 0x20, 0xd8, 0x03, 0x00, 0x00, /* displaced store */
         0x9c,                                                       /* pushfq */
@@ -209,48 +250,85 @@ static int add_country(PatchPlan *plan, int country)
         0x9d,                                                       /* popfq */
         0xe9, 0, 0, 0, 0};
     unsigned char jump[] = {0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90};
-    memcpy(stub + 34, codes[country], 2);
+    memcpy(stub + 34, country_codes[country], 2);
     put32(stub + sizeof(stub) - 4,
           (int32_t)(site + sizeof(jump) - (COUNTRY_CAVE + sizeof(stub))));
     put32(jump + 1, (int32_t)(COUNTRY_CAVE - (site + 5)));
-    unsigned char *payload = plan_bytes(plan, sizeof(stub) + sizeof(jump));
-    if (!payload)
-        return -1;
-    memcpy(payload, stub, sizeof(stub));
-    memcpy(payload + sizeof(stub), jump, sizeof(jump));
-    return plan_add(plan, PATCH_OPERATION_COUNTRY, site, expected, payload, sizeof(stub),
-                    PATCH_COUNT + 2, "Player country");
+    plan->fixed_base = 1; /* the stub compares a return address */
+    return add_generated(plan, COUNTRY_CAVE, stub, sizeof(stub), "Player country") ||
+           add_generated(plan, site, jump, sizeof(jump), "Player country");
 }
+/* Offline, every download fails, and returning to the World Map waits for
+ * several of them. Give up on a host name after 250 ms per attempt instead of
+ * 5 s, and wait 10 ms instead of 100 ms between tries; the number of tries
+ * stays the same (found by neonoxd, gt7patcher issue 14). All in microseconds. */
+static const struct
+{
+    uintptr_t address;
+    uint32_t replacement;
+} offline_waits[] = {
+    {0x00cf434d, 250000}, /* sceNetResolverStartNtoa timeout, was 5000000 */
+    {0x00466a44, 10000},  /* download retry: delay, was 100000 */
+    {0x00466a5c, 10000},  /* download retry: longest delay, was 100000 */
+};
+static int add_offline_waits(PatchPlan *plan)
+{
+    for (unsigned i = 0; i < sizeof(offline_waits) / sizeof(offline_waits[0]); i++)
+        if (plan_add(plan, offline_waits[i].address, (const unsigned char *)&offline_waits[i].replacement,
+                     sizeof(uint32_t), "Offline Mode (network waits)"))
+            return -1;
+    return 0;
+}
+/* The career check changes five places of Offline Mode's code, so it goes in after it. */
+static int add_career_check(PatchPlan *plan)
+{
+    static const char name[] = "Offline Mode (career check)";
+    if (plan_add(plan, LIVE_IMAGE_BASE + CAREER_CODE_RVA, career_code, sizeof(career_code), name))
+        return -1;
+    plan->career_data = plan->generated + plan->generated_used;
+    if (add_generated(plan, LIVE_IMAGE_BASE + CAREER_DATA_RVA, career_data, sizeof(career_data), name))
+        return -1;
+    for (unsigned i = 0; i < sizeof(career_sites) / sizeof(career_sites[0]); i++)
+        if (plan_add(plan, career_sites[i].address, career_sites[i].bytes, career_sites[i].length, name))
+            return -1;
+    return 0;
+}
+
 int build_patch_plan(const Config *c, PatchPlan *plan)
 {
     if (!c || !plan || !valid_config(c))
         return -1;
     memset(plan, 0, sizeof(*plan));
+    unsigned mask = c->mask;
+    if (!(mask & FEATURE_BIT(FEATURE_OFFLINE_MODE)))
+        mask &= ~FEATURE_BIT(FEATURE_QUICK_STORE_ROTATION);
+    int country = c->country;
+    if (mask & FEATURE_BIT(FEATURE_UNLOCK_VEHICLE_DLCS))
+    {
+        /* Its code fills the padding that these need. */
+        const unsigned bridge = FEATURE_BIT(FEATURE_RACE_INFO_DISPLAY) | FEATURE_BIT(FEATURE_WHEEL_OFFSETS);
+        plan->skipped = mask & bridge || country >= 0;
+        mask &= ~bridge;
+        country = -1;
+    }
     for (unsigned i = 0; i < PATCH_COUNT; i++)
-        if (c->mask & (1U << i))
+        if (mask & FEATURE_BIT(i))
         {
-            if (i == 6)
+            if (i == FEATURE_RACE_INFO_DISPLAY)
                 plan->live_bridge = 1;
-            else if (i == 8)
+            else if (i == FEATURE_CLOCK_FIX)
             {
-                if (plan_add(plan, PATCH_OPERATION_DEBUG_ENVIRONMENT, 0, NULL, NULL, 0,
-                             i, feature_name(i)))
-                    return -1;
-            }
-            else if (i == 9)
-            {
-                if (plan_add(plan, PATCH_OPERATION_CLOCK_FIX, 0, NULL, NULL, 0,
-                             i, feature_name(i)))
-                    return -1;
+                plan->operations[plan->count++] = (PatchOperation){.type = PATCH_OPERATION_CLOCK_FIX, .name = feature_name(i)};
             }
             else
                 for (unsigned j = patch_offsets[i]; j < patch_offsets[i] + patch_counts[i]; j++)
-                    if (plan_add(plan, PATCH_OPERATION_BYTES, patch_definitions[j].address, NULL,
-                                 patch_definitions[j].replacement, patch_definitions[j].length,
-                                 i, feature_name(i)))
+                    if (plan_add(plan, patch_definitions[j].address, patch_definitions[j].replacement,
+                                 patch_definitions[j].length, feature_name(i)))
                         return -1;
+            if (i == FEATURE_OFFLINE_MODE && (add_offline_waits(plan) || (c->career_check && add_career_check(plan))))
+                return -1;
         }
-    plan->wheel_runtime = (c->mask & WHEEL_OFFSET_CUSTOM_BIT) != 0;
+    plan->wheel_runtime = (mask & FEATURE_BIT(FEATURE_WHEEL_OFFSETS)) != 0;
     if (c->units)
     {
         unsigned char bytes[71];
@@ -258,7 +336,7 @@ int build_patch_plan(const Config *c, PatchPlan *plan)
         for (unsigned i = 0; i < 7; i++)
             store(bytes + i * 10, 0xc22060 + i * 10, 0x611aecc + i * 4, values[i]);
         bytes[70] = 0xc3;
-        if (add_generated(plan, 0xc22060, bytes, sizeof(bytes), PATCH_COUNT, "Display units"))
+        if (add_generated(plan, 0xc22060, bytes, sizeof(bytes), "Display units"))
             return -1;
         const uint32_t addresses[] = {0x1c4e7f0, 0x1c4e800, 0x1c4e810, 0x1c4e820};
         const uint32_t targets[] = {0x611aed0, 0x611aedc, 0x611aed4, 0x611aecc};
@@ -268,7 +346,7 @@ int build_patch_plan(const Config *c, PatchPlan *plan)
             unsigned char value[11];
             store(value, addresses[i], targets[i], values2[i]);
             value[10] = 0xc3;
-            if (add_generated(plan, addresses[i], value, sizeof(value), PATCH_COUNT, "Display units"))
+            if (add_generated(plan, addresses[i], value, sizeof(value), "Display units"))
                 return -1;
         }
     }
@@ -277,76 +355,32 @@ int build_patch_plan(const Config *c, PatchPlan *plan)
         unsigned char bytes[] = {0xbf, 0, 0, 0, 0};
         uint32_t language = (uint32_t)c->language;
         memcpy(bytes + 1, &language, sizeof(language));
-        if (add_generated(plan, 0xc21e93, bytes, sizeof(bytes), PATCH_COUNT + 1, "Game language"))
+        if (add_generated(plan, 0xc21e93, bytes, sizeof(bytes), "Game language"))
             return -1;
         bytes[0] = 0xeb;
         bytes[1] = 3;
-        if (add_generated(plan, 0xc21e98, bytes, 2, PATCH_COUNT + 1, "Game language"))
+        if (add_generated(plan, 0xc21e98, bytes, 2, "Game language"))
             return -1;
     }
-    if (c->country >= 0 && add_country(plan, c->country))
+    if (country >= 0 && add_country(plan, country))
         return -1;
     if (c->aspect >= 0)
     {
-        const uint32_t site_pos = 0x92190d, site_neg = 0x921915;
-        unsigned char payload[16];
-        float aspect = aspect_value(c->aspect), negative = -aspect;
-        put32(payload, (int32_t)(ASPECT_CAVE - (site_pos + 4)));
-        put32(payload + 4, (int32_t)((ASPECT_CAVE + 4) - (site_neg + 4)));
-        memcpy(payload + 8, &aspect, 4);
-        memcpy(payload + 12, &negative, 4);
-        unsigned char *copy = plan_bytes(plan, sizeof(payload));
-        if (!copy || (memcpy(copy, payload, sizeof(payload)), plan_add(plan, PATCH_OPERATION_ASPECT,
-                                                                       site_pos, NULL, copy, sizeof(payload), PATCH_COUNT + 3, "Video aspect ratio")))
+        /* The displacements of two loads: the ratio and its negative. */
+        const uint32_t sites[] = {0x92190d, 0x921915};
+        float values[] = {aspect_value(c->aspect), -aspect_value(c->aspect)};
+        for (unsigned i = 0; i < 2; i++)
+        {
+            unsigned char displacement[4];
+            put32(displacement, (int32_t)(ASPECT_CAVE + 4 * i - (sites[i] + 4)));
+            if (add_generated(plan, sites[i], displacement, sizeof(displacement), "Video aspect ratio"))
+                return -1;
+        }
+        if (add_generated(plan, ASPECT_CAVE, (const unsigned char *)values, sizeof(values), "Video aspect ratio"))
             return -1;
     }
     return 0;
 }
-/*int emit_xml(FILE *f, const Config *c)
-{
-    PatchPlan plan;
-    if (build_patch_plan(c, &plan))
-        return -1;
-    fputs("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Patch><TitleID><ID>PPSA01317</ID></TitleID>\n"
-          "<Metadata Title=\"Gran Turismo 7\" Name=\"GT7 selected patches\" Author=\"AI-generated; based on High-Speed007 and PSVIETHOA; GT7Patcher\" PatchVer=\"1.0\" AppVer=\"01.710.000\" ImageBase=\"0x00400000\" AppElf=\"eboot.bin\"><PatchList>\n",
-          f);
-    unsigned last_feature = ~0U;
-    for (size_t i = 0; i < plan.count; i++)
-    {
-        PatchOperation *op = &plan.operations[i];
-        if (op->feature != last_feature)
-        {
-            if (op->feature < PATCH_COUNT)
-                fprintf(f, "<!-- GT7FEATURE %u -->\n", op->feature);
-            else
-                fprintf(f, "<!-- GT7FEATURE %s -->\n", op->name);
-            last_feature = op->feature;
-        }
-        if (op->type == PATCH_OPERATION_BYTES)
-            line(f, (uint32_t)op->address, op->replacement, op->length);
-        else if (op->type == PATCH_OPERATION_DEBUG_ENVIRONMENT)
-            line(f, 0x060e83b0, (const unsigned char *)"debug\0\0", 7);
-        else if (op->type == PATCH_OPERATION_CLOCK_FIX)
-            line(f, 0x060e83c0, NULL, 0);
-        else if (op->type == PATCH_OPERATION_COUNTRY)
-        {
-            line(f, COUNTRY_CAVE, op->replacement, op->length);
-            line(f, (uint32_t)op->address, op->replacement + op->length, 10);
-        }
-        else if (op->type == PATCH_OPERATION_ASPECT)
-        {
-            line(f, (uint32_t)op->address, op->replacement, 4);
-            line(f, 0x921915, op->replacement + 4, 4);
-            line(f, ASPECT_CAVE, op->replacement + 8, 8);
-        }
-    }
-    if (plan.live_bridge)
-        fputs("<!-- GT7LIVEHOOK 1 -->\n", f);
-    fputs("</PatchList></Metadata>\n", f);
-    fprintf(f, "<!-- GT7CONFIG %u %d %d %d %d %d %d %d %d %d %d %d %d -->\n", c->mask, c->preset, c->units, c->language, c->speed, c->mass, c->power, c->torque, c->temperature, c->autostart, c->country, c->aspect, c->important_dismissed);
-    fputs("</Patch>\n", f);
-    return ferror(f) ? -1 : 0;
-}*/
 static int save_config_unlocked(const char *root, const Config *c)
 {
     char path[512], temp[520];
@@ -354,7 +388,7 @@ static int save_config_unlocked(const char *root, const Config *c)
     size_t patch_length = 0;
     patches[0] = 0;
     for (unsigned i = 0; i < PATCH_COUNT; i++)
-        if (c->mask & (1U << i))
+        if (c->mask & FEATURE_BIT(i))
         {
             int written = snprintf(patches + patch_length, sizeof(patches) - patch_length,
                                    "%s%s", patch_length ? "," : "", feature_source(i));
@@ -372,10 +406,10 @@ static int save_config_unlocked(const char *root, const Config *c)
                     "{\n  \"patches\": \"%s\",\n  \"preset\": %d,\n  \"units\": %d,\n"
                     "  \"language\": %d,\n  \"speed\": %d,\n  \"mass\": %d,\n"
                     "  \"power\": %d,\n  \"torque\": %d,\n  \"temperature\": %d,\n"
-                    "  \"autostart\": %d,\n  \"country\": %d,\n  \"aspect\": %d,\n  \"important\": %d\n}\n",
+                    "  \"autostart\": %d,\n  \"country\": %d,\n  \"aspect\": %d,\n  \"important\": %d,\n  \"career_check\": %d\n}\n",
                     patches, c->preset, c->units, c->language, c->speed, c->mass, c->power,
                     c->torque, c->temperature, c->autostart, c->country, c->aspect,
-                    c->important_dismissed) < 0;
+                    c->important_dismissed, c->career_check) < 0;
     if (fflush(f) || fsync(fileno(f)))
         r = -1;
     if (fclose(f) || r || rename(temp, path))
@@ -393,74 +427,7 @@ int save_config(const char *root, const Config *c)
     pthread_mutex_unlock(&config_io_lock);
     return r;
 }
-static int load_legacy_config(const char *root, Config *c)
-{
-    char path[512], buf[512];
-    if (snprintf(path, sizeof(path), "%s/patches/xml_prospero/PPSA01317.xml", root) >= (int)sizeof(path))
-        return -1;
-    FILE *f = fopen(path, "rb");
-    if (!f)
-        return errno == ENOENT ? 1 : -1;
-    int r = -1, has_race_info = 0, has_debug_environment = 0, has_live_hook = 0, has_opening_movie_skip = 0;
-    Config loaded = {0};
-    unsigned saved_mask = 0;
-    while (fgets(buf, sizeof(buf), f))
-    {
-        if (strstr(buf, "<!-- GT7LIVEHOOK 1 -->"))
-            has_live_hook = 1;
-        if (strstr(buf, "<!-- GT7FEATURE 7 -->"))
-            has_opening_movie_skip = 1;
-        if (strstr(buf, "Name=\"Race Info fifth blank option (experimental)\""))
-            has_race_info = 1;
-        if (strstr(buf, "Address=\"0x060ec3b0\"") || strstr(buf, "Address=\"0x060e83b0\"") || strstr(buf, "Address=\"0x05ce83b0\""))
-            has_debug_environment = 1;
-        unsigned mask;
-        Config x = {0};
-        x.country = -1;
-        x.aspect = -1;
-        int fields = sscanf(buf, "<!-- GT7CONFIG %u %d %d %d %d %d %d %d %d %d %d %d %d", &mask, &x.preset, &x.units, &x.language, &x.speed, &x.mass, &x.power, &x.torque, &x.temperature, &x.autostart, &x.country, &x.aspect, &x.important_dismissed);
-        if (fields >= 9 && fields <= 13)
-        {
-            /* HUD builds may save bit 5 for their experimental Race Info
-             * option and bit 6 for Wheel Offset. Preserve the supported
-             * Wheel Offset choice, discard the unsupported experiment. */
-            if (mask <= (1U << PATCH_COUNT) - 1U)
-            {
-                x.mask = 0;
-                if (valid_config(&x))
-                {
-                    loaded = x;
-                    saved_mask = mask;
-                    r = 0;
-                }
-            }
-        }
-    }
-    fclose(f);
-    if (r)
-        return r;
-    unsigned normalized = (saved_mask & 0x1fU) | (saved_mask & DEBUG_ENVIRONMENT_BIT) | (saved_mask & CLOCK_FIX_BIT) | (saved_mask & MUSIC_JINGLE_FILTER_BIT) | (saved_mask & FREE_PHOTO_CAMERA_BIT);
-    /* Bit 6 is Wheel Offset in HUD snapshots, but was Debug environment in
-     * native snapshots. Preserve the independent wheel option; the Debug
-     * environment selection round-trips on its own bit above. */
-    if ((saved_mask & 0x40U) && has_live_hook)
-        normalized |= LIVE_SETTINGS_BIT;
-    else if ((saved_mask & 0x40U) && !has_live_hook && !has_debug_environment)
-        normalized |= 0x20U;
-    if ((saved_mask & 0x20U) && (!has_race_info || has_debug_environment))
-        normalized |= 0x20U;
-    if ((saved_mask & OPENING_MOVIE_SKIP_BIT) && has_opening_movie_skip)
-        normalized |= OPENING_MOVIE_SKIP_BIT;
-    loaded.mask = normalized;
-#if !LIVE_SETTINGS_RELEASE_ENABLED
-    loaded.mask &= ~LIVE_SETTINGS_BIT;
-#endif
-    if (!valid_config(&loaded))
-        return -1;
-    *c = loaded;
-    return 0;
-}
-static int json_number(const char *json, const char *key, long *value)
+int json_number(const char *json, const char *key, long *value)
 {
     char needle[32];
     const char *p;
@@ -500,33 +467,26 @@ static int json_string(const char *json, const char *key, char *value, size_t si
     return 0;
 }
 
-static int patch_mask_from_sources(const char *sources, unsigned *mask)
+int read_config_json(const char *json, Config *c, char *unknown, size_t unknown_size)
 {
-    char copy[512];
-    char *source;
-    if (strlen(sources) >= sizeof(copy))
+    char features[512];
+    Config next = *c;
+    long value;
+    if (!json_string(json, "patches", features, sizeof(features)) &&
+        read_features(features, &next.mask, unknown, unknown_size))
         return -1;
-    strcpy(copy, sources);
-    *mask = 0;
-    for (source = strtok(copy, ","); source; source = strtok(NULL, ","))
-    {
-        unsigned i;
-        for (i = 0; i < PATCH_COUNT && strcmp(source, feature_source(i)); i++)
-            ;
-        if (i == PATCH_COUNT)
-            return -1;
-        *mask |= 1U << i;
-    }
+    for (unsigned i = 0; i < SETTING_COUNT; i++)
+        if (!json_number(json, settings[i].key, &value))
+            *setting(&next, i) = value < -1 || value > 255 ? 255 : (int)value;
+    if (json[strspn(json, " \t\r\n")] != '{' || !valid_config(&next))
+        return -1;
+    *c = next;
     return 0;
 }
 
 static int load_config_unlocked(const char *root, Config *c)
 {
-    char path[512], json[4096], form[512], sources[512];
-    const char *keys[] = {"preset", "units", "language", "speed", "mass", "power",
-                          "torque", "temperature", "autostart", "country", "aspect", "important"};
-    long values[12], old_mask;
-    unsigned mask;
+    char path[512], json[4096], unknown[256] = "";
     if (snprintf(path, sizeof(path), "%s/config.json", root) >= (int)sizeof(path))
         return -1;
     FILE *file = fopen(path, "rb");
@@ -535,29 +495,9 @@ static int load_config_unlocked(const char *root, Config *c)
     size_t size = fread(json, 1, sizeof(json) - 1, file);
     int valid = feof(file) && !ferror(file) && !memchr(json, 0, size);
     fclose(file);
-    if (!valid)
-        return -1;
     json[size] = 0;
-    if (!json_string(json, "patches", sources, sizeof(sources)))
-    {
-        if (patch_mask_from_sources(sources, &mask))
-            return -1;
-    }
-    else
-    {
-        if (json_number(json, "mask", &old_mask) || old_mask < 0 || old_mask > (long)((1U << PATCH_COUNT) - 1U))
-            return -1;
-        mask = (unsigned)old_mask;
-    }
-    for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++)
-        if (json_number(json, keys[i], &values[i]))
-            return -1;
-    if (snprintf(form, sizeof(form),
-                 "mask=%u&preset=%ld&units=%ld&language=%ld&speed=%ld&mass=%ld&power=%ld&torque=%ld&temperature=%ld&autostart=%ld&country=%ld&aspect=%ld&important=%ld",
-                 mask, values[0], values[1], values[2], values[3], values[4], values[5],
-                 values[6], values[7], values[8], values[9], values[10], values[11]) >= (int)sizeof(form))
-        return -1;
-    return parse_config(form, c);
+    *c = defaults();
+    return valid ? read_config_json(json, c, unknown, sizeof(unknown)) : -1;
 }
 
 int load_config(const char *root, Config *c)
@@ -571,20 +511,20 @@ int load_config(const char *root, Config *c)
 
 int initialize_config(const char *root, Config *c)
 {
-    int result = load_config(root, c);
-    if (result != 1)
-        return result;
-    result = load_legacy_config(root, c);
-    if (result < 0)
-        return -1;
-    if (result == 1)
-        *c = defaults();
-    if (save_config(root, c))
-        return -1;
-    return load_config(root, c);
+    char path[512], kept[520];
+    int result = load_config(root, c), invalid = result < 0;
+    if (!result)
+        return 0;
+    if (invalid)
+    {
+        snprintf(path, sizeof(path), "%s/config.json", root);
+        snprintf(kept, sizeof(kept), "%s/config.invalid.json", root);
+        if (rename(path, kept))
+            return -1;
+    }
+    *c = defaults();
+    return save_config(root, c) ? -1 : invalid;
 }
 const char *feature_name(unsigned i) { return patch_names[i]; }
 const char *feature_note(unsigned i) { return patch_notes[i]; }
 const char *feature_source(unsigned i) { return patch_sources[i]; }
-unsigned feature_count(unsigned i) { return patch_counts[i]; }
-const char *page_html(void) { return web_page; }

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-only
- * Position-independent bridge executing within GT7's UI frame callback.
- * The original callback is always called. The payload publishes a request
- * only after its complete body has been written; CAS claims it exactly once. */
+ * Position-independent bridge executing within GT7's UI frame callback: hides
+ * race HUD items and adds their rows to the Race Info menu. The original
+ * callback is always called. The payload publishes a request only after its
+ * complete body has been written; CAS claims it exactly once. */
 #include "live_bridge.h"
 #include "hud_tree.h"
 #include "menu_runtime.h"
@@ -37,7 +38,7 @@ static volatile LiveMailbox live_mailbox = {.magic = LIVE_MAGIC};
  * also hides every layer inside it: one selection can zero many widgets,
  * and each one needs its original rect kept so it can be shown again.
  * The cache lives in the bridge mapping, not in the mailbox, so this does
- * not change the payload ABI. The blob must stay below LIVE_PROMPT_PARAM.
+ * not change the payload ABI. The blob must stay below LIVE_PROBE_LOG.
  *
  * Keyed by a 64-bit hash of the widget path rather than by the path itself:
  * a single selection cascades over everything below it, so the cache has to
@@ -316,61 +317,42 @@ static void apply_hud(void)
     __atomic_store_n(&m->hud_applied, applied, __ATOMIC_RELAXED);
 }
 
-/* ---- Credits popup auto-trigger ---------------------------------------- *
- * The world-map (and several other menu) status bars carry a Credits button.
- * Pressing it makes the game spawn a widget named "GTCredit" under one of the
- * menu root windows. When that widget appears we ask the payload to open the
- * credit number pad, so the button press shows the pad directly. The request
- * is edge-triggered (once per opening) so the pad is not restarted every frame
- * while the popup stays open; the prompt state is reset to idle once the popup
- * closes so the next press can arm again. */
-static int credit_popup_prev;
+/* ---- Race Info menu ---------------------------------------------------- *
+ * The walk below visits the menu tree every frame and keeps two addresses: the
+ * open Race Info option menu (menu_candidate, through menu_observe) and a stock
+ * divider line to copy. Both are only looked for once the payload has published
+ * its rows. */
 static void menu_observe(uintptr_t option);
 static uintptr_t menu_divider_template;
-/* Only the credits *view* popup may open the numpad - not the purchase
- * confirmation shown by the tuning shop and GT Auto. The two are the same
- * template: both render a widget named "GTCredit", so matching that name alone
- * fired on purchases too. They differ in how the balance row is built:
- *
- *   view      GTCreditChargeDialogRoot   .../GTCredit/SBox/HBox      (OK only)
- *   purchase  GTCreditPurchaseDialogRoot .../GTCredit/SBox/Balance/HBox +
- *                                          Payment + BodyText + ButtonComposite/Cancel
- *
- * The view popup is therefore the one with an HBox directly under GTCredit/SBox;
- * the purchase popup nests its HBox one level deeper under Balance, so it is
- * excluded. Track the two enclosing widget names to tell the shapes apart. */
-static int credit_find(uintptr_t node, uintptr_t base, unsigned depth, const char *parent, const char *grand)
+static void menu_find(uintptr_t node, uintptr_t base, unsigned depth, const char *parent)
 {
     if (depth > HUD_MAX_DEPTH || !hud_object(node, HUD_OFF_CHILDREN + sizeof(uintptr_t)))
-        return 0;
+        return;
     char nm[LIVE_HUD_NAME];
     int named = hud_name(node, nm) == 1; /* inline names only: this walk predates heap-name decoding */
     const char *name = named ? nm : "";
-    if (live_mailbox.menu_count && named && hud_same(name, "line_top") &&
-        hud_same(parent, "VideoSettings") && *(const uintptr_t *)node == 0x0558c238u)
+    if (named && hud_same(name, "line_top") && hud_same(parent, "VideoSettings") &&
+        *(const uintptr_t *)node == 0x0558c238u)
         menu_divider_template = node;
-    if (live_mailbox.menu_count && named && hud_same(name, "OptionMenu") &&
-        hud_same(parent, "RaceInfo"))
+    if (named && hud_same(name, "OptionMenu") && hud_same(parent, "RaceInfo"))
         menu_observe(node);
-    if (named && hud_same(nm, "HBox") && hud_same(parent, "SBox") && hud_same(grand, "GTCredit"))
-        return 1;
     uintptr_t nl = *(uintptr_t *)(node + HUD_OFF_CHILDREN);
     if (!hud_object(nl, 0x48) || *(uintptr_t *)nl != base + HUD_NLW_RVA)
-        return 0;
+        return;
     uintptr_t vb = *(uintptr_t *)(nl + 0x38), ve = *(uintptr_t *)(nl + 0x40);
     if (!hud_vector(vb, ve, 4096))
-        return 0;
+        return;
     for (uintptr_t v = vb; v < ve; v += sizeof(uintptr_t))
-        if (credit_find(*(uintptr_t *)v, base, depth + 1, name, parent))
-            return 1;
-    return 0;
+        menu_find(*(uintptr_t *)v, base, depth + 1, name);
 }
-static int credit_visible(void)
+static void menu_watch(void)
 {
     volatile LiveMailbox *m = &live_mailbox;
     uintptr_t base = m->base, ctx = m->context;
-    if (!hud_update_context(base, ctx))
-        return 0;
+    m->menu_candidate = 0;
+    menu_divider_template = 0;
+    if (!m->menu_count || !hud_update_context(base, ctx))
+        return;
     for (unsigned i = 0; i < 6; i++)
     {
         uintptr_t rc = *(uintptr_t *)(ctx + 0x698 + 8 * i);
@@ -383,327 +365,10 @@ static int credit_visible(void)
         {
             uintptr_t rw = *(uintptr_t *)v;
             if (hud_object(rw, HUD_OFF_CHILDREN + sizeof(uintptr_t)) &&
-                *(uintptr_t *)rw == base + HUD_ROOT_VT_RVA &&
-                credit_find(rw, base, 0, "", ""))
-                return 1;
+                *(uintptr_t *)rw == base + HUD_ROOT_VT_RVA)
+                menu_find(rw, base, 0, "");
         }
     }
-    return 0;
-}
-static void credit_watch(void)
-{
-    volatile LiveMailbox *m = &live_mailbox;
-    m->menu_candidate = 0;
-    menu_divider_template = 0;
-    int visible = credit_visible();
-    uint32_t st = m->prompt_state;
-    if (visible && !credit_popup_prev && st == PROMPT_IDLE)
-        m->credit_request = 1;
-    if (!visible && st != PROMPT_QUEUED && st != PROMPT_RUNNING && st != PROMPT_OPEN && st != PROMPT_IDLE)
-        m->prompt_state = PROMPT_IDLE;
-    credit_popup_prev = visible;
-}
-/* GT7 passes its OrbisImeParam in rdi and the extended-parameter pointer in
- * rsi at its sceImeOpen call site (the game rebuilds the struct on every
- * open).  OrbisImeParam::type lives at +0x04; OrbisImeType::Number is 4. */
-__attribute__((visibility("hidden"))) int ime_open_hook(void *param, void *work)
-{
-    volatile LiveMailbox *m = &live_mailbox;
-    uint32_t *type = (uint32_t *)((unsigned char *)param + 0x04);
-    uint32_t saved = *type;
-    int armed = m->ime_hook_enabled && __atomic_exchange_n(&m->credit_input_pending, 0, __ATOMIC_ACQ_REL);
-    if (armed)
-        *type = 4;
-    int result = ((int (*)(void *, void *))(uintptr_t)m->ime_original)(param, work);
-    if (armed)
-        *type = saved;
-    return result;
-}
-static void sample_car(void)
-{
-    volatile LiveMailbox *m = &live_mailbox;
-    uint32_t queued = CAR_QUEUED;
-    if (!__atomic_compare_exchange_n(&m->car_state, &queued, CAR_RUNNING, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-        return;
-    uint32_t result = CAR_UNAVAILABLE;
-    m->car_object = 0;
-    m->car_implementation = 0;
-    m->car_expanded = 0;
-    m->car_style = 0;
-    _Alignas(16) unsigned char car[0x30];
-    if (!m->enabled || !m->car_ctor || !m->get_riding_car || !m->car_dtor)
-        goto finish;
-    ((void (*)(void *))(uintptr_t)m->car_ctor)(car);
-    if (((int (*)(void *))(uintptr_t)m->get_riding_car)(car))
-    {
-        uintptr_t implementation = *(uintptr_t *)car;
-        uintptr_t style = implementation ? *(uintptr_t *)(implementation + 0x18) : 0;
-        if (implementation >= LIVE_ARENA_LOW && implementation + 0x20 < LIVE_ARENA_HIGH &&
-            style >= LIVE_ARENA_LOW && style + 0x6c < LIVE_ARENA_HIGH)
-        {
-            /* GT7's axle argument is rear=0, front=1. */
-            m->wheel_width_front = *(int8_t *)(style + 0x25);
-            m->wheel_width_rear = *(int8_t *)(style + 0x26);
-            m->wheel_inch_up = *(int8_t *)(style + 0x24);
-            m->wheel_offset_front = *(int16_t *)(style + 0x20);
-            m->wheel_offset_rear = *(int16_t *)(style + 0x22);
-            m->hub_offset_front = *(int16_t *)(style + 0x28);
-            m->hub_offset_rear = *(int16_t *)(style + 0x2a);
-            uintptr_t expanded = *(uintptr_t *)(implementation + 0x10);
-            if (expanded >= LIVE_ARENA_LOW && expanded + 0x0d < LIVE_ARENA_HIGH)
-                m->engine_swap_category = *(uint8_t *)(expanded + 0x0c);
-            else
-                m->engine_swap_category = 0;
-            m->car_implementation = implementation;
-            m->car_expanded = expanded;
-            m->car_style = style;
-            m->car_model_code = *(uint32_t *)(style + 0x68);
-            m->car_sequence++;
-            result = CAR_READY;
-        }
-    }
-    ((void (*)(void *))(uintptr_t)m->car_dtor)(car);
-finish:
-    __atomic_store_n(&m->car_state, result, __ATOMIC_RELEASE);
-}
-typedef struct
-{
-    void *car;
-    const uint8_t *value;
-} WheelInchArgs;
-typedef struct
-{
-    void *car;
-    const uint8_t *axle;
-    const int16_t *value;
-} HubOffsetArgs;
-static void set_wheel_geometry(void)
-{
-    volatile LiveMailbox *m = &live_mailbox;
-    uint32_t queued = GEOMETRY_QUEUED;
-    if (!__atomic_compare_exchange_n(&m->geometry_state, &queued, GEOMETRY_RUNNING, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-        return;
-    uint32_t result = GEOMETRY_UNAVAILABLE;
-    _Alignas(16) unsigned char car[0x30];
-    int constructed = 0, locked = 0;
-    uintptr_t root = 0, garage = 0, implementation = 0, style = 0;
-    uint16_t index = 0;
-    if (!m->enabled || !m->garage_root || !m->garage_lock || !m->garage_unlock || !m->garage_riding_id || !m->garage_get_car || !m->garage_set_car || !m->set_wheel_inch_up || !m->add_wheel_offset || !m->set_hub_offset)
-        goto finish;
-    root = ((uintptr_t (*)(void))(uintptr_t)m->garage_root)();
-    if (!root || ((int (*)(void *))(uintptr_t)m->garage_lock)((void *)(root + 0x68)))
-        goto finish;
-    locked = 1;
-    garage = *(uintptr_t *)(root + 0x70);
-    if (!garage)
-        goto finish;
-    ((void (*)(void *, uint16_t *))(uintptr_t)m->garage_riding_id)((void *)garage, &index);
-    ((void (*)(void *))(uintptr_t)m->car_ctor)(car);
-    constructed = 1;
-    if (!((int (*)(void *, unsigned, void *, void *))(uintptr_t)m->garage_get_car)((void *)garage, index, car, 0))
-        goto finish;
-    implementation = *(uintptr_t *)car;
-    style = implementation ? *(uintptr_t *)(implementation + 0x18) : 0;
-    if (!style)
-        goto finish;
-    if (m->car_model_code != m->geometry_expected_model_code || *(int8_t *)(style + 0x24) != m->geometry_expected_inch_up || *(int16_t *)(style + 0x20) != m->geometry_expected_offset_front || *(int16_t *)(style + 0x22) != m->geometry_expected_offset_rear || *(int16_t *)(style + 0x28) != m->geometry_expected_hub_front || *(int16_t *)(style + 0x2a) != m->geometry_expected_hub_rear)
-    {
-        result = GEOMETRY_STALE;
-        goto finish;
-    }
-    uint8_t inch = (uint8_t)m->geometry_requested_inch_up, front_axle = 1, rear_axle = 0;
-    int16_t front_hub_value = m->geometry_requested_hub_front, rear_hub_value = m->geometry_requested_hub_rear;
-    WheelInchArgs inch_args = {car, &inch};
-    HubOffsetArgs front_hub = {car, &front_axle, &front_hub_value}, rear_hub = {car, &rear_axle, &rear_hub_value};
-    ((void (*)(void *, const WheelInchArgs *))(uintptr_t)m->set_wheel_inch_up)(0, &inch_args);
-    ((void (*)(void *, unsigned, int))(uintptr_t)m->add_wheel_offset)(car, 1, (int)m->geometry_requested_offset_front - *(int16_t *)(style + 0x20));
-    ((void (*)(void *, unsigned, int))(uintptr_t)m->add_wheel_offset)(car, 0, (int)m->geometry_requested_offset_rear - *(int16_t *)(style + 0x22));
-    ((void (*)(void *, const HubOffsetArgs *))(uintptr_t)m->set_hub_offset)(0, &front_hub);
-    ((void (*)(void *, const HubOffsetArgs *))(uintptr_t)m->set_hub_offset)(0, &rear_hub);
-    if (!((int (*)(void *, unsigned, void *))(uintptr_t)m->garage_set_car)((void *)garage, index, car))
-        goto finish;
-    m->wheel_inch_up = *(int8_t *)(style + 0x24);
-    m->wheel_offset_front = *(int16_t *)(style + 0x20);
-    m->wheel_offset_rear = *(int16_t *)(style + 0x22);
-    m->hub_offset_front = *(int16_t *)(style + 0x28);
-    m->hub_offset_rear = *(int16_t *)(style + 0x2a);
-    m->car_model_code = *(uint32_t *)(style + 0x68);
-    m->car_sequence++;
-    result = GEOMETRY_DONE;
-finish:
-    if (constructed)
-        ((void (*)(void *))(uintptr_t)m->car_dtor)(car);
-    if (locked)
-        ((void (*)(void *))(uintptr_t)m->garage_unlock)((void *)(root + 0x68));
-    __atomic_store_n(&m->geometry_state, result, __ATOMIC_RELEASE);
-}
-static void set_engine_swap(void)
-{
-    volatile LiveMailbox *m = &live_mailbox;
-    uint32_t queued = ENGINE_QUEUED;
-    if (!__atomic_compare_exchange_n(&m->engine_state, &queued, ENGINE_RUNNING, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-        return;
-    uint32_t result = ENGINE_UNAVAILABLE;
-    _Alignas(16) unsigned char car[0x30];
-    int constructed = 0, locked = 0;
-    uintptr_t root = 0, garage = 0, implementation = 0, style = 0;
-    uint16_t index = 0;
-    if (!m->enabled || !m->garage_root || !m->garage_lock || !m->garage_unlock || !m->garage_riding_id || !m->garage_get_car || !m->garage_set_car || !m->get_engine_swap || !m->add_engine_swap || !m->set_engine_swap || !m->reset_engine_swap)
-        goto finish;
-    root = ((uintptr_t (*)(void))(uintptr_t)m->garage_root)();
-    if (!root || ((int (*)(void *))(uintptr_t)m->garage_lock)((void *)(root + 0x68)))
-        goto finish;
-    locked = 1;
-    garage = *(uintptr_t *)(root + 0x70);
-    if (!garage)
-        goto finish;
-    ((void (*)(void *, uint16_t *))(uintptr_t)m->garage_riding_id)((void *)garage, &index);
-    ((void (*)(void *))(uintptr_t)m->car_ctor)(car);
-    constructed = 1;
-    if (!((int (*)(void *, unsigned, void *, void *))(uintptr_t)m->garage_get_car)((void *)garage, index, car, 0))
-        goto finish;
-    implementation = *(uintptr_t *)car;
-    style = implementation ? *(uintptr_t *)(implementation + 0x18) : 0;
-    if (!style || m->car_model_code != m->engine_expected_model_code)
-        goto stale;
-    uint8_t current = ((uint8_t (*)(void *))(uintptr_t)m->get_engine_swap)(car);
-    if (current != m->engine_expected_category)
-        goto stale;
-    if (m->engine_requested_category == 0)
-    {
-        ((void (*)(void *))(uintptr_t)m->reset_engine_swap)(car);
-    }
-    else
-    {
-        if (current)
-            ((void (*)(void *))(uintptr_t)m->reset_engine_swap)(car);
-        if (m->engine_unlock)
-            ((void (*)(void *, unsigned))(uintptr_t)m->add_engine_swap)(car, m->engine_requested_category);
-        if (!((int (*)(void *, unsigned))(uintptr_t)m->set_engine_swap)(car, m->engine_requested_category))
-            goto finish;
-    }
-    if (!((int (*)(void *, unsigned, void *))(uintptr_t)m->garage_set_car)((void *)garage, index, car))
-        goto finish;
-    m->engine_swap_category = ((uint8_t (*)(void *))(uintptr_t)m->get_engine_swap)(car);
-    m->car_sequence++;
-    result = ENGINE_DONE;
-    goto finish;
-stale:
-    result = ENGINE_STALE;
-finish:
-    if (constructed)
-        ((void (*)(void *))(uintptr_t)m->car_dtor)(car);
-    if (locked)
-        ((void (*)(void *))(uintptr_t)m->garage_unlock)((void *)(root + 0x68));
-    __atomic_store_n(&m->engine_state, result, __ATOMIC_RELEASE);
-}
-typedef struct
-{
-    void *car;
-    const uint8_t *axle;
-    const uint8_t *value;
-} WheelWidthArgs;
-static void set_wheel_width(void)
-{
-    volatile LiveMailbox *m = &live_mailbox;
-    uint32_t queued = WHEEL_QUEUED;
-    if (!__atomic_compare_exchange_n(&m->wheel_state, &queued, WHEEL_RUNNING, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-        return;
-    uint32_t result = WHEEL_UNAVAILABLE;
-    _Alignas(16) unsigned char car[0x30];
-    int constructed = 0, locked = 0;
-    uintptr_t root = 0, garage = 0, implementation = 0, style = 0;
-    uint16_t index = 0;
-    if (!m->enabled || !m->garage_root || !m->garage_lock || !m->garage_unlock || !m->garage_riding_id || !m->garage_get_car || !m->garage_set_car || !m->set_wheel_width)
-        goto finish;
-    root = ((uintptr_t (*)(void))(uintptr_t)m->garage_root)();
-    if (!root || ((int (*)(void *))(uintptr_t)m->garage_lock)((void *)(root + 0x68)))
-        goto finish;
-    locked = 1;
-    garage = *(uintptr_t *)(root + 0x70);
-    if (!garage)
-        goto finish;
-    ((void (*)(void *, uint16_t *))(uintptr_t)m->garage_riding_id)((void *)garage, &index);
-    ((void (*)(void *))(uintptr_t)m->car_ctor)(car);
-    constructed = 1;
-    if (!((int (*)(void *, unsigned, void *, void *))(uintptr_t)m->garage_get_car)((void *)garage, index, car, 0))
-        goto finish;
-    implementation = *(uintptr_t *)car;
-    style = implementation ? *(uintptr_t *)(implementation + 0x18) : 0;
-    if (!style)
-        goto finish;
-    if (m->car_model_code != m->wheel_expected_model_code ||
-        *(int8_t *)(style + 0x25) != m->wheel_expected_front || *(int8_t *)(style + 0x26) != m->wheel_expected_rear)
-    {
-        result = WHEEL_STALE;
-        goto finish;
-    }
-    uint8_t front_axle = 1, rear_axle = 0, front = (uint8_t)m->wheel_requested_front, rear = (uint8_t)m->wheel_requested_rear;
-    WheelWidthArgs front_args = {car, &front_axle, &front}, rear_args = {car, &rear_axle, &rear};
-    ((void (*)(void *, const WheelWidthArgs *))(uintptr_t)m->set_wheel_width)(0, &front_args);
-    ((void (*)(void *, const WheelWidthArgs *))(uintptr_t)m->set_wheel_width)(0, &rear_args);
-    if (!((int (*)(void *, unsigned, void *))(uintptr_t)m->garage_set_car)((void *)garage, index, car))
-        goto finish;
-    m->wheel_width_front = *(int8_t *)(style + 0x25);
-    m->wheel_width_rear = *(int8_t *)(style + 0x26);
-    m->car_model_code = *(uint32_t *)(style + 0x68);
-    m->car_sequence++;
-    result = WHEEL_DONE;
-finish:
-    if (constructed)
-        ((void (*)(void *))(uintptr_t)m->car_dtor)(car);
-    if (locked)
-        ((void (*)(void *))(uintptr_t)m->garage_unlock)((void *)(root + 0x68));
-    __atomic_store_n(&m->wheel_state, result, __ATOMIC_RELEASE);
-}
-static void pump(void)
-{
-    volatile LiveMailbox *m = &live_mailbox;
-    uint32_t queued = LIVE_QUEUED;
-    if (!__atomic_compare_exchange_n(&m->state, &queued, LIVE_RUNNING, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-        return;
-    uint32_t result = LIVE_INVALID;
-    if (!m->enabled)
-    {
-        result = LIVE_CANCELLED;
-        goto finish;
-    }
-    if (m->magic != LIVE_MAGIC || m->amount > LIVE_MAX_CREDITS)
-        goto finish;
-    uintptr_t object = *(volatile uintptr_t *)(m->base + 0x066e9648);
-    if (!object || object != m->expected_object || *(volatile uintptr_t *)object != m->base + 0x053edca8)
-    {
-        result = LIVE_STALE;
-        goto finish;
-    }
-    uint32_t before = *(volatile uint32_t *)(object + 0x14c);
-    if (before != m->expected_amount)
-    {
-        result = LIVE_STALE;
-        goto finish;
-    }
-    if (before != m->amount)
-    {
-        /* An administrative set is not earned/spent currency: set through the
-         * native accessor, then submit a zero-delta native event to refresh
-         * observers without adding the requested balance to earned totals. */
-        _Alignas(32) unsigned char event[0x160];
-        const GameString label = {{'G', 'T', '7', 'P', 'a', 't', 'c', 'h', 'e', 'r', 0}, 10, 15};
-        ((void (*)(void *, int, const GameString *, const GameString *))(uintptr_t)m->make_event)(event, 0, &label, &label);
-        uint32_t amount = m->amount;
-        ((void (*)(void *, const uint32_t *))(uintptr_t)m->set_credits)((void *)object, &amount);
-        ((int (*)(void *))(uintptr_t)m->acquire)(event);
-        ((void (*)(void *))(uintptr_t)m->destroy_event)(event);
-    }
-    if (*(volatile uintptr_t *)(m->base + 0x066e9648) != object)
-    {
-        result = LIVE_STALE;
-        goto finish;
-    }
-    m->observed = *(volatile uint32_t *)(object + 0x14c);
-    result = m->observed == m->amount ? LIVE_DONE : LIVE_INVALID;
-finish:
-    __atomic_store_n(&m->state, result, __ATOMIC_RELEASE);
 }
 
 /* Written into menu_call_result for the duration of the call, so a fault inside
@@ -1138,169 +803,14 @@ static void menu_attach_on_frame(void)
     m->menu_call_result = result;
     __atomic_store_n(&m->menu_call_state, result, __ATOMIC_RELEASE);
 }
-/* ------------------------------------------------------------------------
- * Credit number-input prompt.
- * sceImeOpen opens only the on-screen keyboard panel (the game is expected to
- * draw the text itself), so it appears as a bare number pad. The system
- * dialogue opened through sceImeDialogInit draws its own text entry field.
- * The payload resolves GT7's imported sceImeDialog functions; the bridge opens
- * the number dialogue, polls its status, reads the accepted digits from
- * inputTextBuffer, and applies them through the same native credit path used
- * by the live settings. All scratch memory lives at fixed offsets inside this
- * allocation, so the packed bridge bytes stay identical and are re-verified
- * by the payload on every attach. */
-enum
-{
-    ORBIS_DIALOG_STATUS_NONE,
-    ORBIS_DIALOG_STATUS_RUNNING,
-    ORBIS_DIALOG_STATUS_FINISHED
-};
-static void prompt(void)
-{
-    volatile LiveMailbox *m = &live_mailbox;
-    uint32_t state = m->prompt_state;
-    if (state == PROMPT_QUEUED)
-    {
-        uint32_t queued = PROMPT_QUEUED;
-        if (!__atomic_compare_exchange_n(&m->prompt_state, &queued, PROMPT_RUNNING, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-            return;
-        if (!m->enabled || !m->ime_dialog_init || !m->ime_dialog_status || !m->ime_dialog_result || !m->ime_dialog_term || !m->allocation)
-        {
-            m->prompt_result = 1;
-            m->prompt_state = PROMPT_FAILED;
-            return;
-        }
-        /* GT7 rebuilds its own parameters on every open, so ours is
-         * independent. OrbisImeDialogSetting: type is OrbisImeType::Number (4)
-         * at 0x04, maxTextLength at 0x24 is nine digits (100000000 is the
-         * native cap), and the text field buffer is at 0x28. */
-        unsigned char *param = (unsigned char *)(uintptr_t)(m->allocation + LIVE_PROMPT_PARAM);
-        for (unsigned i = 0; i < 0x80; i++)
-            param[i] = 0;
-        *(uint32_t *)(param + 0x00) = m->ime_user_id;
-        *(uint32_t *)(param + 0x04) = 4;
-        *(uint32_t *)(param + 0x24) = 9;
-        *(uintptr_t *)(param + 0x28) = m->allocation + LIVE_PROMPT_TEXT;
-        *(float *)(param + 0x30) = 960.0f;
-        *(float *)(param + 0x34) = 540.0f;
-        /* 0x38 horizontal / 0x3C vertical alignment: leave posx/posy at the
-         * screen centre but ask the system to centre the dialogue on that
-         * point instead of anchoring its top-left corner there. */
-        *(uint32_t *)(param + 0x38) = 1;
-        *(uint32_t *)(param + 0x3C) = 1;
-        /* Start from an empty field so a stale buffer can never leak in. */
-        *(uint16_t *)(uintptr_t)(m->allocation + LIVE_PROMPT_TEXT) = 0;
-        m->prompt_chars = 0;
-        m->prompt_amount = 0;
-        /* rdi is the OrbisImeDialogSetting, rsi the optional extended one. */
-        int result = ((int (*)(void *, void *))(uintptr_t)m->ime_dialog_init)(param, 0);
-        if (result)
-        {
-            m->prompt_result = (uint32_t)result;
-            m->prompt_state = PROMPT_FAILED;
-            return;
-        }
-        m->prompt_open = 1;
-        m->prompt_result = 0;
-        m->prompt_state = PROMPT_OPEN;
-        return;
-    }
-    if (state == PROMPT_OPEN)
-    {
-        int status = ((int (*)(void))(uintptr_t)m->ime_dialog_status)();
-        m->prompt_dbg_status = (uint32_t)status;
-        if (status == ORBIS_DIALOG_STATUS_RUNNING)
-            return;
-        if (status == ORBIS_DIALOG_STATUS_FINISHED)
-        {
-            /* The real libSceImeDialog validates the caller's OrbisImeDialogResult
-             * before doing anything: if result bytes +4..+0xF are not zero it
-             * returns DIALOG_NOT_FINISHED (0x80BC0032). An uninitialised 16-byte
-             * buffer therefore failed on every single accepted entry. */
-            unsigned char result[16];
-            for (unsigned i = 0; i < 16; i++)
-                result[i] = 0;
-            int got = status == ORBIS_DIALOG_STATUS_FINISHED ? ((int (*)(void *))(uintptr_t)m->ime_dialog_result)(result) : -1;
-            /* The console can still report Finished a frame before the result is
-             * ready; poll again instead of treating DIALOG_NOT_FINISHED as a
-             * cancel. The retry budget reuses prompt_amount, zeroed on open. */
-            if ((uint32_t)got == 0x80bc0032u && m->prompt_amount++ < 120)
-                return;
-            ((int (*)(void))(uintptr_t)m->ime_dialog_term)();
-            m->prompt_open = 0;
-            m->prompt_reserved = (uint32_t)got;
-            m->prompt_dbg_end = *(uint32_t *)result;
-            /* Decide from the text the IME committed into our buffer, not the
-             * end status: GT7's own wrapper only reads offset 0 and the library
-             * cycles several internal states. An empty buffer means cancelled. */
-            const uint16_t *text = (const uint16_t *)(uintptr_t)(m->allocation + LIVE_PROMPT_TEXT);
-            uint32_t amount = 0;
-            int valid = 0, n = 0;
-            for (unsigned i = 0; i < LIVE_PROMPT_TEXT_CHARS && text[i]; i++)
-            {
-                uint16_t c = text[i];
-                if (c < '0' || c > '9')
-                {
-                    valid = 0;
-                    break;
-                }
-                if (amount > (LIVE_MAX_CREDITS - (uint32_t)(c - '0')) / 10)
-                {
-                    valid = 0;
-                    break;
-                }
-                amount = amount * 10 + (uint32_t)(c - '0');
-                valid = 1;
-                n = i + 1;
-            }
-            m->prompt_chars = n;
-            if (!valid)
-            {
-                m->prompt_state = PROMPT_CANCELLED;
-                return;
-            }
-            m->prompt_amount = amount;
-            /* Queue the value through the same native credit path as the live
-             * settings; pump() applies it later in this same frame. */
-            uintptr_t object = *(volatile uintptr_t *)(m->base + 0x066e9648);
-            if (!object || *(volatile uintptr_t *)object != m->base + 0x053edca8 || m->state == LIVE_QUEUED || m->state == LIVE_RUNNING)
-            {
-                m->prompt_result = 3;
-                m->prompt_state = PROMPT_FAILED;
-                return;
-            }
-            m->expected_object = object;
-            m->expected_amount = *(volatile uint32_t *)(object + 0x14c);
-            m->amount = amount;
-            m->observed = 0;
-            m->sequence++;
-            m->prompt_result = 0;
-            m->prompt_state = PROMPT_APPLIED;
-            m->state = LIVE_QUEUED;
-            return;
-        }
-        /* No dialog is running (it never opened or was closed externally). */
-        m->prompt_open = 0;
-        m->prompt_state = PROMPT_CANCELLED;
-        return;
-    }
-}
 __attribute__((visibility("hidden"))) void live_frame(void *context, float delta_time)
 {
     __atomic_add_fetch(&live_mailbox.heartbeat, 1, __ATOMIC_RELAXED);
     live_mailbox.context = (uintptr_t)context;
     apply_hud();
     /* Execute before entering the original callback's own locks. */
-    set_wheel_width();
-    set_wheel_geometry();
-    set_engine_swap();
-    credit_watch();
-    prompt();
-    pump();
+    menu_watch();
     menu_call();
     menu_attach_on_frame();
     ((void (*)(void *, float))(uintptr_t)live_mailbox.original)(context, delta_time);
-    /* GT7 rebuilds the riding-car snapshot while processing Car Settings.
-     * Sample only after the native UI callback has released its rebuild path. */
-    sample_car();
 }

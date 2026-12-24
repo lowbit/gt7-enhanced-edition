@@ -1,10 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "config.h"
 #include "live_bridge.h"
+#include "mods.h"
+#include "report.h"
+#include "page.h"
+#include "career_start.h"
+#include "paths.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,11 +26,13 @@
 #include <sys/syscall.h>
 #include <sys/user.h>
 #include <ps5/kernel.h>
-#include <pthread.h>
 #include <stdatomic.h>
-#include "career_import.h"
+#include "career_jobs.h"
 #include "engine.h"
+#include "form.h"
 #include "notify.h"
+#include "startup.h"
+#include "takeover.h"
 
 typedef struct
 {
@@ -36,32 +44,22 @@ typedef struct
 } AppInfo;
 extern int sceKernelGetAppInfo(pid_t, AppInfo *);
 #endif
-#define VERSION "00.41.26-11-23_0924"
+#define VERSION "1.0.0"
 #ifndef PORT
 #define PORT 7210
 #endif
-static const char *root = "/data/gt7p";
+static const char *root = DATA_DIR;
 static char token[33], message[256] = "";
 static Config config;
-static int live_settings_enabled(void)
-{
-    return (config.mask & LIVE_SETTINGS_BIT) != 0;
-}
-#ifndef PS5
-/* Host preview: the live bridge and its pad shortcut exist only on PS5. */
-static void gt7_live_pad_configure(int enabled) { (void)enabled; }
-static void gt7_live_pad_poll(void) {}
-static int gt7_live_credit_auto_poll(void) { return -1; }
-static int gt7_rev_limit_tick(void) { return -1; }
-#endif
+static int feature_on(unsigned feature) { return (config.mask & FEATURE_BIT(feature)) != 0; }
 
-static int broken;
 static volatile sig_atomic_t stopping;
 #ifdef PS5
 static atomic_int startup_pending;
 static int update_notification_sent;
 static pthread_t startup_thread;
 static int startup_thread_created;
+static int icon_leaves; /* the player stops for good */
 #endif
 static void stop(int sig)
 {
@@ -116,6 +114,24 @@ static void response(int fd, int code, const char *type, const char *body)
     int z = snprintf(h, sizeof(h), "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: frame-ancestors 'none'\r\nConnection: close\r\n\r\n", code, code == 200 ? "OK" : "Error", type, n);
     if (z > 0 && (size_t)z < sizeof(h) && !transfer(fd, h, (size_t)z))
         transfer(fd, body, n);
+    if (code == 200)
+        return;
+    /* A refused request can have a body that nobody read. Closed like that, the
+     * connection is reset and the answer can be lost on its way. */
+    struct timeval wait = {0, 200000};
+    char rest[4096];
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
+    shutdown(fd, SHUT_WR);
+    for (int i = 0; i < 16 && recv(fd, rest, sizeof(rest), 0) > 0; i++)
+        ;
+}
+/* The pages are stored packed; every browser takes gzip. */
+static void page_response(int fd, const unsigned char *page, size_t n)
+{
+    char h[384];
+    int z = snprintf(h, sizeof(h), "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Encoding: gzip\r\nContent-Length: %zu\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: frame-ancestors 'none'\r\nConnection: close\r\n\r\n", n);
+    if (z > 0 && (size_t)z < sizeof(h) && !transfer(fd, h, (size_t)z))
+        transfer(fd, page, n);
 }
 #if defined(PS5) && defined(GT7_DIAGNOSTICS)
 /* Convert the JSON-like property maps embedded in resolved VM binding objects
@@ -375,36 +391,8 @@ static int live_binding_feed(char *out, size_t cap, unsigned *rows, unsigned *ob
 #endif
 }
 #endif
-#ifdef PS5
-/* Decode the text parameter used by the reusable notification endpoint. */
-static size_t decode_query_text(const char *src, char *dst, size_t cap)
-{
-    size_t n = 0;
-    while (*src && n + 1 < cap)
-    {
-        if (*src == '+')
-        {
-            dst[n++] = ' ';
-            src++;
-            continue;
-        }
-        if (*src == '%' && src[1] && src[2])
-        {
-            unsigned hi, lo;
-            if (sscanf(src + 1, "%1x%1x", &hi, &lo) == 2)
-            {
-                dst[n++] = (char)((hi << 4) | lo);
-                src += 3;
-                continue;
-            }
-        }
-        dst[n++] = *src++;
-    }
-    dst[n] = 0;
-    return n;
-}
-#endif
-static int running_gt7(void)
+/* The process of GT7, 0 when it is closed, -1 when that cannot be told. */
+static int process_of_gt7(void)
 {
 #ifdef PS5
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
@@ -438,7 +426,7 @@ static int running_gt7(void)
             }
             if (!memcmp(a.title_id, "PPSA01317", 9) || !memcmp(a.title_id, "PPSA01316", 9))
             {
-                found = 1;
+                found = k->ki_pid;
                 break;
             }
         }
@@ -449,6 +437,12 @@ static int running_gt7(void)
 #else
     return 0;
 #endif
+}
+/* 1, 0 or -1 */
+static int running_gt7(void)
+{
+    int pid = process_of_gt7();
+    return pid > 0 ? 1 : pid;
 }
 #ifdef PS5
 /* The compiled Race Info Display selection is converted into widget paths and
@@ -674,54 +668,6 @@ static int race_json_load(const char *cursor)
            !cursor[strspn(cursor, " \t\r\n")];
 }
 
-static int race_menu_load_legacy(void)
-{
-    char path[512];
-    int length = snprintf(path, sizeof(path), "%s/race-info-display.txt", root);
-    if (length < 0 || (size_t)length >= sizeof(path))
-        return 0;
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return 0;
-    char line[256];
-    while (race_menu_count < LIVE_MENU_MAX && fgets(line, sizeof(line), f))
-    {
-        size_t n = strlen(line);
-        if (n == sizeof(line) - 1 && line[n - 1] != '\n')
-        {
-            int c;
-            while ((c = fgetc(f)) != '\n' && c != EOF)
-                ;
-            continue;
-        }
-        char *name = line + strspn(line, " \t");
-        n = strlen(name);
-        while (n && strchr(" \t\r\n", name[n - 1]))
-            name[--n] = 0;
-        if (!n || name[0] == '#' || n >= LIVE_MENU_LABEL)
-            continue;
-        for (size_t i = 0; i < sizeof(race_menu_groups) / sizeof(race_menu_groups[0]); i++)
-        {
-            const RaceMenuGroup *group = &race_menu_groups[i];
-            if (strcmp(name, group->label))
-                continue;
-            unsigned j = 0;
-            while (j < race_menu_count && race_menu_selection[j] != group)
-                j++;
-            if (j == race_menu_count)
-            {
-                race_menu_selection[j] = group;
-                memcpy(race_menu_labels[j], name, n + 1);
-                race_menu_dividers[j] = j == 0 ? LIVE_MENU_DIVIDER : 0;
-                race_menu_count++;
-            }
-            break;
-        }
-    }
-    fclose(f);
-    return 1;
-}
-
 static int race_menu_read(const char *path)
 {
     FILE *file = fopen(path, "rb");
@@ -757,18 +703,16 @@ static void race_menu_load(void)
         return;
     if (access(path, F_OK) && errno == ENOENT)
     {
-        int legacy = race_menu_load_legacy();
-        if (!legacy)
-            (void)race_json_load(race_menu_default_json);
+        (void)race_json_load(race_menu_default_json);
         if (race_menu_save())
-            notify("Race Info Display: could not create JSON.");
+            notify("Race Display: could not create JSON.");
         return;
     }
     if (race_menu_read(path))
         return;
     race_menu_clear();
     (void)race_json_load(race_menu_default_json);
-    notify("Race Info Display: could not read JSON. Using the default menu.");
+    notify("Race Display: could not read JSON. Using the default menu.");
 }
 #endif
 #ifdef PS5
@@ -908,7 +852,7 @@ static void race_menu_reload(void)
         return;
     previous = current;
     if (race_menu_replace(path, NULL))
-        notify("Race Info Display: JSON reload failed. Keeping the previous settings.");
+        notify("Race Display: JSON reload failed. Keeping the previous settings.");
 }
 
 static const char *race_menu_toggle(unsigned index)
@@ -995,7 +939,7 @@ static void hud_menu_tick(void)
         unsigned index = events[handled % LIVE_MENU_EVENTS];
         const char *error = race_menu_toggle(index);
         if (error)
-            notify("Race Info Display: %s could not be toggled because %s.",
+            notify("Race Display: %s could not be toggled because %s.",
                    index < race_menu_count ? race_menu_selection[index]->label : "this group",
                    error);
         handled++;
@@ -1007,11 +951,9 @@ static void hud_menu_tick(void)
         gt7_live_menu_acknowledge(pid, handled, hidden, race_menu_count);
     }
 }
-#endif
 static void hud_tick(void)
 {
-#ifdef PS5
-    if (!(config.mask & LIVE_SETTINGS_BIT) || running_gt7() <= 0)
+    if (!feature_on(FEATURE_RACE_INFO_DISPLAY) || running_gt7() <= 0)
         return;
     if (gt7_hud_read(&hud_state))
         return;
@@ -1026,8 +968,8 @@ static void hud_tick(void)
             }
     if (!same)
         gt7_hud_set((const char (*)[LIVE_HUD_PATH])hud_hidden, hud_hidden_count);
-#endif
 }
+#endif
 static int engine_ready(void)
 {
 #ifdef PS5
@@ -1046,6 +988,7 @@ static int engine_active(void)
     return 0;
 #endif
 }
+#ifdef PS5
 static int port_in_use(unsigned port)
 {
     int s = socket(AF_INET, SOCK_STREAM, 0);
@@ -1059,7 +1002,16 @@ static int port_in_use(unsigned port)
     close(s);
     return r == 0;
 }
-#ifdef PS5
+#define OTHER_ENGINE "Another patch engine handles the start of GT7. Restart the PS5 and load only GT7 Enhanced Edition."
+/* The other one keeps its hook, unless that has come apart: then its pointer would
+ * lead the next start of a game, an app or a payload into nothing. */
+static int other_engine(void)
+{
+    if (!port_in_use(23916) && !port_in_use(23900) && !port_in_use(7211))
+        return 0;
+    strcpy(message, gt7_engine_rescue() ? "Restart the PS5 now. Until then start no game, no app and no payload." : OTHER_ENGINE);
+    return 1;
+}
 static int wait_for_gt7_launch(void)
 {
     /* LaunchApp queues an asynchronous request and its return value is not a
@@ -1073,36 +1025,57 @@ static int wait_for_gt7_launch(void)
     return 0;
 }
 #endif
-static int start_engine(void)
+static int start_engine_locked(void)
 {
     if (engine_ready())
         return 0;
-    if (broken)
-    {
-        strcpy(message, "Engine is unavailable. Reboot before retrying.");
-        return -1;
-    }
 #ifdef PS5
-    if (port_in_use(23916) || port_in_use(23900) || port_in_use(7211))
+    EngineHook hook;
+    gt7_engine_hook(&hook);
+    if (hook.damaged) /* before other_engine: the port may be our own */
     {
-        strcpy(message, "Another patch engine is running. Reboot and load only GT7Patcher.");
+        snprintf(message, sizeof(message), "%s.", hook.problem);
+        notify("GT7 EE: %s", message);
         return -1;
     }
-    if (gt7_engine_start())
-    {
-        broken = 1;
-        strcpy(message, "Could not verify the GT7 launch hook. Reboot before retrying.");
-        notify("GT7Patcher: engine startup failed. Reboot before retrying.");
+    if (!gt7_engine_active() && other_engine())
         return -1;
+    int result = gt7_engine_start();
+    gt7_engine_hook(&hook);
+    switch (result)
+    {
+    case ENGINE_STARTED:
+        strcpy(message, "The engine is started.");
+        return 0;
+    case ENGINE_LATER:
+        strcpy(message, "The engine cannot be reached right now. Try again in a moment.");
+        return -1;
+    case ENGINE_OTHER:
+        strcpy(message, OTHER_ENGINE);
+        break;
+    case ENGINE_REFUSED: /* what is said while this lasts comes from the hook itself */
+        strcpy(message, "The engine is started.");
+        notify("GT7 EE: %s.", *hook.problem ? hook.problem : "The launch hook is not in yet. GT7 EE keeps trying");
+        return -1;
+    default:
+        strcpy(message, "The launch hook could not be set up on this firmware. GT7 starts unchanged.");
     }
-    strcpy(message, "GT7 launch hook is ready. You can launch GT7 now.");
-    notify("GT7Patcher is ready. You can launch GT7 now.");
-    return 0;
+    notify("GT7 EE: %s", message);
+    return -1;
 #else
-    (void)port_in_use;
     strcpy(message, "Host preview only: the console patch engine is unavailable here.");
     return -1;
 #endif
+}
+/* The web interface and the startup thread (waiting for GT7 to close) can both
+ * start the engine. */
+static int start_engine(void)
+{
+    static pthread_mutex_t starting = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&starting);
+    int r = start_engine_locked();
+    pthread_mutex_unlock(&starting);
+    return r;
 }
 static int make_dirs(const char *path)
 {
@@ -1122,27 +1095,27 @@ static int make_dirs(const char *path)
 }
 static int initialize(void)
 {
-    if (make_dirs(root) || initialize_config(root, &config))
+    if (make_dirs(root))
         return -1;
 #ifdef PS5
-    /* Remove only the payload's obsolete files after validating config.json. */
-    const char *legacy_dirs[] = {"/data/gt7p/patches", "/data/gt7p/patches/xml_prospero"};
-    struct stat info;
-    if (!lstat(legacy_dirs[0], &info) && S_ISDIR(info.st_mode))
-    {
-        if (!lstat(legacy_dirs[1], &info) && S_ISDIR(info.st_mode))
-        {
-            unlink("/data/gt7p/patches/xml_prospero/PPSA01317.xml");
-            rmdir(legacy_dirs[1]);
-        }
-        if (rmdir(legacy_dirs[0]) && errno != ENOENT)
-            notify("GT7Patcher: legacy patches directory could not be removed.");
-    }
+    char notice[256];
+    (void)takeover_run(GT7PATCHER_DIR, root, notice, sizeof(notice));
+    if (notice[0])
+        notify("GT7 EE: %s", notice);
 #endif
+    int configured = initialize_config(root, &config);
+    if (configured < 0)
+        return -1;
+#ifdef PS5
+    if (configured)
+        notify("GT7 EE: the settings file was damaged. Starting with the defaults; the old file is config.invalid.json.");
+#endif
+    mods_start(root);
+    career_start_begin(root);
 #ifdef PS5
     race_menu_load();
     if (!race_apply_saved())
-        notify("Race Info Display: JSON HUD settings exceed the hide-list limits.");
+        notify("Race Display: JSON HUD settings exceed the hide-list limits.");
 #endif
     unsigned char random[16];
     FILE *f = fopen("/dev/urandom", "rb");
@@ -1157,32 +1130,83 @@ static int initialize(void)
     return 0;
 }
 #ifdef PS5
+static int is_stopping(void) { return stopping; }
+static void start_saves(void)
+{
+    (void)career_start(running_gt7);
+    atomic_store(&startup_pending, 0);
+}
+static void tell_waiting(void) { strcpy(message, "Making a copy of the online save. Wait before you start GT7."); }
+static void tell_ready(int copied, const char *why)
+{
+    if (copied > 0)
+    {
+        strcpy(message, "GT7 launch hook is ready. You can launch GT7 now.");
+        notify("GT7 EE is ready. You can launch GT7 now.");
+        return;
+    }
+    snprintf(message, sizeof(message), "GT7 launch hook is ready, but the online save is not copied yet. %.180s", why);
+    notify("GT7 EE is ready, but your online save is not copied yet. %s", why);
+}
 static void *startup(void *unused)
 {
     (void)unused;
     int icon = gt7_install_icon();
     if (icon)
     {
-        strcpy(message, "GT7Patcher is running on port 7210. Home-screen installation failed; details are in /data/gt7p/startup.log. You can still start the engine here.");
-        notify("GT7Patcher: shortcut installation failed. Open console port 7210.");
+        strcpy(message, "GT7 Enhanced Edition is running on port 7210. Home-screen installation failed; details are in " DATA_DIR "/startup.log. You can still start the engine here.");
+        notify("GT7 EE: shortcut installation failed. Open console port 7210.");
     }
-    if (config.autostart)
+    int game = config.autostart ? running_gt7() : 0;
+    if (config.autostart && game < 0)
     {
-        int game = running_gt7();
-        if (game)
-        {
-            strcpy(message, game > 0 ? "Automatic start skipped: close GT7, then start the engine." : "Automatic start skipped: could not check whether GT7 is closed.");
-            notify("GT7Patcher: automatic start skipped. Close GT7 and start the engine from the web interface.");
-        }
-        else
-            start_engine();
+        strcpy(message, "Automatic start skipped: could not check whether GT7 is closed.");
+        notify("GT7 EE: automatic start skipped. Close GT7 and start the engine from the web interface.");
     }
-    else if (!icon)
-        notify("GT7Patcher: open the home-screen shortcut or console port 7210.");
-    atomic_store(&startup_pending, 0);
+    else if (config.autostart && game > 0)
+    {
+        strcpy(message, "GT7 is running without this engine. The engine starts as soon as GT7 is closed.");
+        notify("GT7 EE: the engine starts when you close GT7. Close it before playing on.");
+    }
+    else if (!config.autostart && !icon)
+        notify("GT7 EE: open the home-screen shortcut or console port 7210.");
+    static const StartupCalls calls = {is_stopping, running_gt7, engine_ready, engine_active, start_engine, start_saves, career_online_copied, tell_waiting, tell_ready};
+    startup_run(&calls, config.autostart, game);
     return NULL;
 }
 #endif
+/* What the career check did at the last start, and who is not asked any more. */
+static void start_check_reply(int fd)
+{
+    char reply[1024];
+    int n = career_start_json(config.career_check && feature_on(FEATURE_OFFLINE_MODE), reply, sizeof(reply));
+    response(fd, n > 0 ? 200 : 500, "application/json", n > 0 ? reply : "{}");
+}
+/* The text a player can copy into an issue. */
+static void report_reply(int fd)
+{
+    static char text[REPORT_SIZE + 1];
+    char balance[600] = "", career[160];
+    LaunchCheck check = {0};
+    const char *stage = "";
+    char failed[PATCH_FAILURE_SIZE] = "";
+    unsigned launches = 0;
+    ReportFacts facts = {.version = VERSION, .check = &check, .config = &config, .balance = balance, .career = career, .failed = failed, .root = root};
+    mods_report(balance, sizeof(balance));
+    career_start_report(career, sizeof(career));
+#ifdef PS5
+    gt7_engine_launch_check(&check);
+    int game = process_of_gt7();
+    gt7_engine_launch_status(game, &launches, NULL, &stage, failed);
+    facts.firmware = kernel_get_fw_version() >> 16;
+    facts.firmware_known = gt7_firmware_known();
+    facts.running = game > 0 ? 1 : game;
+#endif
+    facts.stage = stage;
+    facts.launches = launches;
+    report_write(&facts, text);
+    response(fd, 200, "text/plain", text);
+}
 static void json_status(int fd)
 {
     char body[4096];
@@ -1192,9 +1216,13 @@ static void json_status(int fd)
     /* A crashed/exited GT7 process can leave stale bridge addresses briefly
      * visible to the kernel. Do not probe live memory while the game is not
      * confirmed running; status must remain a safe recovery endpoint. */
-    int game_running = running_gt7();
+    int game = process_of_gt7(), game_running = game > 0 ? 1 : game;
     if (atomic_load(&startup_pending))
-        status_message = "GT7Patcher is available on port 7210. Preparing the home-screen shortcut and saved startup option.";
+        status_message = "GT7 Enhanced Edition is available on port 7210. Preparing the home-screen shortcut and saved startup option.";
+    EngineHook hook;
+    gt7_engine_hook(&hook);
+    if (*hook.problem)
+        status_message = hook.problem;
 #endif
     n += (size_t)snprintf(body + n, sizeof(body) - n, "{\"version\":\"%s\",\"token\":\"%s\",\"engineRunning\":%s,\"engineActive\":%s,\"gameRunning\":%d,\"message\":\"%s\"", VERSION, token, engine_ready() ? "true" : "false", engine_active() ? "true" : "false",
 #ifdef PS5
@@ -1208,70 +1236,34 @@ static void json_status(int fd)
         unsigned requests = 0;
         int pid = 0;
         const char *stage = "";
-        gt7_engine_launch_status(&requests, &pid, &stage);
-        n += (size_t)snprintf(body + n, sizeof(body) - n, ",\"launch\":{\"requests\":%u,\"pid\":%d,\"stage\":\"%s\"}", requests, pid, stage);
+        char failure[PATCH_FAILURE_SIZE];
+        gt7_engine_launch_status(game, &requests, &pid, &stage, failure);
+        n += (size_t)snprintf(body + n, sizeof(body) - n, ",\"launch\":{\"requests\":%u,\"pid\":%d,\"stage\":\"%s\",\"failed\":\"%s\"}", requests, pid, stage, failure);
+        n += (size_t)snprintf(body + n, sizeof(body) - n, ",\"hook\":{\"state\":\"%s\",\"address\":\"%#lx\",\"locked\":%s,\"repairs\":%u,\"problem\":\"%s\"}",
+                              hook.state, (unsigned long)hook.address, hook.locked ? "true" : "false", hook.repairs, hook.problem);
     }
 #endif
-    n += (size_t)snprintf(body + n, sizeof(body) - n, ",\"config\":{\"mask\":%u,\"preset\":%d,\"units\":%d,\"language\":%d,\"country\":%d,\"speed\":%d,\"mass\":%d,\"power\":%d,\"torque\":%d,\"temperature\":%d,\"autostart\":%d,\"aspect\":%d,\"important\":%d},\"features\":[", config.mask, config.preset, config.units, config.language, config.country, config.speed, config.mass, config.power, config.torque, config.temperature, config.autostart, config.aspect, config.important_dismissed);
-    /* Original feature labels and notes contain no JSON quoting characters; verify at generation. */
+    n += (size_t)snprintf(body + n, sizeof(body) - n, ",\"config\":{\"patches\":[");
+    for (unsigned i = 0, listed = 0; i < PATCH_COUNT; i++)
+        if (feature_on(i))
+            n += (size_t)snprintf(body + n, sizeof(body) - n, "%s\"%s\"", listed++ ? "," : "", feature_source(i));
+    n += (size_t)snprintf(body + n, sizeof(body) - n, "],\"preset\":%d,\"units\":%d,\"language\":%d,\"country\":%d,\"speed\":%d,\"mass\":%d,\"power\":%d,\"torque\":%d,\"temperature\":%d,\"autostart\":%d,\"aspect\":%d,\"important\":%d,\"career_check\":%d},\"features\":[", config.preset, config.units, config.language, config.country, config.speed, config.mass, config.power, config.torque, config.temperature, config.autostart, config.aspect, config.important_dismissed, config.career_check);
+    /* Names and notes contain no JSON quoting characters; generate.py checks. */
     for (unsigned i = 0; i < PATCH_COUNT; i++)
-        n += (size_t)snprintf(body + n, sizeof(body) - n, "%s{\"name\":\"%s\",\"note\":\"%s\",\"lines\":%u}", i ? "," : "", feature_name(i), feature_note(i), feature_count(i));
-    n += (size_t)snprintf(body + n, sizeof(body) - n, "],\"live\":{\"creditPrompt\":{");
-#ifdef PS5
-    Gt7CreditPrompt credit_prompt;
-    if ((config.mask & LIVE_SETTINGS_BIT) && !atomic_load(&startup_pending) && game_running > 0 && !gt7_live_credit_prompt_read(&credit_prompt))
-        n += (size_t)snprintf(body + n, sizeof(body) - n, "\"available\":true,\"state\":%u,\"result\":%u,\"amount\":%u,\"chars\":%u", credit_prompt.state, credit_prompt.result, credit_prompt.amount, credit_prompt.chars);
-    else
-#endif
-        n += (size_t)snprintf(body + n, sizeof(body) - n, "\"available\":false,\"state\":null,\"result\":null,\"amount\":null,\"chars\":null");
-    n += (size_t)snprintf(body + n, sizeof(body) - n, "}");
-    n += (size_t)snprintf(body + n, sizeof(body) - n, ",\"wheelWidth\":{");
-#ifdef PS5
-    Gt7WheelWidth width;
-    if ((config.mask & LIVE_SETTINGS_BIT) && !atomic_load(&startup_pending) && game_running > 0 && !gt7_wheel_width_read(&width))
-        n += (size_t)snprintf(body + n, sizeof(body) - n, "\"available\":true,\"front\":%d,\"rear\":%d,\"modelCode\":%u,\"sequence\":%u", width.front, width.rear, width.model_code, width.sequence);
-    else
-#endif
-        n += (size_t)snprintf(body + n, sizeof(body) - n, "\"available\":false,\"front\":null,\"rear\":null,\"modelCode\":null,\"sequence\":null");
-    n += (size_t)snprintf(body + n, sizeof(body) - n, "},\"wheelGeometry\":{");
-#ifdef PS5
-    Gt7WheelGeometry geometry;
-    if ((config.mask & LIVE_SETTINGS_BIT) && !atomic_load(&startup_pending) && game_running > 0 && !gt7_wheel_geometry_read(&geometry))
-        n += (size_t)snprintf(body + n, sizeof(body) - n, "\"available\":true,\"inchUp\":%d,\"offsetFront\":%d,\"offsetRear\":%d,\"hubFront\":%d,\"hubRear\":%d,\"modelCode\":%u", geometry.inch_up, geometry.offset_front, geometry.offset_rear, geometry.hub_front, geometry.hub_rear, geometry.model_code);
-    else
-#endif
-        n += (size_t)snprintf(body + n, sizeof(body) - n, "\"available\":false,\"inchUp\":null,\"offsetFront\":null,\"offsetRear\":null,\"hubFront\":null,\"hubRear\":null,\"modelCode\":null");
-    n += (size_t)snprintf(body + n, sizeof(body) - n, "},\"engineSwap\":{");
-#ifdef PS5
-    Gt7EngineSwap swap;
-    if ((config.mask & LIVE_SETTINGS_BIT) && !atomic_load(&startup_pending) && game_running > 0 && !gt7_engine_swap_read(&swap))
-        n += (size_t)snprintf(body + n, sizeof(body) - n, "\"available\":true,\"category\":%u,\"modelCode\":%u", swap.category, swap.model_code);
-    else
-#endif
-        n += (size_t)snprintf(body + n, sizeof(body) - n, "\"available\":false,\"category\":null,\"modelCode\":null");
-    n += (size_t)snprintf(body + n, sizeof(body) - n, "},\"revLimit\":{");
-#ifdef PS5
-    Gt7RevLimit rev;
-    if ((config.mask & LIVE_SETTINGS_BIT) && !atomic_load(&startup_pending) && game_running > 0 && !gt7_rev_limit_read(&rev))
-        n += (size_t)snprintf(body + n, sizeof(body) - n, "\"available\":true,\"maxRpm\":%u,\"idleRpm\":%u,\"redRpm\":%u,\"nativeRpm\":%u,\"increase\":%u,\"applied\":%s,\"dialAddr\":%llu,\"dialScale\":%u,\"dialRed\":%u", (unsigned)rev.max_rpm, (unsigned)rev.idle_rpm, (unsigned)rev.red_rpm, (unsigned)rev.native_rpm, (unsigned)rev.increase, rev.applied ? "true" : "false", (unsigned long long)rev.dial_addr, (unsigned)rev.dial_scale, (unsigned)rev.dial_red);
-    else
-#endif
-        n += (size_t)snprintf(body + n, sizeof(body) - n, "\"available\":false,\"maxRpm\":null,\"idleRpm\":null,\"redRpm\":null,\"nativeRpm\":null,\"increase\":null,\"applied\":false,\"dialAddr\":null,\"dialScale\":null,\"dialRed\":null");
-    n += (size_t)snprintf(body + n, sizeof(body) - n, "},\"freeCamera\":{");
+        n += (size_t)snprintf(body + n, sizeof(body) - n, "%s{\"id\":\"%s\",\"name\":\"%s\",\"note\":\"%s\"}", i ? "," : "", feature_source(i), feature_name(i), feature_note(i));
+    n += (size_t)snprintf(body + n, sizeof(body) - n, "],\"freeCamera\":{");
 #ifdef PS5
     Gt7FreeCamera free_camera;
-    if ((config.mask & (FREE_PHOTO_CAMERA_BIT | LIVE_SETTINGS_BIT)) == (FREE_PHOTO_CAMERA_BIT | LIVE_SETTINGS_BIT) && !atomic_load(&startup_pending) && game_running > 0 && !gt7_free_camera_read(&free_camera))
+    if (feature_on(FEATURE_FREE_PHOTO_CAMERA) && !atomic_load(&startup_pending) && game_running > 0 && !gt7_free_camera_read(&free_camera))
         n += (size_t)snprintf(body + n, sizeof(body) - n,
-                              "\"available\":true,\"normalMultiplier\":%u,\"fastMultiplier\":%u,\"verticalMultiplier\":%u,"
-                              "\"nativeNormalMultiplier\":6,\"nativeFastMultiplier\":12,\"nativeVerticalMultiplier\":1",
+                              "\"available\":true,\"normalMultiplier\":%u,\"fastMultiplier\":%u,\"verticalMultiplier\":%u",
                               (unsigned)free_camera.normal_multiplier, (unsigned)free_camera.fast_multiplier,
                               (unsigned)free_camera.vertical_multiplier);
     else
 #endif
         n += (size_t)snprintf(body + n, sizeof(body) - n,
-                              "\"available\":false,\"normalMultiplier\":null,\"fastMultiplier\":null,\"verticalMultiplier\":null,"
-                              "\"nativeNormalMultiplier\":6,\"nativeFastMultiplier\":12,\"nativeVerticalMultiplier\":1");
-    snprintf(body + n, sizeof(body) - n, "}}}");
+                              "\"available\":false,\"normalMultiplier\":null,\"fastMultiplier\":null,\"verticalMultiplier\":null");
+    snprintf(body + n, sizeof(body) - n, "}}");
     response(fd, 200, "application/json", body);
 }
 /* Career import (Career tab). An uploaded online save is a full save image
@@ -1282,6 +1274,16 @@ static void career_reply(int fd, int code, char *text)
 {
     response(fd, code, code == 200 ? "application/json" : "text/plain", text ? text : "Out of memory");
     free(text);
+}
+static void stop_refused(int fd)
+{
+    EngineHook hook;
+    gt7_engine_hook(&hook);
+    if (hook.damaged)
+        snprintf(message, sizeof(message), "%s.", hook.problem);
+    else
+        strcpy(message, "The launch hook could not be taken out, so GT7 Enhanced Edition runs on. Try again, or restart the PS5.");
+    response(fd, 409, "text/plain", message);
 }
 #endif
 static void career_get(int fd, const char *path)
@@ -1317,10 +1319,14 @@ static void career_get(int fd, const char *path)
         close(in);
         return;
     }
-    if (!strcmp(path, "/api/career") || !strcmp(path, "/api/career?rescan=1"))
+    int job = !strcmp(path, "/api/career/job");
+    if (job || !strcmp(path, "/api/career") || !strcmp(path, "/api/career?rescan=1"))
     {
         char *text = NULL;
-        int code = career_state(path[11] == '?', &text);
+        uint32_t foreground = 0;
+        if (!job)
+            gt7_foreground_user(&foreground);
+        int code = job ? career_job(&text) : career_state(path[11] == '?', foreground, &text);
         career_reply(fd, code, text);
         return;
     }
@@ -1341,7 +1347,7 @@ static void career_post(int fd, const char *path, char *body, size_t have, size_
         char file[256], part[256];
         if (!length || career_upload_path(path + 19, file, sizeof(file), part, sizeof(part)))
         {
-            response(fd, 400, "text/plain", "Use a file name made of letters, digits, dots, dashes and underscores.");
+            response(fd, 400, "text/plain", "Unknown player, or a file name with more than letters, digits, dots, dashes and underscores.");
             return;
         }
         int out = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0755);
@@ -1385,20 +1391,7 @@ static void career_post(int fd, const char *path, char *body, size_t have, size_
     }
     form[length] = 0;
     char *text = NULL;
-    int code;
-    if (!strcmp(path, "/api/career/move"))
-        code = career_move(form, &text);
-    else if (!strcmp(path, "/api/career/restore"))
-        code = career_restore(form, &text);
-    else if (!strcmp(path, "/api/career/delete"))
-        code = career_delete(form, &text);
-    else if (!strcmp(path, "/api/career/remove-added"))
-        code = career_remove_added(form, &text);
-    else
-    {
-        response(fd, 404, "text/plain", "Not found");
-        return;
-    }
+    int code = career_post_action(path + 12, form, &text);
     career_reply(fd, code, text);
     return;
 #else
@@ -1408,6 +1401,12 @@ static void career_post(int fd, const char *path, char *body, size_t have, size_
     (void)length;
     response(fd, 404, "text/plain", "Not found");
 #endif
+}
+/* Another website can point its own name at the PS5 and would then count as this page: only addresses are answered. */
+static int host_is_address(const char *host)
+{
+    host += strspn(host, " ");
+    return !strncmp(host, "localhost", 9) ? !host[9] || host[9] == ':' : !host[strspn(host, "0123456789.:")];
 }
 static void serve(int fd)
 {
@@ -1430,7 +1429,8 @@ static void serve(int fd)
         if ((body = strstr(req, "\r\n\r\n")))
             break;
     }
-    if (!body || sscanf(req, "%11s %127s %15s", method, path, proto) != 3)
+    /* A longer path would be cut here, and its rest is no protocol. */
+    if (!body || sscanf(req, "%11s %127s %15s", method, path, proto) != 3 || strncmp(proto, "HTTP/", 5))
     {
         response(fd, 400, "text/plain", "Invalid request");
         return;
@@ -1462,6 +1462,11 @@ static void serve(int fd)
             response(fd, 400, "text/plain", "Unsupported transfer encoding");
             return;
         }
+        if (!strncasecmp(h, "Host:", 5) && !host_is_address(h + 5))
+        {
+            response(fd, 400, "text/plain", "Open this page with the IP address of the PS5.");
+            return;
+        }
         if (!strncasecmp(h, "X-GT7-Token: ", 13) && !strcmp(h + 13, token))
             authorized = 1;
         h = e;
@@ -1469,78 +1474,50 @@ static void serve(int fd)
     if (!strcmp(method, "GET"))
     {
         if (!strcmp(path, "/"))
-            response(fd, 200, "text/html; charset=utf-8", page_html());
+            page_response(fd, page_index, sizeof(page_index));
+        else if (!strcmp(path, "/keys"))
+            page_response(fd, page_keys, sizeof(page_keys));
         else if (!strcmp(path, "/api/status"))
             json_status(fd);
         else if (!strncmp(path, "/api/career", 11) && (!path[11] || path[11] == '?' || path[11] == '/'))
             career_get(fd, path);
-        else if (!strncmp(path, "/api/update-notify", 18) && (!path[18] || path[18] == '?'))
+        else if (!strcmp(path, "/api/start-check"))
+            start_check_reply(fd);
+        else if (!strcmp(path, "/api/report"))
+        {
+            if (authorized)
+                report_reply(fd);
+            else
+                response(fd, 403, "text/plain", "Reload this page before reading the report.");
+        }
+        else if (!strcmp(path, "/api/mods"))
+        {
+            static char reply[32768];
+            int n = mods_status_json(reply, sizeof(reply));
+            response(fd, n > 0 ? 200 : 500, n > 0 ? "application/json" : "text/plain", n > 0 ? reply : "Could not read modifier state.");
+        }
+        else if (!strncmp(path, "/api/update-notify?version=", 27))
         {
 #ifdef PS5
+            const char *version = path + 27;
             if (!authorized)
             {
                 response(fd, 403, "text/plain", "Reload this page before sending a notification.");
                 return;
             }
-            if (update_notification_sent)
+            if (!*version || strlen(version) > 16 || version[strspn(version, "0123456789.")])
             {
-                response(fd, 200, "application/json", "{\"sent\":false}");
+                response(fd, 400, "text/plain", "Unknown version.");
                 return;
             }
-            char *query = strchr(path, '?');
-            char text[192];
-            if (!query || strncmp(query + 1, "text=", 5) || !decode_query_text(query + 6, text, sizeof(text)))
-            {
-                response(fd, 400, "text/plain", "Use /api/update-notify?text=MESSAGE");
-                return;
-            }
-            notify("%s", text);
+            int send_it = !update_notification_sent;
+            if (send_it)
+                notify("GT7 EE: version %s is available.", version);
             update_notification_sent = 1;
-            response(fd, 200, "application/json", "{\"sent\":true}");
+            response(fd, 200, "application/json", send_it ? "{\"sent\":true}" : "{\"sent\":false}");
             return;
 #else
             response(fd, 409, "text/plain", "Notifications are only available on PS5.");
-            return;
-#endif
-        }
-        else if (!strncmp(path, "/api/notify", 11) && (!path[11] || path[11] == '?'))
-        {
-#ifdef PS5
-            if (!authorized)
-            {
-                response(fd, 403, "text/plain", "Reload this page before sending a notification.");
-                return;
-            }
-            char *query = strchr(path, '?');
-            char text[192];
-            if (!query || strncmp(query + 1, "text=", 5) || !decode_query_text(query + 6, text, sizeof(text)))
-            {
-                response(fd, 400, "text/plain", "Use /api/notify?text=MESSAGE");
-                return;
-            }
-            notify("%s", text);
-            response(fd, 200, "application/json", "{\"sent\":true}");
-            return;
-#else
-            response(fd, 409, "text/plain", "Notifications are only available on PS5.");
-            return;
-#endif
-        }
-        else if (!strcmp(path, "/api/live/credit-input"))
-        {
-#ifdef PS5
-            Gt7CreditPrompt prompt;
-            if (gt7_live_credit_prompt_read(&prompt))
-            {
-                response(fd, 409, "text/plain", "Live numeric input is unavailable while supported GT7 is not running.");
-                return;
-            }
-            char body[160];
-            snprintf(body, sizeof(body), "{\"state\":%u,\"result\":%u,\"amount\":%u,\"chars\":%u,\"dbgGot\":%u,\"dbgEnd\":%u,\"dbgStatus\":%u,\"dbgUser\":%u}", prompt.state, prompt.result, prompt.amount, prompt.chars, prompt.dbg_got, prompt.dbg_end, prompt.dbg_status, prompt.dbg_user);
-            response(fd, 200, "application/json", body);
-            return;
-#else
-            response(fd, 409, "text/plain", "Live numeric input is only available while supported GT7 is running on PS5.");
             return;
 #endif
         }
@@ -1834,7 +1811,9 @@ static void serve(int fd)
             unsigned long long address = 0;
             unsigned length = 0, maxhits = 16;
             char text[128] = "";
-            if (!query || sscanf(query, "?addr=%llx&len=%u&text=%127[^&]&max=%u", &address, &length, text, &maxhits) != 4)
+            const char *given = query ? strstr(query, "&text=") : NULL, *most = query ? strstr(query, "&max=") : NULL;
+            if (!given || !most || sscanf(query, "?addr=%llx&len=%u", &address, &length) != 2 || form_value(given + 6, text, sizeof(text)) < 0 ||
+                sscanf(most, "&max=%u", &maxhits) != 1)
             {
                 response(fd, 400, "text/plain", "Use /api/live/find?addr=0xSTART&len=N&text=STR&max=M");
                 return;
@@ -1860,6 +1839,11 @@ static void serve(int fd)
             else
             {
                 plen = (uint32_t)strlen(text);
+                if (plen > sizeof(pattern))
+                {
+                    response(fd, 400, "text/plain", "text can have up to 64 characters.");
+                    return;
+                }
                 memcpy(pattern, text, plen);
             }
             if (!plen)
@@ -1879,31 +1863,6 @@ static void serve(int fd)
             for (uint32_t i = 0; i < count && off < (int)sizeof(reply) - 32; i++)
                 off += snprintf(reply + off, sizeof(reply) - off, "%s\"0x%llx\"", i ? "," : "", (unsigned long long)hits[i]);
             snprintf(reply + off, sizeof(reply) - off, "]}");
-            response(fd, 200, "application/json", reply);
-            return;
-#else
-            response(fd, 409, "text/plain", "Live memory is only available while supported GT7 is running on PS5.");
-            return;
-#endif
-        }
-        else if (!strcmp(path, "/api/live/carptr"))
-        {
-            /* Temporary read-only diagnostic: riding car object pointers. Remove before release. */
-            if (!authorized)
-            {
-                response(fd, 403, "text/plain", "Reload this page before reading live memory.");
-                return;
-            }
-#ifdef PS5
-            uintptr_t implementation = 0, expanded = 0, style = 0;
-            uint32_t model = 0, sequence = 0;
-            if (gt7_live_car_pointers(&implementation, &expanded, &style, &model, &sequence))
-            {
-                response(fd, 409, "text/plain", "Live memory is unavailable while supported GT7 is not running.");
-                return;
-            }
-            char reply[256];
-            snprintf(reply, sizeof(reply), "{\"implementation\":\"0x%llx\",\"expanded\":\"0x%llx\",\"style\":\"0x%llx\",\"modelCode\":%u,\"sequence\":%u}", (unsigned long long)implementation, (unsigned long long)expanded, (unsigned long long)style, model, sequence);
             response(fd, 200, "application/json", reply);
             return;
 #else
@@ -2032,18 +1991,30 @@ static void serve(int fd)
         received += (size_t)r;
     }
     body[length] = 0;
+    static const char *const routes[] = {
+        "/api/config", "/api/start", "/api/game/start", "/api/engine/stop", "/api/payload/stop",
+        "/api/shortcut/reinstall", "/api/mods", "/api/start-check/ask-again", "/api/start-check/new-career", "/api/live/free-camera", "/api/live/hud/config",
+        "/api/live/hud/visibility"};
+    int known = 0;
+    for (unsigned i = 0; i < sizeof(routes) / sizeof(routes[0]); i++)
+        known |= !strcmp(path, routes[i]);
 #ifdef GT7_DIAGNOSTICS
-    if (strncmp(path, "/api/live/probe", 15) && strncmp(path, "/api/live/menu-call", 19) && strncmp(path, "/api/live/snapshot", 18) && strcmp(path, "/api/live/snapshot/clear") && strcmp(path, "/api/config") && strcmp(path, "/api/live/credit-input") && strcmp(path, "/api/live/wheel-width") && strcmp(path, "/api/live/wheel-geometry") && strcmp(path, "/api/live/engine-swap") && strcmp(path, "/api/live/rev-limit") && strcmp(path, "/api/live/free-camera") && strcmp(path, "/api/live/hud/config") && strcmp(path, "/api/live/hud/visibility") && strcmp(path, "/api/start") && strcmp(path, "/api/game/start") && strcmp(path, "/api/shortcut/reinstall") && strcmp(path, "/api/engine/stop") && strcmp(path, "/api/payload/stop"))
-#else
-    if (strcmp(path, "/api/config") && strcmp(path, "/api/live/credit-input") && strcmp(path, "/api/live/wheel-width") && strcmp(path, "/api/live/wheel-geometry") && strcmp(path, "/api/live/engine-swap") && strcmp(path, "/api/live/rev-limit") && strcmp(path, "/api/live/free-camera") && strcmp(path, "/api/live/hud/config") && strcmp(path, "/api/live/hud/visibility") && strcmp(path, "/api/start") && strcmp(path, "/api/game/start") && strcmp(path, "/api/shortcut/reinstall") && strcmp(path, "/api/engine/stop") && strcmp(path, "/api/payload/stop"))
+    known |= !strncmp(path, "/api/live/probe", 15) || !strncmp(path, "/api/live/menu-call", 19) ||
+             !strncmp(path, "/api/live/snapshot", 18);
 #endif
+    if (!known)
     {
         response(fd, 404, "text/plain", "Not found");
         return;
     }
-    if (!strncmp(path, "/api/live/", 10) && !live_settings_enabled())
+    if (!strncmp(path, "/api/live/hud/", 14) && !feature_on(FEATURE_RACE_INFO_DISPLAY))
     {
-        response(fd, 409, "text/plain", "Select and save the Live Settings patch first.");
+        response(fd, 409, "text/plain", "Turn Race Display on first.");
+        return;
+    }
+    if (!strcmp(path, "/api/live/free-camera") && !feature_on(FEATURE_FREE_PHOTO_CAMERA))
+    {
+        response(fd, 409, "text/plain", "Turn Free camera in replays on first.");
         return;
     }
 #ifdef PS5
@@ -2191,109 +2162,6 @@ static void serve(int fd)
 #endif
     }
 #endif
-    if (!strcmp(path, "/api/live/credit-input"))
-    {
-        if (length)
-        {
-            response(fd, 400, "text/plain", "Unexpected request body");
-            return;
-        }
-        if (!(config.mask & LIVE_SETTINGS_BIT))
-        {
-            response(fd, 409, "text/plain", "Select and save the Live Settings patch first.");
-            return;
-        }
-#ifdef PS5
-        int result = gt7_live_credit_prompt_begin();
-        if (result)
-        {
-            response(fd, 409, "text/plain", "Live numeric input is unavailable while supported GT7 is not running.");
-            return;
-        }
-        response(fd, 200, "application/json", "{\"opening\":true}");
-        return;
-#else
-        response(fd, 409, "text/plain", "Live numeric input is only available while supported GT7 is running on PS5.");
-        return;
-#endif
-    }
-    if (!strcmp(path, "/api/live/wheel-width"))
-    {
-        int consumed = 0, front, rear, expected_front, expected_rear;
-        unsigned model_code, sequence;
-        char canonical[160];
-        if (length >= sizeof(canonical) || sscanf(body, "front=%d&rear=%d&expectedFront=%d&expectedRear=%d&modelCode=%u&sequence=%u%n", &front, &rear, &expected_front, &expected_rear, &model_code, &sequence, &consumed) != 6 || consumed != (int)length ||
-            front < INT8_MIN || front > INT8_MAX || rear < INT8_MIN || rear > INT8_MAX || expected_front < INT8_MIN || expected_front > INT8_MAX || expected_rear < INT8_MIN || expected_rear > INT8_MAX || !model_code || !sequence)
-        {
-            response(fd, 400, "text/plain", "Use signed wheel-width values from -128 to 127 and the current car sample.");
-            return;
-        }
-        snprintf(canonical, sizeof(canonical), "front=%d&rear=%d&expectedFront=%d&expectedRear=%d&modelCode=%u&sequence=%u", front, rear, expected_front, expected_rear, model_code, sequence);
-        if (strcmp(body, canonical))
-        {
-            response(fd, 400, "text/plain", "Invalid wheel-width request.");
-            return;
-        }
-        if (!(config.mask & LIVE_SETTINGS_BIT))
-        {
-            response(fd, 409, "text/plain", "Select and save the Live Settings patch first.");
-            return;
-        }
-#ifdef PS5
-        Gt7WheelWidth before = {0, model_code, sequence, (int8_t)expected_front, (int8_t)expected_rear};
-        int result = gt7_wheel_width_set(&before, (int8_t)front, (int8_t)rear);
-        if (result)
-        {
-            response(fd, 409, "text/plain", result == -3 ? "The game has not acknowledged the wheel-width request yet. Do not resubmit; wait for the values to refresh." : result == -2 ? "The selected car or its widths changed since the last refresh. Refresh and retry."
-                                                                                                                                                                                        : "Live bridge is unavailable or the native garage update could not be verified. Start GT7 with the Live Settings patch selected.");
-            return;
-        }
-        strcpy(message, "Wheel widths applied through GT7 garage data.");
-        json_status(fd);
-        return;
-#else
-        response(fd, 409, "text/plain", "Wheel-width editing is only available while supported GT7 is running on PS5.");
-        return;
-#endif
-    }
-    if (!strcmp(path, "/api/live/wheel-geometry"))
-    {
-        int inch, of, orr, hf, hr, einch, eof, eor, ehf, ehr, consumed = 0;
-        unsigned model;
-        char canonical[256];
-        if (length >= sizeof(canonical) || sscanf(body, "inch=%d&offsetFront=%d&offsetRear=%d&hubFront=%d&hubRear=%d&expectedInch=%d&expectedOffsetFront=%d&expectedOffsetRear=%d&expectedHubFront=%d&expectedHubRear=%d&modelCode=%u%n", &inch, &of, &orr, &hf, &hr, &einch, &eof, &eor, &ehf, &ehr, &model, &consumed) != 11 || consumed != (int)length || inch < INT8_MIN || inch > INT8_MAX || einch < INT8_MIN || einch > INT8_MAX || of < INT16_MIN || of > INT16_MAX || orr < INT16_MIN || orr > INT16_MAX || hf < INT16_MIN || hf > INT16_MAX || hr < INT16_MIN || hr > INT16_MAX || eof < INT16_MIN || eof > INT16_MAX || eor < INT16_MIN || eor > INT16_MAX || ehf < INT16_MIN || ehf > INT16_MAX || ehr < INT16_MIN || ehr > INT16_MAX || !model)
-        {
-            response(fd, 400, "text/plain", "Use signed wheel geometry values within the displayed ranges.");
-            return;
-        }
-        snprintf(canonical, sizeof(canonical), "inch=%d&offsetFront=%d&offsetRear=%d&hubFront=%d&hubRear=%d&expectedInch=%d&expectedOffsetFront=%d&expectedOffsetRear=%d&expectedHubFront=%d&expectedHubRear=%d&modelCode=%u", inch, of, orr, hf, hr, einch, eof, eor, ehf, ehr, model);
-        if (strcmp(body, canonical))
-        {
-            response(fd, 400, "text/plain", "Invalid wheel-geometry request.");
-            return;
-        }
-        if (!(config.mask & LIVE_SETTINGS_BIT))
-        {
-            response(fd, 409, "text/plain", "Select and save the Live Settings patch first.");
-            return;
-        }
-#ifdef PS5
-        Gt7WheelGeometry before = {0, model, (int8_t)einch, (int16_t)eof, (int16_t)eor, (int16_t)ehf, (int16_t)ehr};
-        int result = gt7_wheel_geometry_set(&before, (int8_t)inch, (int16_t)of, (int16_t)orr, (int16_t)hf, (int16_t)hr);
-        if (result)
-        {
-            response(fd, 409, "text/plain", result == -3 ? "The game has not acknowledged the wheel-geometry request yet. Do not resubmit; wait for the values to refresh." : result == -2 ? "The selected car or its wheel geometry changed since the last refresh. Refresh and retry."
-                                                                                                                                                                                           : "The native garage update could not be verified. Wheel-offset changes are limited to 127 steps per apply.");
-            return;
-        }
-        strcpy(message, "Wheel geometry applied through GT7 garage data.");
-        json_status(fd);
-        return;
-#else
-        response(fd, 409, "text/plain", "Wheel geometry editing is only available while supported GT7 is running on PS5.");
-        return;
-#endif
-    }
     if (!strcmp(path, "/api/live/hud/visibility"))
     {
 #ifdef PS5
@@ -2321,88 +2189,12 @@ static void serve(int fd)
         response(fd, result == -2 ? 500 : result ? 400
                                                  : 200,
                  "text/plain",
-                 result == -2 ? "Could not save race-info-display.json." : result ? "Invalid Race Info Display settings or HUD hide-list limit exceeded."
-                                                                                  : "Race Info Display settings saved.");
+                 result == -2 ? "Could not save race-info-display.json." : result ? "Invalid Race Display settings or HUD hide-list limit exceeded."
+                                                                                  : "Race Display settings saved.");
 #else
-        response(fd, 409, "text/plain", "Saving Race Info Display settings requires the PS5 payload.");
+        response(fd, 409, "text/plain", "Saving Race Display settings requires the PS5 payload.");
 #endif
         return;
-    }
-    if (!strcmp(path, "/api/live/engine-swap"))
-    {
-        unsigned category, expected, unlock, model;
-        int consumed = 0;
-        char canonical[96];
-        if (length >= sizeof(canonical) || sscanf(body, "category=%u&expected=%u&unlock=%u&modelCode=%u%n", &category, &expected, &unlock, &model, &consumed) != 4 || consumed != (int)length || category > 2 || expected > 2 || unlock > 1 || !model)
-        {
-            response(fd, 400, "text/plain", "Use an engine swap slot from 0 to 2.");
-            return;
-        }
-        snprintf(canonical, sizeof(canonical), "category=%u&expected=%u&unlock=%u&modelCode=%u", category, expected, unlock, model);
-        if (strcmp(body, canonical))
-        {
-            response(fd, 400, "text/plain", "Invalid engine-swap request.");
-            return;
-        }
-        if (!(config.mask & LIVE_SETTINGS_BIT))
-        {
-            response(fd, 409, "text/plain", "Select and save the Live Settings patch first.");
-            return;
-        }
-#ifdef PS5
-        Gt7EngineSwap before = {0, model, (uint8_t)expected};
-        int result = gt7_engine_swap_set(&before, (uint8_t)category, (int)unlock);
-        if (result)
-        {
-            response(fd, 409, "text/plain", result == -3 ? "The game has not acknowledged the engine request yet. Do not resubmit; wait for the value to refresh." : result == -2 ? "The selected car or engine swap changed since the last refresh. Refresh and retry."
-                                                                                                                                                                                  : "GT7 rejected that swap slot. The car may not support it.");
-            return;
-        }
-        strcpy(message, "Engine swap applied through GT7 garage data.");
-        json_status(fd);
-        return;
-#else
-        response(fd, 409, "text/plain", "Engine swapping is only available while supported GT7 is running on PS5.");
-        return;
-#endif
-    }
-    if (!strcmp(path, "/api/live/rev-limit"))
-    {
-        unsigned increase, expected_max, expected_idle;
-        int consumed = 0;
-        char canonical[96];
-        if (length >= sizeof(canonical) || sscanf(body, "increase=%u&expectedMax=%u&expectedIdle=%u%n", &increase, &expected_max, &expected_idle, &consumed) != 3 || consumed != (int)length ||
-            increase > 8000 || expected_max < 1500 || expected_max > 20000 || expected_idle < 300 || expected_idle > 2000)
-        {
-            response(fd, 400, "text/plain", "Use an RPM increase from 0 to 8000 and the current limiter sample.");
-            return;
-        }
-        snprintf(canonical, sizeof(canonical), "increase=%u&expectedMax=%u&expectedIdle=%u", increase, expected_max, expected_idle);
-        if (strcmp(body, canonical))
-        {
-            response(fd, 400, "text/plain", "Invalid rev-limit request.");
-            return;
-        }
-        if (!(config.mask & LIVE_SETTINGS_BIT))
-        {
-            response(fd, 409, "text/plain", "Select and save the Live Settings patch first.");
-            return;
-        }
-#ifdef PS5
-        Gt7RevLimit before = {0, (uint16_t)expected_max, (uint16_t)expected_idle, 0, 0, 0, 0, 0, 0, 0};
-        int result = gt7_rev_limit_set(&before, (uint16_t)increase);
-        if (result)
-        {
-            response(fd, 409, "text/plain", result == -2 ? "The car or its rev limiter changed since the last refresh. Refresh and retry." : "The rev limiter could not be updated. Sit in a car with the Live Settings patch selected.");
-            return;
-        }
-        strcpy(message, increase ? "Rev limit raised by the requested amount." : "Rev limit restored to its native value.");
-        json_status(fd);
-        return;
-#else
-        response(fd, 409, "text/plain", "Rev-limit editing is only available while supported GT7 is running on PS5.");
-        return;
-#endif
     }
     if (!strcmp(path, "/api/live/free-camera"))
     {
@@ -2433,17 +2225,12 @@ static void serve(int fd)
             response(fd, 400, "text/plain", "Invalid free-camera request.");
             return;
         }
-        if (!(config.mask & FREE_PHOTO_CAMERA_BIT))
-        {
-            response(fd, 409, "text/plain", "Select and save the Free Photo Mode Camera patch first.");
-            return;
-        }
 #ifdef PS5
         Gt7FreeCamera before = {0, expected_normal, expected_fast, expected_vertical};
         int result = gt7_free_camera_set(&before, normal_multiplier, fast_multiplier, vertical_multiplier);
         if (result)
         {
-            response(fd, 409, "text/plain", result == -2 ? "The camera multiplier changed since the last refresh. Refresh and retry." : "The free-camera multiplier could not be updated. Start GT7 with the camera patch selected.");
+            response(fd, 409, "text/plain", result == -2 ? "The camera multiplier changed since the last refresh. Refresh and retry." : "The free-camera multiplier could not be updated. Start GT7 with Free camera in replays on.");
             return;
         }
         strcpy(message, "Free-camera movement multipliers applied.");
@@ -2454,9 +2241,42 @@ static void serve(int fd)
         return;
 #endif
     }
+    if (!strcmp(path, "/api/mods"))
+    {
+        int r = mods_save(body);
+        if (r == -3)
+        {
+            response(fd, 409, "text/plain", "The Balance settings were changed on another page.");
+            return;
+        }
+        if (r)
+        {
+            response(fd, r == -1 ? 400 : 500, "text/plain", r == -1 ? "Invalid modifier settings." : "Could not save mods.json.");
+            return;
+        }
+        static char reply[32768];
+        int n = mods_status_json(reply, sizeof(reply));
+        response(fd, n > 0 ? 200 : 500, n > 0 ? "application/json" : "text/plain", n > 0 ? reply : "Saved; could not read modifier state.");
+        return;
+    }
+    if (!strcmp(path, "/api/start-check/ask-again") || !strcmp(path, "/api/start-check/new-career"))
+    {
+        if (!strcmp(path, "/api/start-check/new-career") && running_gt7())
+        {
+            response(fd, 409, "text/plain", "GT7 is running. Close it first.");
+            return;
+        }
+        int r = !strcmp(path, "/api/start-check/new-career") ? career_start_new(body) : career_start_ask_again(body);
+        if (r)
+            response(fd, r == -1 ? 400 : 500, "text/plain", r == -1 ? "Unknown user." : "Could not save import-choice.json.");
+        else
+            start_check_reply(fd);
+        return;
+    }
     if (!strcmp(path, "/api/payload/stop"))
     {
-        if (length)
+        int icon = !strcmp(body, "icon=remove");
+        if (length && !icon)
         {
             response(fd, 400, "text/plain", "Unexpected request body");
             return;
@@ -2464,15 +2284,16 @@ static void serve(int fd)
 #ifdef PS5
         if (gt7_engine_stop())
         {
-            broken = 1;
-            strcpy(message, "Could not safely stop the engine. Reboot before retrying.");
-            response(fd, 409, "text/plain", message);
+            stop_refused(fd);
             return;
         }
 #endif
-        strcpy(message, "GT7Patcher has stopped. Run the payload again to reconnect.");
+        strcpy(message, "GT7 Enhanced Edition has stopped. Run the payload again to reconnect.");
         json_status(fd);
         stopping = 1;
+#ifdef PS5
+        icon_leaves = icon;
+#endif
         return;
     }
     if (!strcmp(path, "/api/engine/stop"))
@@ -2485,12 +2306,10 @@ static void serve(int fd)
 #ifdef PS5
         if (gt7_engine_stop())
         {
-            broken = 1;
-            strcpy(message, "Could not safely stop the engine. Reboot before retrying.");
-            response(fd, 409, "text/plain", message);
+            stop_refused(fd);
             return;
         }
-        notify("GT7Patcher: Patch engine stopped.");
+        notify("GT7 EE: Patch engine stopped.");
 #endif
         strcpy(message, "Patch engine stopped. You can change settings or start it again.");
         json_status(fd);
@@ -2504,15 +2323,20 @@ static void serve(int fd)
             return;
         }
 #ifdef PS5
-        unlink("/data/gt7p/gt7patcher-icon-installed");
+        unlink(DATA_DIR "/icon-installed");
         if (gt7_install_icon())
         {
-            strcpy(message, "Could not reinstall the home-screen shortcut. See /data/gt7p/startup.log.");
+            EngineHook hook;
+            gt7_engine_hook(&hook);
+            if (hook.damaged)
+                snprintf(message, sizeof(message), "%s.", hook.problem);
+            else
+                strcpy(message, "Could not reinstall the home-screen shortcut. See " DATA_DIR "/startup.log.");
             response(fd, 409, "text/plain", message);
             return;
         }
         strcpy(message, "Home-screen shortcut reinstalled.");
-        notify("GT7Patcher: Home-screen shortcut reinstalled.");
+        notify("GT7 EE: Home-screen shortcut reinstalled.");
         json_status(fd);
         return;
 #else
@@ -2534,7 +2358,8 @@ static void serve(int fd)
             return;
         }
 #ifdef PS5
-        if (!engine_ready())
+        /* Looked at now, not up to a second ago. */
+        if (!engine_ready() || gt7_engine_start())
         {
             response(fd, 409, "text/plain", "Start the patch engine before launching GT7.");
             return;
@@ -2569,13 +2394,27 @@ static void serve(int fd)
         }
         if (start_engine())
         {
-            response(fd, 409, "text/plain", message);
+            const char *why = message;
+#ifdef PS5
+            EngineHook hook;
+            gt7_engine_hook(&hook);
+            if (*hook.problem)
+                why = hook.problem;
+#endif
+            response(fd, 409, "text/plain", why);
             return;
         }
+#ifdef PS5
+        char why[320];
+        int copied = career_online_copied(why, sizeof(why));
+        strcpy(message, copied > 0 ? "GT7 launch hook is ready. You can launch GT7 now."
+                        : copied   ? "GT7 launch hook is ready, but the online save could not be copied yet."
+                                   : "The engine is started. The online save is being copied; wait a minute before you start GT7.");
+#endif
     }
     else
     {
-        Config next;
+        Config next = config;
         if (parse_config(body, &next))
         {
             response(fd, 400, "text/plain", "Invalid settings.");
@@ -2583,20 +2422,31 @@ static void serve(int fd)
         }
         if (save_config(root, &next))
         {
-            response(fd, 500, "text/plain", "Could not save the patch snapshot; previous settings retained.");
+            response(fd, 500, "text/plain", "Could not save the settings; the previous ones are kept.");
             return;
         }
 #ifdef PS5
-        int had_live_settings = live_settings_enabled();
+        int had_hud = feature_on(FEATURE_RACE_INFO_DISPLAY);
 #endif
         config = next;
 #ifdef PS5
-        if (had_live_settings && !live_settings_enabled())
-            gt7_live_configure(0);
+        if (had_hud != feature_on(FEATURE_RACE_INFO_DISPLAY))
+            gt7_live_configure(!had_hud);
 #endif
         message[0] = 0;
     }
     json_status(fd);
+}
+/* The end of main once other threads run. Those of mods.c and career_start.c
+ * never end, and the SDK's own way out uses the kernel access without our lock
+ * and unloads libraries under them. */
+static int leave(int code)
+{
+#ifdef PS5
+    fflush(stdout);
+    _exit(code);
+#endif
+    return code;
 }
 int main(int argc, char **argv)
 {
@@ -2614,43 +2464,53 @@ int main(int argc, char **argv)
     (void)argv;
     /* elfldr uses this syscall to assign payload.elf. Use the same mechanism
      * so process enumerators report the payload's real name. */
-    syscall(SYS_thr_set_name, -1, "gt7patcher.elf");
-    notify("GT7Patcher %s: starting on port 7210.", VERSION);
-    career_init(running_gt7);
+    syscall(SYS_thr_set_name, -1, "gt7-ee.elf");
+    notify("GT7 EE %s: starting on port 7210.", VERSION);
 #endif
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, stop);
     signal(SIGINT, stop);
     int s = open_listener(port);
+#ifdef PS5
+    /* An earlier one that was just stopped still ends its work. */
+    for (int i = 0; s < 0 && i < 60; i++)
+    {
+        usleep(500000);
+        s = open_listener(port);
+    }
+#endif
     if (s < 0)
     {
-        perror("GT7Patcher socket");
+        perror("GT7 Enhanced Edition socket");
+#ifdef PS5
+        notify("GT7 EE: port %u is in use. If GT7Patcher or another GT7 EE is loaded, restart the console and load only one of them.", port);
+#endif
         return 1;
     }
     if (initialize())
     {
-        perror("GT7Patcher initialization");
+        perror("GT7 Enhanced Edition initialization");
         close(s);
-        return 1;
+        return leave(1);
     }
 #ifdef PS5
 #ifdef GT7_LIVE_TEST
     /* Diagnostic build only: use a separate port and leave the running
      * payload's ShellCore launch hook and persisted choices untouched. */
-    config.mask |= LIVE_SETTINGS_BIT;
+    config.mask |= FEATURE_BIT(FEATURE_RACE_INFO_DISPLAY);
     extern int gt7_live_test_attach(void);
     strcpy(message, gt7_live_test_attach() ? "Live bridge test installation failed." : "Live bridge test installed. Waiting for the game UI callback.");
 #else
-    FILE *log = fopen("/data/gt7p/startup.log", "w");
+    FILE *log = fopen(DATA_DIR "/startup.log", "w");
     if (log)
     {
-        fprintf(log, "GT7Patcher %s main reached; firmware=%08x; web socket listening on 7210\n", VERSION, kernel_get_fw_version());
+        fprintf(log, "GT7 Enhanced Edition %s main reached; firmware=%08x; web socket listening on 7210\n", VERSION, kernel_get_fw_version());
         fclose(log);
     }
-    if (port_in_use(23916) || port_in_use(23900) || port_in_use(7211))
+    if (other_engine())
     {
-        strcpy(message, "Engine startup requires no other patch system. Reboot and load only GT7Patcher.");
-        notify("GT7Patcher: engine unavailable. Open console port 7210 for details.");
+        notify("GT7 EE: %s", message);
+        career_start(running_gt7);
     }
     else
     {
@@ -2658,18 +2518,19 @@ int main(int argc, char **argv)
         if (pthread_create(&startup_thread, NULL, startup, NULL))
         {
             atomic_store(&startup_pending, 0);
-            strcpy(message, "Automatic setup could not start. GT7Patcher is available on port 7210.");
+            career_start(running_gt7);
+            strcpy(message, "Automatic setup could not start. GT7 Enhanced Edition is available on port 7210.");
         }
         else
             startup_thread_created = 1;
     }
 #endif
 #endif
-    printf("GT7Patcher %s on port %u\n", VERSION, port);
+    printf("GT7 Enhanced Edition %s on port %u\n", VERSION, port);
     fflush(stdout);
+    time_t looked = 0;
     while (!stopping)
     {
-        gt7_live_pad_configure((config.mask & LIVE_SETTINGS_BIT) != 0);
         fd_set set;
         FD_ZERO(&set);
         FD_SET(s, &set);
@@ -2687,7 +2548,8 @@ int main(int argc, char **argv)
                 usleep(100000);
             continue;
         }
-        if (!r)
+        /* Once a second, also while an open page keeps asking. */
+        if (!r || time(NULL) != looked)
         {
 #ifdef PS5
             /* Never touch the game bridge after GT7 has exited. In
@@ -2695,28 +2557,14 @@ int main(int argc, char **argv)
              * enough for stale mdbg reads to stall the payload's main loop. */
             int game = running_gt7();
             if (game > 0)
-            {
-                gt7_live_pad_poll();
                 hud_tick();
-                if (live_settings_enabled())
-                {
-                    gt7_live_credit_auto_poll();
-                    gt7_rev_limit_tick();
-                }
-            }
             else if (game == 0)
                 race_menu_reload();
-#else
-            gt7_live_pad_poll();
-            hud_tick();
-            if (live_settings_enabled())
-            {
-                gt7_live_credit_auto_poll();
-                gt7_rev_limit_tick();
-            }
 #endif
-            continue;
+            looked = time(NULL);
         }
+        if (!r)
+            continue;
         int c = accept(s, NULL, NULL);
         if (c < 0)
         {
@@ -2731,12 +2579,20 @@ int main(int argc, char **argv)
         serve(c);
         close(c);
     }
-    if (s >= 0)
-        close(s);
 #ifdef PS5
     if (startup_thread_created)
         pthread_join(startup_thread, NULL);
+    career_stop();
     (void)gt7_engine_stop();
 #endif
-    return 0;
+    /* Last: the port keeps the next payload out until this one is done. */
+    if (s >= 0)
+        close(s);
+#ifdef PS5
+    /* After everything else: the page may be open in the icon's own window,
+     * and the console's installer can hang. */
+    if (icon_leaves && gt7_remove_icon())
+        notify("GT7 EE: The icon could not be removed. Delete it on the home screen.");
+#endif
+    return leave(0);
 }

@@ -2,74 +2,53 @@
   {
     "name": "Offline Mode",
     "note": "Offline play with saving",
-    "source": "offline_mode",
-    "built": true
+    "source": "offline_mode"
   },
   {
-    "name": "Debug Settings",
-    "note": "Unlock debug tab in settings menu",
-    "source": "debug_settings",
-    "built": true
+    "name": "Quick dealer rotation",
+    "note": "Used and Legend cars change every minute. Needs Offline Mode",
+    "source": "quick_store_rotation"
   },
   {
-    "name": "Quick Store Rotation",
-    "note": "One-minute shop rotation override, offers last six minutes",
-    "source": "quick_store_rotation",
-    "built": true
+    "name": "Power Pack",
+    "note": "Unlocks the paid Power Pack",
+    "source": "unlock_power_pack"
   },
   {
-    "name": "Unlock Power Pack",
-    "note": "Unlocks Power Pack DLC",
-    "source": "unlock_power_pack",
-    "built": true
+    "name": "Car DLC",
+    "note": "Unlocks the paid DLC cars. Leaves out Race Display, More wheel offsets and Flag",
+    "source": "unlock_vehicle_dlcs"
   },
   {
-    "name": "Unlock Vehicle DLC",
-    "note": "Unlocks all vehicle DLC",
-    "source": "unlock_vehicle_dlcs",
-    "built": true
+    "name": "More wheel offsets",
+    "note": "In GT Auto",
+    "source": "wheel_offset_custom"
   },
   {
-    "name": "Wheel Offsets",
-    "note": "Additional wheel offset options in GT Auto",
-    "source": "wheel_offset_custom",
-    "built": true
-  },
-  {
-    "name": "Live Settings",
-    "note": "Enable in-game credit editor, HUD visibility controls, and free cam movement speed",
-    "source": "live_settings",
-    "built": true,
+    "name": "Race Display",
+    "note": "Choose what is shown while driving, in the game and on the web page",
+    "source": "race_info_display",
     "runtime": true
   },
   {
-    "name": "New Game Intro Movie Skip",
-    "note": "Press ○ to skip the 6+ minute opening movie. Patch not required after save file is created",
-    "source": "opening_movie_skip",
-    "built": true
+    "name": "Skip the opening movie",
+    "note": "Hold Circle to skip it. The movie can play again at later starts",
+    "source": "opening_movie_skip"
   },
   {
-    "name": "Debug Environment",
-    "note": "Changes the internal build environment to expose demo, LAN, B-Spec, and car settings.",
-    "source": "debug_environment",
-    "built": true
-  },
-  {
-    "name": "Sync Game Clock to System",
-    "note": "Corrects the in-game clock by pointing libSceRtc at the system clock.",
+    "name": "Right time in the game",
+    "note": "The game clock follows the PS5 clock",
     "source": "clock_fix",
-    "built": true
+    "runtime": true
   },
   {
-    "name": "Disable Short Music Tracks",
-    "note": "Removes the music that plays at the start of a race, after a race, when a car is bought, etc.",
-    "source": "music_jingle_filter",
-    "built": true
+    "name": "No short jingles",
+    "note": "Race start, race finish and buying a car stay quiet",
+    "source": "music_jingle_filter"
   },
   {
-    "name": "Free Cam in Replays",
-    "note": "Removes boundary restrictions when using photo mode in race replays",
-    "source": "free_photo_camera",
-    "built": true
+    "name": "Free camera in replays",
+    "note": "No borders in photo mode",
+    "source": "free_photo_camera"
   }
 ]

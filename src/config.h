@@ -3,28 +3,31 @@
 #include <stdio.h>
 #include <stddef.h>
 #include <stdint.h>
-#define PATCH_COUNT 12
-#define WHEEL_OFFSET_CUSTOM_BIT (1U << 5)
-#define LIVE_SETTINGS_BIT (1U << 6)
-#define LIVE_SETTINGS_RELEASE_ENABLED 1
-#define OPENING_MOVIE_SKIP_BIT (1U << 7)
-/* Hidden "Debug environment" build-string patch. Locates the internal
- * "release" string and rewrites it to "debug"; see the debug-environment
- * special operation in the launch plan. */
-#define DEBUG_ENVIRONMENT_BIT (1U << 8)
-/* Sync Game Clock to System. Not a byte patch: the engine resolves libSceRtc in the
- * live game at launch and retargets the clock source of sceRtcGetCurrentTick
- * (see the clock-fix special operation in the launch plan). It is applied only
- * when the user selects it. */
-#define CLOCK_FIX_BIT (1U << 9)
-/* Silence Short Music Jingles. Byte patch; see patches/music_jingle_filter.S. */
-#define MUSIC_JINGLE_FILTER_BIT (1U << 10)
-/* Free Photo Mode Camera. Byte patch; see patches/free_photo_camera.S. */
-#define FREE_PHOTO_CAMERA_BIT (1U << 11)
+/* Features the player can turn on, one mask bit each. The mask never leaves the
+ * payload: config.json and the web interface use the source names (see
+ * PATCH_SOURCES in generate.py, same order). Patches go in in this order, and
+ * Quick Store Rotation changes code that Offline Mode writes. */
+enum
+{
+    FEATURE_OFFLINE_MODE,
+    FEATURE_QUICK_STORE_ROTATION,
+    FEATURE_UNLOCK_POWER_PACK,
+    FEATURE_UNLOCK_VEHICLE_DLCS,
+    FEATURE_WHEEL_OFFSETS,
+    /* Runtime only: the live bridge hides HUD items and adds the menu rows. */
+    FEATURE_RACE_INFO_DISPLAY,
+    FEATURE_OPENING_MOVIE_SKIP,
+    /* No byte patch: the engine resolves libSceRtc in the game at launch and
+     * retargets the clock source of sceRtcGetCurrentTick. */
+    FEATURE_CLOCK_FIX,
+    FEATURE_MUSIC_JINGLE_FILTER,
+    FEATURE_FREE_PHOTO_CAMERA,
+    PATCH_COUNT
+};
+#define FEATURE_BIT(feature) (1U << (feature))
 /* Number of selectable player countries exposed by the payload UI. The order
  * of the ISO alpha-2 table in config.c MUST match the <select> options in
  * web/index.html. Index -1 means "leave the game's own value alone". */
-#define COUNTRY_COUNT 46
 /* Number of selectable video-output aspect ratios. Order MUST match the
  * <select id="aspect"> options in web/index.html. Index -1 leaves the game's
  * own 16:9 projection constant untouched. */
@@ -34,6 +37,7 @@ typedef struct
     unsigned mask;
     int preset, units, language, country, speed, mass, power, torque, temperature, autostart, important_dismissed;
     int aspect;
+    int career_check; /* career_hook.h; 0 leaves Offline Mode as it is without it */
 } Config;
 typedef struct
 {
@@ -44,19 +48,15 @@ typedef struct
 typedef enum
 {
     PATCH_OPERATION_BYTES,
-    PATCH_OPERATION_DEBUG_ENVIRONMENT,
-    PATCH_OPERATION_CLOCK_FIX,
-    PATCH_OPERATION_COUNTRY,
-    PATCH_OPERATION_ASPECT
+    PATCH_OPERATION_CLOCK_FIX
 } PatchOperationType;
 typedef struct
 {
     PatchOperationType type;
     uintptr_t address;
-    const unsigned char *expected;
+    uint64_t clean; /* checksum of the game's own bytes */
     const unsigned char *replacement;
     size_t length;
-    unsigned feature;
     const char *name;
 } PatchOperation;
 #define PATCH_PLAN_MAX_OPERATIONS 1024
@@ -65,20 +65,33 @@ typedef struct
     PatchOperation operations[PATCH_PLAN_MAX_OPERATIONS];
     size_t count;
     int live_bridge, wheel_runtime;
-    unsigned char generated[1024];
+    int fixed_base; /* only for a game loaded at LIVE_IMAGE_BASE */
+    int skipped;    /* features that do not fit next to Unlock Vehicle DLC were left out */
+    unsigned char *career_data; /* career_data of the career hook, or NULL; starts with CareerChoices */
+    unsigned char generated[2048];
     size_t generated_used;
 } PatchPlan;
 /* Internal ISO alpha-3 code for a country index, or "" when i is out of range. */
-const char *country_code(int i);
 Config defaults(void);
 int valid_config(const Config *c);
+/* Applies the keys of a form body to c. Returns -1, with c unchanged, when a
+ * key, feature or value is unknown. */
 int parse_config(const char *body, Config *c);
+/* Reads the settings in a config.json text into c; keys it lacks keep c's
+ * values. Feature names that do not exist here are skipped and listed in
+ * unknown, separated by commas. */
+int read_config_json(const char *json, Config *c, char *unknown, size_t unknown_size);
+int json_number(const char *json, const char *key, long *value);
 int build_patch_plan(const Config *c, PatchPlan *plan);
+uint64_t site_checksum(const unsigned char *bytes, size_t length);
+/* Whether the bytes at an operation's address are the clean game's, or what
+ * this whole plan leaves there (from an attempt a moment earlier). */
+int patch_site_ready(const PatchPlan *plan, size_t index, const unsigned char *current);
 int save_config(const char *root, const Config *c);
 int load_config(const char *root, Config *c);
+/* Loads config.json, or creates it with the defaults. An unreadable file is
+ * kept as config.invalid.json and replaced by the defaults (returns 1). */
 int initialize_config(const char *root, Config *c);
 const char *feature_name(unsigned i);
 const char *feature_note(unsigned i);
 const char *feature_source(unsigned i);
-unsigned feature_count(unsigned i);
-const char *page_html(void);

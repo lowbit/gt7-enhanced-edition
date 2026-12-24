@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * Position-independent ShellCore bridge. No imports or relocations at runtime.
- * Only PPSA01317 launch events reach GT7Patcher's loopback patch service.
+ * Only PPSA01317 launch events reach the payload's loopback patch service.
  */
 #include <stdint.h>
 #include <sys/socket.h>

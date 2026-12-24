@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Generate a file-restoration manifest without embedding complete game files."""
 import argparse
 import hashlib
@@ -47,7 +48,12 @@ def build(reference, old_dirs, base=None):
                 for offset, hexdata in records:
                     restored[offset:offset+len(hexdata)//2] = bytes.fromhex(hexdata)
                 assert restored == clean
-                recipe = dict(size=len(before), sha256=hashlib.sha256(before).hexdigest(), shift=48, records=records)
+                recipe = dict(size=len(before), sha256=hashlib.sha256(before).hexdigest())
+                # Corrections that hold most of the file would be a copy of it: such a file is known, but refused.
+                if sum(len(data)//2 for _, data in records) > len(clean)//2:
+                    recipe.update(supported=False)
+                else:
+                    recipe.update(shift=48, records=records)
                 if not any(item['size'] == recipe['size'] and item['sha256'] == recipe['sha256'] for item in old_entries):
                     old_entries.append(recipe)
                 entry.pop('unchanged', None)

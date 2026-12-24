@@ -7,16 +7,21 @@
 #include "engine.h"
 #include "config.h"
 #include "notify.h"
+#include "career_start.h"
+#include "dealers.h"
 #include "hook_blob.h"
 #include "icon.h"
+#include "kernel_access.h"
 #include "live_bridge.h"
 #include "hud_tree.h"
 #include "live_blob.h"
+#include "paths.h"
 #include "wheel_patch.h"
 #include <ps5/kernel.h>
 #include <ps5/mdbg.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/stat.h>
@@ -52,6 +57,7 @@ typedef struct __attribute__((packed))
     unsigned char final_attempt;
 } PatchRequest;
 extern int sceKernelGetAppInfo(pid_t, AppInfo *);
+extern int sceSystemServiceKillApp(int app_id, int how, int reason, int core_dump);
 extern int sceShellCoreUtilGetAppLaunchedParamString(uint32_t, const char *, char *, size_t);
 extern int sceUserServiceInitialize(void *);
 extern int sceUserServiceGetForegroundUser(uint32_t *);
@@ -76,22 +82,21 @@ typedef struct
 } Module;
 static pid_t shell = -1;
 static Module module;
-static uintptr_t bridge, slot, original, ime_slot, ime_original, ime_hook;
-static unsigned char *saved_frame;
-static int service = -1, active, damaged;
+static uintptr_t slot, original;
+static _Atomic uintptr_t bridge;
+static int service = -1;
+static atomic_int active;  /* started: the service runs and hook_watch keeps the hook in */
+static atomic_int damaged; /* ShellCore's code could not be put back (stopped_swap) */
 static int user_service_ready;
-static atomic_int live;
+static atomic_int live;   /* the launch hook reaches patch_service */
+static atomic_int ending; /* patch_service is to end */
 static atomic_uint launch_requests;
 static atomic_int launch_pid;
 static atomic_int launch_stage;
-static pthread_t thread;
+static pthread_t thread, watch;
 static unsigned char expected_bridge[sizeof(hook_blob)];
-static const char *state_root = "/data/gt7p";
-enum
-{
-    COUNTRY_CAVE = 0x430ea10,
-    ASPECT_CAVE = 0x430eaa0
-};
+static const char *state_root = DATA_DIR;
+#define SERVICE_PORT 7211 /* also in hook.c */
 enum
 {
     LAUNCH_NONE,
@@ -105,14 +110,38 @@ enum
     LAUNCH_LIVE,
     LAUNCH_RUNTIME,
     LAUNCH_APPLIED,
-    LAUNCH_UNCHANGED
+    LAUNCH_UNCHANGED,
+    LAUNCH_CLOSED
 };
+/* What did not go in at the last launch, "" when everything did. */
+static pthread_mutex_t launch_failure_lock = PTHREAD_MUTEX_INITIALIZER;
+static char launch_failure[PATCH_FAILURE_SIZE];
+static void set_launch_failure(const char *text)
+{
+    pthread_mutex_lock(&launch_failure_lock);
+    snprintf(launch_failure, sizeof(launch_failure), "%s", text);
+    pthread_mutex_unlock(&launch_failure_lock);
+}
+/* What the check found at the last launch, for the report. */
+static LaunchCheck launch_check;
+static void set_launch_check(const LaunchCheck *check)
+{
+    pthread_mutex_lock(&launch_failure_lock);
+    launch_check = *check;
+    pthread_mutex_unlock(&launch_failure_lock);
+}
+void gt7_engine_launch_check(LaunchCheck *out)
+{
+    pthread_mutex_lock(&launch_failure_lock);
+    *out = launch_check;
+    pthread_mutex_unlock(&launch_failure_lock);
+}
 static const char *const launch_stages[] = {
     "waiting for a launch request", "launch request received", "not GT7",
     "unsupported game version", "game module unavailable", "saved configuration unavailable",
     "patch generation failed", "patch write failed", "runtime loader install failed",
     "installing split wheel offsets",
-    "saved patches applied", "all patches disabled"};
+    "saved patches applied", "all patches disabled", "closed: patches only in part"};
 static unsigned firmware_version(void);
 /* The public TitleDir registration entry point is available before firmware
  * 12.  On 12+ AppInstallAll must be bridged to ShellCore's internal TitleDir
@@ -145,9 +174,10 @@ static const IconProfile *icon_profile(void)
             return &icon_profiles[i];
     return NULL;
 }
+int gt7_firmware_known(void) { return icon_profile() != NULL; }
 static void engine_log(const char *stage)
 {
-    FILE *f = fopen("/data/gt7p/startup.log", "a");
+    FILE *f = fopen(DATA_DIR "/startup.log", "a");
     if (f)
     {
         fprintf(f, "%s\n", stage);
@@ -156,7 +186,7 @@ static void engine_log(const char *stage)
 }
 static void engine_log_result(const char *stage, long result)
 {
-    FILE *f = fopen("/data/gt7p/startup.log", "a");
+    FILE *f = fopen(DATA_DIR "/startup.log", "a");
     if (f)
     {
         fprintf(f, "%s: %ld (0x%lx)\n", stage, result, (unsigned long)result);
@@ -165,27 +195,16 @@ static void engine_log_result(const char *stage, long result)
 }
 static int verified_write(pid_t pid, uintptr_t address, const void *data, size_t size);
 static unsigned firmware_version(void) { return kernel_get_fw_version() >> 16; }
-/* Stop ShellCore while replacing a multi-byte dispatcher instruction. Restore
- * our credentials on every path; no permanent debugger capability changes. */
-static int trace_call(int request, pid_t pid)
-{
-    unsigned char saved[16], caps[16];
-    memset(caps, 0xff, sizeof(caps));
-    pid_t self = getpid();
-    uint64_t auth = kernel_get_ucred_authid(self);
-    if (!auth || kernel_get_ucred_caps(self, saved))
-        return -1;
-    int r = -1;
-    if (!kernel_set_ucred_authid(self, 0x4800000000010003ULL) && !kernel_set_ucred_caps(self, caps))
-        r = ptrace(request, pid, NULL, 0);
-    int restored = kernel_set_ucred_authid(self, auth) == 0;
-    restored = kernel_set_ucred_caps(self, saved) == 0 && restored;
-    return restored ? r : -1;
-}
+/* Stop ShellCore while replacing a multi-byte dispatcher instruction. */
 static int stopped_swap(uintptr_t address, const void *expected, const void *data, size_t size)
 {
-    if (trace_call(PT_ATTACH, shell))
+    if (sdk_lock())
         return -1;
+    if (sdk_ptrace(PT_ATTACH, shell))
+    {
+        sdk_unlock();
+        return -1;
+    }
     int status = 0;
     pid_t waited;
     do
@@ -200,17 +219,18 @@ static int stopped_swap(uintptr_t address, const void *expected, const void *dat
         if (r && verified_write(shell, address, expected, size))
             damaged = 1;
     }
-    if (trace_call(PT_DETACH, shell))
+    if (sdk_ptrace(PT_DETACH, shell))
     {
         damaged = 1;
         r = -1;
     }
+    sdk_unlock();
     return r;
 }
 static int read_mem(pid_t pid, uintptr_t address, void *data, size_t size) { return mdbg_copyout(pid, address, data, size); }
 /* Fault target pages in, then copy through the direct map; mdbg_copyin cannot
  * write executable pages on this firmware. Handle large pages and boundaries. */
-static int write_mem(pid_t pid, uintptr_t address, const void *data, size_t size)
+static int write_locked(pid_t pid, uintptr_t address, const void *data, size_t size)
 {
     unsigned char *probe = malloc(size);
     if (!probe)
@@ -266,14 +286,56 @@ static int write_mem(pid_t pid, uintptr_t address, const void *data, size_t size
     }
     return 0;
 }
+static int write_mem(pid_t pid, uintptr_t address, const void *data, size_t size)
+{
+    if (sdk_lock())
+        return -1;
+    int r = write_locked(pid, address, data, size);
+    sdk_unlock();
+    return r;
+}
 static int verified_write(pid_t pid, uintptr_t address, const void *data, size_t size)
 {
     unsigned char *check = malloc(size);
     if (!check)
         return -1;
-    int r = write_mem(pid, address, data, size) || read_mem(pid, address, check, size) || memcmp(data, check, size);
+    int r = -1;
+    if (!sdk_lock())
+    {
+        r = write_locked(pid, address, data, size) || read_mem(pid, address, check, size) || memcmp(data, check, size);
+        sdk_unlock();
+    }
     free(check);
     return r ? -1 : 0;
+}
+/* Memory that code is written to and runs from. The SDK walks the memory map
+ * of the process without the kernel's lock: when the process maps or unmaps
+ * something just then, the walk can end early, with an error or with nothing
+ * changed. So the rights are read back, and tried again (31 ms in all). 0, or
+ * -1 when they are not there, or 1 when they could not even be read. */
+static int make_rwx(pid_t pid, uintptr_t address, size_t size)
+{
+    uintptr_t start = address & ~(uintptr_t)0x3fff;
+    size_t length = ((address + size + 0x3fff) & ~(uintptr_t)0x3fff) - start;
+    for (unsigned n = 0;; n++)
+    {
+        int rights = kernel_get_vmem_protection(pid, start, length);
+        if ((rights < 0 || (rights & 7) != 7) &&
+            !kernel_mprotect(pid, start, length, PROT_READ | PROT_WRITE | PROT_EXEC))
+            rights = kernel_get_vmem_protection(pid, start, length);
+        /* An error is -1: every bit is set in it. */
+        int in = rights >= 0 && (rights & 7) == 7;
+        if (in && n)
+            engine_log_result("Memory rights: in after failed tries", n);
+        if (in)
+            return 0;
+        if (n == 5)
+        {
+            engine_log_result("Memory rights: not in, read as", rights);
+            return rights < 0 ? 1 : -1;
+        }
+        usleep(1000u << n);
+    }
 }
 static pid_t find_shell(void)
 {
@@ -347,10 +409,8 @@ static int find_module(pid_t pid, const char *needle, Module *out)
     }
     return -1;
 }
-/* 01.710.000 ProgressData singleton. Always resolve the object afresh: heap
- * addresses change between sessions. RTTI and three live balances confirmed
- * this member's identity; native copy methods access it as a separate dword. */
-static int credits_game(pid_t *pid, uintptr_t *base)
+/* The running, supported GT7 (01.710.000) and the base of its executable. */
+static int game_process(pid_t *pid, uintptr_t *base)
 {
     int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
     size_t n = 0;
@@ -364,28 +424,27 @@ static int credits_game(pid_t *pid, uintptr_t *base)
         free(data);
         return -1;
     }
-    int result = -1, procs = 0, ebs = 0;
-    char diag[112] = "";
+    int result = -1;
+    char diag[112] = "no game process";
     for (size_t at = 0; at + sizeof(struct kinfo_proc) <= n;)
     {
         struct kinfo_proc *k = (void *)(data + at);
         if (k->ki_structsize < (int)sizeof(*k) || at + (size_t)k->ki_structsize > n)
             break;
-        procs++;
         if (!strcmp(k->ki_comm, "eboot.bin"))
         {
             AppInfo app = {0};
             Module game;
             char version[32] = {0};
-            ebs++;
             int gai = sceKernelGetAppInfo(k->ki_pid, &app);
-            int pvs = gai ? 1 : sceShellCoreUtilGetAppLaunchedParamString(app.app_id, "CONTENT_VERSION", version, sizeof(version));
-            int mm = gai ? 1 : main_module(k->ki_pid, &game);
+            /* Another game's modules are never looked at. */
+            int other = gai || strcmp(app.title_id, "PPSA01317");
+            int pvs = other ? 1 : sceShellCoreUtilGetAppLaunchedParamString(app.app_id, "CONTENT_VERSION", version, sizeof(version));
+            int mm = pvs || strcmp(version, "01.710.000") ? 1 : main_module(k->ki_pid, &game);
             snprintf(diag, sizeof(diag), "pid=%d gai=%d title=%.9s pvs=%d ver=%.9s mm=%d base=%#lx size=%#lx",
                      (int)k->ki_pid, gai, gai ? "?" : app.title_id, pvs, pvs ? "?" : version, mm,
                      mm ? 0UL : (unsigned long)game.mapbase, mm ? 0UL : (unsigned long)game.mapsize);
-            if (!gai && !strcmp(app.title_id, "PPSA01317") && !pvs && !strcmp(version, "01.710.000") &&
-                !mm && game.mapbase && game.mapsize > 0x066e9650)
+            if (!mm && game.mapbase && game.mapsize > 0x066e9650)
             {
                 *pid = k->ki_pid;
                 *base = game.mapbase;
@@ -397,13 +456,16 @@ static int credits_game(pid_t *pid, uintptr_t *base)
     }
     if (result)
     {
-        static unsigned calls;
-        if ((calls++ & 15) == 0)
+        /* Several threads look all day: only what is new goes into the log. */
+        static atomic_uint logged;
+        unsigned hash = 2166136261u;
+        for (const char *p = diag; *p; p++)
+            hash = (hash ^ (unsigned char)*p) * 16777619u;
+        if (atomic_exchange(&logged, hash) != hash)
         {
-            engine_log_result("credits procs", procs);
-            engine_log_result("credits eboot", ebs);
-            if (ebs)
-                engine_log(diag);
+            char line[136];
+            snprintf(line, sizeof(line), "Game lookup: %s", diag);
+            engine_log(line);
         }
     }
     free(data);
@@ -416,45 +478,14 @@ typedef struct
     uint64_t entry;
 } LiveBoot;
 _Static_assert(sizeof(LiveBoot) == 56, "bootstrap ABI");
-_Static_assert(sizeof(LiveMailbox) == 6744, "mailbox ABI");
-_Static_assert(offsetof(LiveMailbox, wheel_clone_state) == 6712,
-               "wheel clone fields must follow the existing mailbox ABI");
+_Static_assert(sizeof(LiveMailbox) == 6288, "mailbox ABI");
 _Static_assert(sizeof(live_boot_blob) <= LIVE_BOOT_RESERVED, "live bootstrap exceeds reserved region");
-/* Import jump-table slots (see the module's GOT). The IME slots sit next to
- * one another: sceImeOpen, sceImeUpdate and sceImeClose. */
 enum
 {
     LIVE_SLOT_RVA = 0x051bee08,
-    LIVE_ORIGINAL_RVA = 0x0028bb20,
-    IME_GOT_RVA = 0x055df2a8,
-    IME_UPDATE_GOT_RVA = 0x055df288,
-    IME_CLOSE_GOT_RVA = 0x055df2b8,
-    /* libSceIme/libSceImeDialog import slots share one stride-8 jump
-     * table, ordered as GT7's import name table lists them: after
-     * sceImeUpdate come DialogGetStatus/Abort/GetResult, then sceImeOpen,
-     * then DialogInit, then sceImeClose, then DialogTerm. */
-    IME_DIALOG_STATUS_GOT_RVA = 0x055df290,
-    IME_DIALOG_RESULT_GOT_RVA = 0x055df2a0,
-    IME_DIALOG_INIT_GOT_RVA = 0x055df2b0,
-    IME_DIALOG_TERM_GOT_RVA = 0x055df2c0
+    LIVE_ORIGINAL_RVA = 0x0028bb20
 };
-_Static_assert(sizeof(live_bridge_blob) <= LIVE_PROMPT_PARAM, "bridge overlaps prompt parameters");
-_Static_assert(LIVE_PROMPT_PARAM + 0x200u <= LIVE_PROMPT_TEXT, "prompt parameters overlap prompt text");
-_Static_assert(LIVE_PROMPT_TEXT + 2u * LIVE_PROMPT_TEXT_CHARS <= LIVE_PROMPT_WORK, "prompt text overlaps prompt work");
-_Static_assert(LIVE_PROMPT_WORK + LIVE_PROMPT_WORK_SIZE <= LIVE_PROBE_LOG, "prompt work overlaps probe log");
-static uint32_t foreground_user(void)
-{
-    uint32_t user = 0xffffffffU;
-    if (!user_service_ready)
-    {
-        if (sceUserServiceInitialize(NULL))
-            return 0xffffffffU;
-        user_service_ready = 1;
-    }
-    if (sceUserServiceGetForegroundUser(&user))
-        return 0xffffffffU;
-    return user;
-}
+_Static_assert(sizeof(live_bridge_blob) <= LIVE_PROBE_LOG, "bridge overlaps the diagnostic areas");
 static int live_boot_read(pid_t pid, uintptr_t base, LiveBoot *boot)
 {
     return read_mem(pid, base + LIVE_BOOT_RVA + LIVE_BOOT_CONTROL, boot, sizeof(*boot)) ||
@@ -473,6 +504,37 @@ static int live_publish(pid_t pid, uintptr_t control, uintptr_t entry)
     /* The game can enter the published image before the verification read. */
     return observed == 3 || observed == 4 ? 0 : -1;
 }
+/* Whether the code the live bridge relies on is GT7's own and its place is
+ * empty or already ours. Checked before any patch is written. */
+static int live_check(pid_t pid, uintptr_t base)
+{
+    static const unsigned char expected[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x10};
+    unsigned char padding[LIVE_BOOT_RESERVED], code[sizeof(expected)];
+    LiveBoot existing;
+    if (read_mem(pid, base + LIVE_ORIGINAL_RVA, code, sizeof(code)) ||
+        read_mem(pid, base + LIVE_BOOT_RVA, padding, sizeof(padding)))
+    {
+        engine_log("Live: read failed");
+        return -1;
+    }
+    if (memcmp(code, expected, sizeof(expected)))
+    {
+        uint64_t head = 0;
+        memcpy(&head, code, 8);
+        engine_log_result("Live: prologue mismatch head", (long)head);
+        return -1;
+    }
+    if (!live_boot_read(pid, base, &existing))
+        return 0;
+    for (unsigned i = 0; i < sizeof(padding); i++)
+        if (padding[i])
+        {
+            engine_log_result("Live: padding not blank at", (long)i);
+            return -1;
+        }
+    return 0;
+}
+/* After live_check() said yes. */
 static int live_install(pid_t pid, uintptr_t base)
 {
     uintptr_t current = 0;
@@ -504,31 +566,6 @@ static int live_install(pid_t pid, uintptr_t base)
         engine_log("Live: reattach slot mismatch");
         return -1;
     }
-    unsigned char blank[LIVE_BOOT_RESERVED], code[16];
-    static const unsigned char expected[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x10};
-    if (read_mem(pid, base + LIVE_ORIGINAL_RVA, code, sizeof(expected)))
-    {
-        engine_log("Live: prologue read failed");
-        return -1;
-    }
-    if (memcmp(code, expected, sizeof(expected)))
-    {
-        uint64_t head = 0;
-        memcpy(&head, code, 8);
-        engine_log_result("Live: prologue mismatch head", (long)head);
-        return -1;
-    }
-    if (read_mem(pid, base + LIVE_BOOT_RVA, blank, sizeof(blank)))
-    {
-        engine_log("Live: padding read failed");
-        return -1;
-    }
-    for (unsigned i = 0; i < sizeof(blank); i++)
-        if (blank[i])
-        {
-            engine_log_result("Live: padding not blank at", (long)i);
-            return -1;
-        }
     uintptr_t map = kernel_dynlib_dlsym(pid, 0x2001, "mmap");
     if (!map)
     {
@@ -544,7 +581,7 @@ static int live_install(pid_t pid, uintptr_t base)
     unsigned char blob[sizeof(live_boot_blob)];
     memcpy(blob, live_boot_blob, sizeof(blob));
     memcpy(blob + LIVE_BOOT_CONTROL, &boot, sizeof(boot));
-    if (kernel_mprotect(pid, (base + LIVE_BOOT_RVA) & ~(uintptr_t)0x3fff, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC))
+    if (make_rwx(pid, base + LIVE_BOOT_RVA, LIVE_BOOT_RESERVED))
     {
         engine_log("Live: boot mprotect failed");
         return -1;
@@ -563,6 +600,8 @@ static int live_install(pid_t pid, uintptr_t base)
     engine_log("Live: install complete");
     return 0;
 }
+/* With runtime_install_lock held. What fails before live_publish leaves nothing
+ * behind that GT7 runs: the next call starts anew. */
 static int live_resolve_impl(pid_t pid, uintptr_t base, uintptr_t *address, LiveMailbox *state)
 {
     LiveBoot boot;
@@ -572,7 +611,9 @@ static int live_resolve_impl(pid_t pid, uintptr_t base, uintptr_t *address, Live
         engine_log("Resolve: boot read failed");
         return -1;
     }
-    if (boot.original != base + LIVE_ORIGINAL_RVA || boot.state < 2 || boot.state > 4 ||
+    if (boot.state < 2) /* GT7 has not come to its menus yet */
+        return -1;
+    if (boot.original != base + LIVE_ORIGINAL_RVA || boot.state > 4 ||
         boot.allocation < 0x10000 || boot.allocation > 0x00007fffffff8000ULL || (boot.allocation & 0x3fff))
     {
         engine_log("Resolve: boot fields invalid");
@@ -595,67 +636,11 @@ static int live_resolve_impl(pid_t pid, uintptr_t base, uintptr_t *address, Live
         initial.magic = LIVE_MAGIC;
         initial.base = base;
         initial.original = boot.original;
-        uintptr_t ime_target = 0;
-        if (read_mem(pid, base + IME_GOT_RVA, &ime_target, 8) || !ime_target)
-        {
-            engine_log("Resolve: ime got read failed");
-            return -1;
-        }
-        initial.ime_original = ime_target;
-        initial.ime_hook_enabled = 1;
         initial.allocation = boot.allocation;
-        uint32_t user = foreground_user();
-        if (user != 0xffffffffU)
-            initial.ime_user_id = user;
-        uintptr_t ime_close = 0, ime_update = 0;
-        if (!read_mem(pid, base + IME_CLOSE_GOT_RVA, &ime_close, 8) && ime_close)
-            initial.ime_close = ime_close;
-        if (!read_mem(pid, base + IME_UPDATE_GOT_RVA, &ime_update, 8) && ime_update)
-            initial.ime_update = ime_update;
-        uintptr_t dialog_init = 0, dialog_status = 0, dialog_result = 0, dialog_term = 0;
-        if (read_mem(pid, base + IME_DIALOG_INIT_GOT_RVA, &dialog_init, 8))
-            dialog_init = 0;
-        if (read_mem(pid, base + IME_DIALOG_STATUS_GOT_RVA, &dialog_status, 8))
-            dialog_status = 0;
-        if (read_mem(pid, base + IME_DIALOG_RESULT_GOT_RVA, &dialog_result, 8))
-            dialog_result = 0;
-        if (read_mem(pid, base + IME_DIALOG_TERM_GOT_RVA, &dialog_term, 8))
-            dialog_term = 0;
-        initial.ime_dialog_init = dialog_init;
-        initial.ime_dialog_status = dialog_status;
-        initial.ime_dialog_result = dialog_result;
-        initial.ime_dialog_term = dialog_term;
-        initial.make_event = base + 0x035db2e0;
-        initial.acquire = base + 0x035dbcc0;
-        initial.destroy_event = base + 0x0097b3c0;
-        initial.set_credits = base + 0x0250e420;
-        initial.car_ctor = base + 0x003f4dc0;
-        initial.get_riding_car = base + 0x00447870;
-        initial.car_dtor = base + 0x003fa810;
-        initial.car_state = CAR_QUEUED;
         initial.enabled = 1;
-        initial.garage_root = base + 0x0044bf50;
-        initial.garage_lock = base + 0x03f0a460;
-        initial.garage_unlock = base + 0x03f0a470;
-        initial.garage_riding_id = base + 0x00447930;
-        initial.garage_get_car = base + 0x00447f50;
-        initial.garage_set_car = base + 0x024bd120;
-        initial.set_wheel_width = base + 0x01af0a20;
-        initial.set_wheel_inch_up = base + 0x01af0980;
-        initial.add_wheel_offset = base + 0x007ac980;
-        initial.set_hub_offset = base + 0x01aef670;
-        initial.get_engine_swap = base + 0x02c401b0;
-        initial.add_engine_swap = base + 0x02c41800;
-        initial.set_engine_swap = base + 0x02c41900;
-        initial.reset_engine_swap = base + 0x02c421d0;
-        if (kernel_mprotect(pid, boot.allocation, LIVE_ALLOCATION, PROT_READ | PROT_WRITE | PROT_EXEC))
+        if (make_rwx(pid, boot.allocation, LIVE_ALLOCATION))
         {
             engine_log("Resolve: mailbox mprotect failed");
-            return -1;
-        }
-        if ((kernel_get_vmem_protection(pid, boot.allocation, LIVE_ALLOCATION) & 7) != 7)
-        {
-            engine_log("Resolve: mailbox protection check failed");
             return -1;
         }
         /* Written in three parts straight from the static image. Copying the
@@ -690,11 +675,6 @@ static int live_resolve_impl(pid_t pid, uintptr_t base, uintptr_t *address, Live
         uintptr_t control = base + LIVE_BOOT_RVA + LIVE_BOOT_CONTROL;
         if (live_publish(pid, control, entry))
             return -1;
-        ime_hook = boot.allocation + IME_OPEN_HOOK;
-        if (verified_write(pid, base + IME_GOT_RVA, &ime_hook, 8))
-            return -1;
-        ime_slot = base + IME_GOT_RVA;
-        ime_original = ime_target;
     }
     else if (boot.entry != boot.allocation + LIVE_FRAME &&
              boot.entry != boot.allocation + WHEEL_RUNTIME_OFFSET + WHEEL_FRAME)
@@ -703,18 +683,6 @@ static int live_resolve_impl(pid_t pid, uintptr_t base, uintptr_t *address, Live
     {
         engine_log("Resolve: mailbox verify failed");
         return -1;
-    }
-    if (state->ime_hook_enabled && state->ime_original)
-    {
-        uintptr_t current = 0;
-        if (read_mem(pid, base + IME_GOT_RVA, &current, 8) || current != boot.allocation + IME_OPEN_HOOK)
-        {
-            engine_log("Resolve: ime hook verify failed");
-            return -1;
-        }
-        ime_slot = base + IME_GOT_RVA;
-        ime_original = state->ime_original;
-        ime_hook = current;
     }
     /* Verify executable bytes too, excluding the mutable mailbox. Read in
      * windows: the whole region does not fit a worker-thread stack. */
@@ -736,11 +704,46 @@ static int live_resolve_impl(pid_t pid, uintptr_t base, uintptr_t *address, Live
     return 0;
 }
 static pthread_mutex_t runtime_install_lock = PTHREAD_MUTEX_INITIALIZER;
+/* The GT7 whose player was told that Race Display is missing: it stays out. */
+static atomic_int race_lost;
+/* Everything else is in the game: it runs on. */
+static void runtime_failed(int race, int wheels, int say)
+{
+    const char *what = !race    ? "More wheel offsets could not be installed"
+                       : wheels ? "Race Display and More wheel offsets could not be installed"
+                                : "Race Display could not be installed";
+    set_launch_failure(what);
+    /* The page takes the first text at the first stage as "only the wheels are missing". */
+    atomic_store(&launch_stage, race ? LAUNCH_LIVE : LAUNCH_PATCH);
+    if (say)
+        notify("GT7 EE: %s. Everything else is in. To try again, close GT7 and start it again.", what);
+}
+/* Who asks again and again (hud_tick, once a second) repairs a failed
+ * installation. After eight failures it stays out and the player is told. */
 static int live_resolve(pid_t pid, uintptr_t base, uintptr_t *address, LiveMailbox *state)
 {
+    static pid_t failed_pid;
+    static unsigned failures;
+    int result = -1, given_up = 0;
     pthread_mutex_lock(&runtime_install_lock);
-    int result = live_resolve_impl(pid, base, address, state);
+    if (atomic_load(&race_lost) != pid)
+    {
+        LiveBoot boot;
+        result = live_resolve_impl(pid, base, address, state);
+        /* While the wheels are being installed that thread counts and tells. */
+        if (result && atomic_load(&launch_stage) != LAUNCH_RUNTIME && !live_boot_read(pid, base, &boot) && boot.state == 2)
+        {
+            failures = failed_pid == pid ? failures + 1 : 1;
+            failed_pid = pid;
+            given_up = failures == 8;
+            if (given_up)
+                atomic_store(&race_lost, pid);
+        }
+    }
     pthread_mutex_unlock(&runtime_install_lock);
+    /* The wheels alone were given up before when this is the stage. */
+    if (given_up && atomic_load(&launch_pid) == pid)
+        runtime_failed(1, atomic_load(&launch_stage) == LAUNCH_PATCH, 1);
     return result;
 }
 
@@ -751,45 +754,44 @@ static struct
 {
     pid_t pid;
     uintptr_t base;
-    int live_settings;
+    int race_info;
 } pending_wheel;
 
-static int wheel_install_finish(void)
+/* With runtime_install_lock held. 0 when the wheels are in, 1 when GT7 has not
+ * mapped the memory yet, -1 when it failed and can be tried again. */
+static int wheel_install_try(int *race_missing)
 {
     pid_t pid = pending_wheel.pid;
     uintptr_t base = pending_wheel.base;
     LiveBoot boot;
-    int result = -1;
-    pthread_mutex_lock(&runtime_install_lock);
-    for (unsigned i = 0; i < 300; i++)
-    {
-        if (live_boot_read(pid, base, &boot))
-            goto finish;
-        if (boot.state >= 2)
-            break;
-        usleep(100000);
-    }
-    if (boot.state < 2 || boot.state > 4 || boot.original != base + LIVE_ORIGINAL_RVA ||
+    *race_missing = 0;
+    if (live_boot_read(pid, base, &boot))
+        return -1;
+    if (boot.state < 2)
+        return 1;
+    *race_missing = pending_wheel.race_info && boot.state == 2;
+    if (boot.state > 4 || boot.original != base + LIVE_ORIGINAL_RVA ||
         boot.allocation < 0x10000 || boot.allocation > 0x00007fffffff8000ULL ||
         (boot.allocation & 0x3fff))
-        goto finish;
+        return -1;
     uintptr_t target = boot.allocation + WHEEL_RUNTIME_OFFSET;
     if (boot.state >= 3 && boot.entry == target + WHEEL_FRAME)
     {
         WheelRuntime installed;
-        if (!read_mem(pid, target + WHEEL_RUNTIME, &installed, sizeof(installed)) &&
-            installed.magic == WHEEL_RUNTIME_MAGIC && installed.base == base && installed.enabled &&
-            (installed.original == boot.original || installed.original == boot.allocation + LIVE_FRAME))
-            result = 0;
-        goto finish;
+        return !read_mem(pid, target + WHEEL_RUNTIME, &installed, sizeof(installed)) &&
+                       installed.magic == WHEEL_RUNTIME_MAGIC && installed.base == base && installed.enabled &&
+                       (installed.original == boot.original || installed.original == boot.allocation + LIVE_FRAME)
+                   ? 0
+                   : -1;
     }
     uintptr_t next = boot.original;
-    if (pending_wheel.live_settings)
+    if (pending_wheel.race_info)
     {
         uintptr_t address;
         LiveMailbox state;
         if (live_resolve_impl(pid, base, &address, &state))
-            goto finish;
+            return -1;
+        *race_missing = 0;
         next = boot.allocation + LIVE_FRAME;
     }
     WheelRuntime initial = {
@@ -800,210 +802,41 @@ static int wheel_install_finish(void)
     };
     _Static_assert(sizeof(wheel_patch_blob) <= WHEEL_RUNTIME_RESERVED, "wheel image size");
     _Static_assert(WHEEL_RUNTIME_OFFSET + WHEEL_RUNTIME_RESERVED <= LIVE_ALLOCATION, "wheel allocation size");
-    if (kernel_mprotect(pid, target, WHEEL_RUNTIME_RESERVED, PROT_READ | PROT_WRITE | PROT_EXEC) ||
+    if (make_rwx(pid, target, WHEEL_RUNTIME_RESERVED) ||
         verified_write(pid, target, wheel_patch_blob, sizeof(wheel_patch_blob)) ||
         verified_write(pid, target + WHEEL_RUNTIME, &initial, sizeof(initial)))
-        goto finish;
-    uintptr_t entry = target + WHEEL_FRAME;
-    uintptr_t control = base + LIVE_BOOT_RVA + LIVE_BOOT_CONTROL;
-    if (live_publish(pid, control, entry))
-        goto finish;
-    result = 0;
-finish:
-    pending_wheel.pid = 0;
-    pthread_mutex_unlock(&runtime_install_lock);
-    return result;
+        return -1;
+    return live_publish(pid, base + LIVE_BOOT_RVA + LIVE_BOOT_CONTROL, target + WHEEL_FRAME);
+}
+/* Waits up to 30 s for GT7's menus and tries for 6 s from there. Nobody else
+ * waits for it meanwhile: the lock is held during a try only. 0, 1 when GT7 was
+ * closed, or -1. */
+static int wheel_install_finish(int *race_missing)
+{
+    AppInfo app;
+    int result = -1;
+    *race_missing = 0;
+    for (unsigned waits = 0, failures = 0; !atomic_load(&ending);)
+    {
+        pthread_mutex_lock(&runtime_install_lock);
+        result = wheel_install_try(race_missing);
+        int last = result < 0 ? ++failures == 7 : result && ++waits == 300;
+        if (last && *race_missing) /* before anybody else can bring it in */
+            atomic_store(&race_lost, pending_wheel.pid);
+        pthread_mutex_unlock(&runtime_install_lock);
+        if (!result)
+            break;
+        if (sceKernelGetAppInfo(pending_wheel.pid, &app))
+            return 1;
+        if (result < 0)
+            engine_log("Wheels: a try failed");
+        if (last)
+            break;
+        usleep(result > 0 ? 100000 : 50000u << failures);
+    }
+    return result ? -1 : 0;
 }
 
-int gt7_live_arm_credit_input(void)
-{
-    pid_t pid;
-    uintptr_t base, address;
-    LiveMailbox state;
-    if (credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.ime_hook_enabled)
-        return -1;
-    uint32_t armed = 1;
-    return verified_write(pid, address + offsetof(LiveMailbox, credit_input_pending), &armed, sizeof(armed));
-}
-int gt7_live_credit_prompt_begin(void)
-{
-    pid_t pid;
-    uintptr_t base, address;
-    LiveMailbox state;
-    if (credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.ime_hook_enabled || !state.allocation)
-        return -1;
-    /* A prompt that is already opening or open is not restarted. */
-    if (state.prompt_state == PROMPT_QUEUED || state.prompt_state == PROMPT_RUNNING || state.prompt_state == PROMPT_OPEN)
-        return 0;
-    uint32_t user = foreground_user();
-    if (user != 0xffffffffU && verified_write(pid, address + offsetof(LiveMailbox, ime_user_id), &user, sizeof(user)))
-        return -1;
-    uint32_t queued = PROMPT_QUEUED;
-    if (verified_write(pid, address + offsetof(LiveMailbox, prompt_state), &queued, sizeof(queued)))
-        return -1;
-    return 0;
-}
-/* Consume the bridge's credits-popup request and arm the number pad. The
- * bridge sets LiveMailbox::credit_request the frame the game's "GTCredit"
- * widget first appears (the user pressed the status-bar Credits button).
- * Running here, on the payload's idle tick, reuses
- * gt7_live_credit_prompt_begin so the user id and the existing prompt guards
- * still apply. */
-int gt7_live_credit_auto_poll(void)
-{
-    pid_t pid;
-    uintptr_t base, address;
-    LiveMailbox state;
-    if (credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled)
-        return -1;
-    if (!state.credit_request)
-        return 0;
-    uint32_t clear = 0;
-    if (verified_write(pid, address + offsetof(LiveMailbox, credit_request), &clear, sizeof(clear)))
-        return -1;
-    return gt7_live_credit_prompt_begin();
-}
-/* Diagnostic pad reader. An earlier handoff claimed a Square-button shortcut
- * opened the number pad; that is WRONG - the shortcut never worked on hardware
- * and is not a usable credit trigger. The thread below only samples pad state
- * and logs it. Square is 0x8000 in OrbisPadButtonDataOffset. */
-static int pad_shortcut_enabled;
-/* GT7 keeps two UI depth counters (version-locked to 01.710.000) that read
- * 1/1 on the plain world map and rise to 2/3 once a status overlay (GT Menu,
- * credits dialog) opens. They are the only deterministic world-map signal found
- * so far, but they are generic (any overlay raises them) and are NOT a working
- * credit trigger. Failing safe: an unreadable counter is not treated as the
- * world map. */
-#define LIVE_WORLD_MAP_DEPTH_A 0x0000000e400de3c78ULL
-#define LIVE_WORLD_MAP_DEPTH_B 0x0000000e400dd58d8ULL
-static int live_world_map_active(pid_t pid)
-{
-    uint32_t a = 0, b = 0;
-    if (read_mem(pid, (uintptr_t)LIVE_WORLD_MAP_DEPTH_A, &a, 4))
-        return 0;
-    if (read_mem(pid, (uintptr_t)LIVE_WORLD_MAP_DEPTH_B, &b, 4))
-        return 0;
-    return a == 1 && b == 1;
-}
-void gt7_live_pad_configure(int enabled) { pad_shortcut_enabled = enabled; }
-/* Diagnostic pad reader, run on a dedicated thread so a blocking pad call can
- * never stall the web UI. This is NOT a working credit trigger (see above); it
- * only logs pad state. The pad handle table is per-process: only the process
- * that called scePadOpen owns a usable handle, so we open our own. */
-static volatile int pad_thread_started;
-static void *live_pad_thread(void *arg)
-{
-#ifdef PS5
-    (void)arg;
-    int (*read_state)(int, void *) = NULL;
-    int (*get_handle)(uint32_t, int, int) = NULL;
-    int (*open_pad)(uint32_t, int, int, const void *) = NULL;
-    int (*init_pad)(void) = NULL;
-    void *library = dlopen("/system/common/lib/libScePad.sprx", RTLD_LAZY);
-    if (library)
-    {
-        read_state = (int (*)(int, void *))dlsym(library, "scePadReadState");
-        get_handle = (int (*)(uint32_t, int, int))dlsym(library, "scePadGetHandle");
-        open_pad = (int (*)(uint32_t, int, int, const void *))dlsym(library, "scePadOpen");
-        init_pad = (int (*)(void))dlsym(library, "scePadInit");
-    }
-    uint32_t user = foreground_user();
-    char msg[192];
-    snprintf(msg, sizeof(msg), "Pad: thread read=%d get=%d open=%d init=%d user=0x%x", read_state ? 1 : 0, get_handle ? 1 : 0, open_pad ? 1 : 0, init_pad ? 1 : 0, user);
-    engine_log(msg);
-    int handle = -1;
-    if (open_pad && user != 0xffffffffU)
-    {
-        handle = open_pad(user, 0, 0, NULL);
-        snprintf(msg, sizeof(msg), "Pad: open handle=%d (0x%x)", handle, handle);
-        engine_log(msg);
-    }
-    if (handle < 0 && get_handle && user != 0xffffffffU)
-    {
-        handle = get_handle(user, 0, 0);
-        snprintf(msg, sizeof(msg), "Pad: gethandle handle=%d (0x%x)", handle, handle);
-        engine_log(msg);
-    }
-    if (!read_state || handle < 0)
-    {
-        pad_thread_started = 0;
-        return NULL;
-    }
-    int previous = 0;
-    for (; pad_shortcut_enabled;)
-    {
-        if (!pad_shortcut_enabled)
-            break;
-        _Alignas(16) unsigned char data[0x100];
-        memset(data, 0, sizeof(data));
-        int rc = read_state(handle, data);
-        if (rc)
-        {
-            static int logged = 0;
-            if (!logged)
-            {
-                logged = 1;
-                snprintf(msg, sizeof(msg), "Pad: read rc=0x%x", (unsigned)rc);
-                engine_log(msg);
-            }
-            usleep(200000);
-            continue;
-        }
-        static int first = 1;
-        if (first)
-        {
-            first = 0;
-            snprintf(msg, sizeof(msg), "Pad: buttons=0x%x", *(uint32_t *)data);
-            engine_log(msg);
-        }
-        int square = (*(uint32_t *)data & 0x8000U) != 0;
-        if (pad_shortcut_enabled && square && !previous)
-        {
-            pid_t pid = 0;
-            uintptr_t base = 0;
-            uint32_t a = 0, b = 0;
-            int cg, ra, rb, gate, begin;
-            cg = credits_game(&pid, &base);
-            ra = cg ? 1 : read_mem(pid, (uintptr_t)LIVE_WORLD_MAP_DEPTH_A, &a, 4);
-            rb = cg ? 1 : read_mem(pid, (uintptr_t)LIVE_WORLD_MAP_DEPTH_B, &b, 4);
-            gate = (!cg && live_world_map_active(pid));
-            begin = gate ? gt7_live_credit_prompt_begin() : (-99);
-            snprintf(msg, sizeof(msg), "Pad: square cg=%d a=0x%x b=0x%x ra=%d rb=%d gate=%d begin=%d", cg, a, b, ra, rb, gate, begin);
-            engine_log(msg);
-        }
-        previous = square;
-        usleep(20000);
-    }
-    pad_thread_started = 0;
-    return NULL;
-#else
-    (void)arg;
-    return NULL;
-#endif
-}
-void gt7_live_pad_poll(void)
-{
-#ifdef PS5
-    if (!pad_shortcut_enabled || pad_thread_started)
-        return;
-    pad_thread_started = 1;
-    pthread_t t;
-    if (pthread_create(&t, NULL, live_pad_thread, NULL))
-        pad_thread_started = 0;
-    else
-        pthread_detach(t);
-#endif
-}
-int gt7_live_credit_prompt_read(Gt7CreditPrompt *out)
-{
-    pid_t pid;
-    uintptr_t base, address;
-    LiveMailbox state;
-    if (!out || credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled)
-        return -1;
-    *out = (Gt7CreditPrompt){pid, state.prompt_state, state.prompt_result, state.prompt_amount, state.prompt_chars, state.prompt_reserved, state.prompt_dbg_end, state.prompt_dbg_status, state.ime_user_id};
-    return 0;
-}
 #ifdef GT7_DIAGNOSTICS
 /* Optional live-memory inspection and instrumentation. */
 /* ------------------------------------------------------------------------
@@ -1095,9 +928,9 @@ int gt7_live_probe_install_slot(uintptr_t target, uint32_t displaced, int mode, 
     pid_t pid;
     uintptr_t base, address;
     LiveMailbox state;
-    if (credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
+    if (game_process(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
         return -1;
-    if (displaced < 14 || displaced > 0x40 || mode < 0 || mode > LIVE_PROBE_MODES || slot >= LIVE_PROBE_SLOTS)
+    if (displaced < 14 || displaced > 0x40 || mode < 0 || mode > LIVE_PROBE_MODES || mode == 8 || slot >= LIVE_PROBE_SLOTS)
         return -1;
     uintptr_t alloc = state.allocation;
     uintptr_t stub = probe_stub(alloc, slot), record = probe_record(alloc, slot), log = alloc + LIVE_PROBE_LOG;
@@ -1598,8 +1431,7 @@ int gt7_live_probe_install_slot(uintptr_t target, uint32_t displaced, int mode, 
             /* Bind census: at the bind-native API the name arrives in rsi (log[8]).
              * Hash rsi into the 1024-bucket table so every distinct interned symbol
              * bound through this API is recorded, independent of the context pointer
-             * rdi (constant here). Lets us prove whether the credit-open symbol is
-             * ever bound to a native. rsi is only stored, never dereferenced. */
+             * rdi (constant here). rsi is only stored, never dereferenced. */
             {
                 uint32_t table7 = 0x4000u;
                 code[n++] = 0x50; /* push rax */
@@ -1640,67 +1472,6 @@ int gt7_live_probe_install_slot(uintptr_t target, uint32_t displaced, int mode, 
                 code[n++] = 0xFF;
                 code[n++] = 0x42;
                 code[n++] = 0x08; /* inc qword [r10+8] */
-                code[n++] = 0x58; /* pop rax */
-            }
-        }
-        if (mode == 8)
-        {
-            /* Override (PoC): when the invoked object's interned symbol [rdi+0x28]
-             * equals the configured watch value (the credits-icon key handler), queue
-             * the native number pad by writing PROMPT_QUEUED into the live mailbox --
-             * but only when the prompt is idle, so an in-progress prompt is never
-             * clobbered. Fires synchronously on the press, in-process, no polling.
-             * The original handler still runs (suppression is a later step). */
-            {
-                int32_t disp = (int32_t)(LIVE_MAILBOX + offsetof(LiveMailbox, prompt_state)) - (int32_t)LIVE_PROBE_LOG;
-                code[n++] = 0x50; /* push rax */
-                code[n++] = 0x51; /* push rcx */
-                code[n++] = 0x49;
-                code[n++] = 0x8B;
-                code[n++] = 0x03; /* mov rax,[r11] (rdi) */
-                code[n++] = 0x48;
-                code[n++] = 0x85;
-                code[n++] = 0xC0; /* test rax,rax */
-                code[n++] = 0x74;
-                code[n++] = 0x2F; /* jz skip */
-                code[n++] = 0x48;
-                code[n++] = 0x8B;
-                code[n++] = 0x40;
-                code[n++] = 0x28; /* mov rax,[rax+0x28] */
-                code[n++] = 0x48;
-                code[n++] = 0xB9;
-                memcpy(code + n, &watch, 8);
-                n += 8; /* mov rcx,watch */
-                code[n++] = 0x48;
-                code[n++] = 0x39;
-                code[n++] = 0xC8; /* cmp rax,rcx */
-                code[n++] = 0x75;
-                code[n++] = 0x1C; /* jne skip */
-                code[n++] = 0x41;
-                code[n++] = 0x83;
-                code[n++] = 0xBB;
-                memcpy(code + n, &disp, 4);
-                n += 4;
-                code[n++] = 0x00; /* cmp dword [r11+disp],0 */
-                code[n++] = 0x75;
-                code[n++] = 0x12; /* jne skip */
-                code[n++] = 0x41;
-                code[n++] = 0xC7;
-                code[n++] = 0x83;
-                memcpy(code + n, &disp, 4);
-                n += 4;
-                code[n++] = 0x01;
-                code[n++] = 0x00;
-                code[n++] = 0x00;
-                code[n++] = 0x00; /* mov dword [r11+disp],1 (PROMPT_QUEUED) */
-                code[n++] = 0x49;
-                code[n++] = 0xFF;
-                code[n++] = 0x83;
-                code[n++] = 0x00;
-                code[n++] = 0x01;
-                code[n++] = 0x00;
-                code[n++] = 0x00; /* inc qword [r11+0x100] */
-                code[n++] = 0x59; /* skip: pop rcx */
                 code[n++] = 0x58; /* pop rax */
             }
         }
@@ -1753,7 +1524,7 @@ int gt7_live_probe_install_slot(uintptr_t target, uint32_t displaced, int mode, 
     memcpy(patch + 6, &stub, 8);
     for (uint32_t i = 14; i < displaced; i++)
         patch[i] = 0x90;
-    if (kernel_mprotect(pid, target & ~(uintptr_t)0x3fff, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC))
+    if (make_rwx(pid, target, displaced))
         return -1;
     if (verified_write(pid, target, patch, displaced))
         return -1;
@@ -1770,14 +1541,14 @@ int gt7_live_probe_remove_slot(uint32_t slot)
     LiveMailbox state;
     if (slot >= LIVE_PROBE_SLOTS)
         return -1;
-    if (credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
+    if (game_process(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
         return -1;
     LiveProbeRecord snap;
     if (read_mem(pid, probe_record(state.allocation, slot), &snap, sizeof(snap)))
         return -1;
     if (!snap.active || !snap.target || snap.displaced < 14 || snap.displaced > 0x40)
         return -1;
-    if (kernel_mprotect(pid, snap.target & ~(uintptr_t)0x3fff, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC))
+    if (make_rwx(pid, snap.target, snap.displaced))
         return -1;
     if (verified_write(pid, snap.target, snap.original, snap.displaced))
         return -1;
@@ -1851,7 +1622,7 @@ int gt7_live_trace_init(void)
     pid_t pid;
     uintptr_t base, address;
     LiveMailbox state;
-    if (credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
+    if (game_process(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
         return -1;
     uintptr_t hdr = state.allocation + LIVE_TRACE_HEADER;
     LiveTraceHeader old;
@@ -1919,7 +1690,7 @@ int gt7_live_trace_report(char *out, uint32_t size, uint64_t *since, uint32_t ma
     LiveMailbox state;
     if (!out || !since || size < 512)
         return -1;
-    if (credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
+    if (game_process(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
         return -1;
     if (!max || max > LIVE_TRACE_MAX)
         max = LIVE_TRACE_MAX;
@@ -2026,7 +1797,7 @@ int gt7_live_hooks_auto(void)
     pid_t pid;
     uintptr_t base, address;
     LiveMailbox state;
-    if (credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
+    if (game_process(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
         return -1;
     if (gt7_live_trace_init())
         return -1;
@@ -2048,7 +1819,7 @@ int gt7_live_hooks_list(char *out, uint32_t size)
     LiveMailbox state;
     if (!out || size < 128)
         return -1;
-    if (credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
+    if (game_process(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
         return -1;
     LiveTraceHeader h;
     int trace_ready = !read_mem(pid, state.allocation + LIVE_TRACE_HEADER, &h, sizeof(h)) && h.magic == LIVE_TRACE_MAGIC;
@@ -2084,7 +1855,7 @@ int gt7_live_probe_read(uintptr_t *words, uint32_t count)
     pid_t pid;
     uintptr_t base, address;
     LiveMailbox state;
-    if (!words || count < 9 || credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
+    if (!words || count < 9 || game_process(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
         return -1;
     return read_mem(pid, state.allocation + LIVE_PROBE_LOG, words, count * 8) ? -1 : 0;
 }
@@ -2094,7 +1865,7 @@ int gt7_live_probe_history(uintptr_t *words, uint32_t count, uint32_t *next)
     uintptr_t base, address;
     LiveMailbox state;
     uint32_t cursor = 0;
-    if (!words || count < LIVE_PROBE_RING_COUNT * LIVE_PROBE_RING_WORDS || credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
+    if (!words || count < LIVE_PROBE_RING_COUNT * LIVE_PROBE_RING_WORDS || game_process(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
         return -1;
     if (read_mem(pid, state.allocation + LIVE_PROBE_LOG + 0x80, &cursor, sizeof(cursor)) ||
         read_mem(pid, state.allocation + LIVE_PROBE_LOG + LIVE_PROBE_RING, words, LIVE_PROBE_RING_COUNT * LIVE_PROBE_RING_WORDS * 8))
@@ -2272,7 +2043,7 @@ static int menu_install_close(pid_t pid, uintptr_t allocation, uintptr_t mailbox
     at += sizeof(resume);
 
     if (verified_write(pid, stub, code, at) ||
-        kernel_mprotect(pid, site & ~(uintptr_t)0x3fff, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC))
+        make_rwx(pid, site, sizeof(patch)))
         return -1;
     if (verified_write(pid, site, patch, sizeof(patch)))
     {
@@ -2354,7 +2125,7 @@ int gt7_live_menu_call(uintptr_t target, uintptr_t receiver, unsigned argc,
     if (result)
         *result = 0;
     if (target != LIVE_MENU_COPY_VA || argc || args > 1 ||
-        credits_game(&pid, &base) || live_resolve(pid, base, &address, &state))
+        game_process(&pid, &base) || live_resolve(pid, base, &address, &state))
         return -1;
     int rc = menu_queue(pid, address, &state, receiver, args != 0);
     if (rc)
@@ -2382,7 +2153,7 @@ int gt7_live_menu_sync(int expected_pid, const char labels[][LIVE_MENU_LABEL],
     pid_t pid;
     uintptr_t base, address;
     LiveMailbox state;
-    if (!count || count > LIVE_MENU_MAX || credits_game(&pid, &base) || pid != expected_pid ||
+    if (!count || count > LIVE_MENU_MAX || game_process(&pid, &base) || pid != expected_pid ||
         live_resolve(pid, base, &address, &state) || !state.enabled || !state.allocation)
         return -1;
 
@@ -2436,7 +2207,7 @@ int gt7_live_menu_acknowledge(int expected_pid, uint32_t sequence,
     pid_t pid;
     uintptr_t base, address;
     LiveMailbox state;
-    if (!count || count > LIVE_MENU_MAX || credits_game(&pid, &base) || pid != expected_pid ||
+    if (!count || count > LIVE_MENU_MAX || game_process(&pid, &base) || pid != expected_pid ||
         live_resolve(pid, base, &address, &state) || !state.allocation ||
         state.menu_count != count)
         return -1;
@@ -2453,25 +2224,6 @@ int gt7_live_menu_acknowledge(int expected_pid, uint32_t sequence,
                           &sequence, sizeof(sequence));
 }
 #ifdef GT7_DIAGNOSTICS
-int gt7_live_car_pointers(uintptr_t *implementation, uintptr_t *expanded, uintptr_t *style, uint32_t *model_code, uint32_t *sequence)
-{
-    pid_t pid;
-    uintptr_t base, address;
-    LiveMailbox state;
-    if (credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled)
-        return -1;
-    if (implementation)
-        *implementation = (uintptr_t)state.car_implementation;
-    if (expanded)
-        *expanded = (uintptr_t)state.car_expanded;
-    if (style)
-        *style = (uintptr_t)state.car_style;
-    if (model_code)
-        *model_code = state.car_model_code;
-    if (sequence)
-        *sequence = state.car_sequence;
-    return 0;
-}
 #define GT7_SNAPSHOT_MAX 0x20000000u
 static unsigned char *snapshot_data;
 static uintptr_t snapshot_address;
@@ -2480,7 +2232,7 @@ int gt7_live_snapshot(uintptr_t address, unsigned length)
 {
     pid_t pid;
     uintptr_t base;
-    if (!length || length > GT7_SNAPSHOT_MAX || credits_game(&pid, &base))
+    if (!length || length > GT7_SNAPSHOT_MAX || game_process(&pid, &base))
         return -2;
     unsigned char *buffer = malloc(length);
     if (!buffer)
@@ -2556,7 +2308,7 @@ int gt7_live_snapshot_diff(char *out, unsigned size, unsigned *changed_bytes, un
 {
     pid_t pid;
     uintptr_t base;
-    if (!out || !size || !snapshot_data || credits_game(&pid, &base))
+    if (!out || !size || !snapshot_data || game_process(&pid, &base))
         return -2;
     unsigned used = 0, runs = 0, bytes = 0;
     int truncated = 0;
@@ -2623,7 +2375,7 @@ int gt7_live_mapinfo(char *out, uint32_t size)
 {
     pid_t pid;
     uintptr_t base;
-    if (!out || !size || credits_game(&pid, &base))
+    if (!out || !size || game_process(&pid, &base))
         return -1;
     int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid};
     size_t need = 0;
@@ -2661,7 +2413,7 @@ int gt7_live_find(uintptr_t address, uint32_t length, const char *needle, uint32
 {
     pid_t pid;
     uintptr_t base;
-    if (!needle || !needle_length || !hits || !out_count || !length || credits_game(&pid, &base))
+    if (!needle || !needle_length || !hits || !out_count || !length || game_process(&pid, &base))
         return -1;
     uint32_t remaining = length, count = 0;
     uintptr_t a = address;
@@ -2691,18 +2443,62 @@ int gt7_live_peek(uintptr_t address, void *buffer, uint32_t length)
 {
     pid_t pid;
     uintptr_t base;
-    if (!buffer || !length || credits_game(&pid, &base))
+    if (!buffer || !length || game_process(&pid, &base))
         return -1;
     return read_mem(pid, address, buffer, length) ? -1 : 0;
 }
 #endif
 
-int gt7_live_ready(void)
+int gt7_game_pid(int *pid, uintptr_t *base)
 {
-    pid_t pid;
-    uintptr_t base, address;
-    LiveMailbox state;
-    return !credits_game(&pid, &base) && !live_resolve(pid, base, &address, &state) && state.enabled && state.heartbeat > 0 && state.state != LIVE_QUEUED && state.state != LIVE_RUNNING;
+    pid_t p;
+    if (!pid || !base || game_process(&p, base))
+        return -1;
+    *pid = (int)p;
+    return 0;
+}
+int gt7_game_read(int pid, uintptr_t address, void *data, size_t size)
+{
+    return (data && size && !read_mem((pid_t)pid, address, data, size)) ? 0 : -1;
+}
+int gt7_game_write(int pid, uintptr_t address, const void *data, size_t size)
+{
+    int p;
+    uintptr_t base;
+    if (!data || !size || gt7_game_pid(&p, &base) || p != pid)
+        return -1;
+    /* Data only: the executable image starts at the base and ends before the read-only data. */
+    if (address < base + GT7_CODE_SIZE && address + size > base)
+        return -2;
+    return verified_write((pid_t)pid, address, data, size) ? -1 : 0;
+}
+int gt7_game_patch_code(int pid, uintptr_t address, const void *expected, const void *replacement, size_t size)
+{
+    int p;
+    uintptr_t base;
+    unsigned char current[16];
+    if (!expected || !replacement || !size || size > sizeof(current) || gt7_game_pid(&p, &base) || p != pid)
+        return -1;
+    if (address < base || address + size > base + GT7_CODE_SIZE)
+        return -2;
+    if (read_mem((pid_t)pid, address, current, size))
+        return -1;
+    if (!memcmp(current, replacement, size))
+        return 0;
+    if (memcmp(current, expected, size))
+        return -3;
+    return verified_write((pid_t)pid, address, replacement, size) ? -1 : 0;
+}
+int gt7_game_make_executable(int pid, uintptr_t address, size_t size)
+{
+    int p;
+    uintptr_t base;
+    /* A failed look at GT7 says nothing about the rights. */
+    if (!size || gt7_game_pid(&p, &base) || p != pid)
+        return 1;
+    if (address < base + GT7_CODE_SIZE)
+        return -2;
+    return make_rwx((pid_t)pid, address, size);
 }
 void gt7_live_configure(int enabled)
 {
@@ -2710,7 +2506,7 @@ void gt7_live_configure(int enabled)
     uintptr_t base;
     LiveBoot boot;
     LiveMailbox state;
-    if (credits_game(&pid, &base) || live_boot_read(pid, base, &boot) || boot.state < 3 || boot.state > 4 ||
+    if (game_process(&pid, &base) || live_boot_read(pid, base, &boot) || boot.state < 3 || boot.state > 4 ||
         boot.allocation < 0x10000 || boot.allocation > 0x00007fffffff8000ULL)
         return;
     uintptr_t address = boot.allocation + LIVE_MAILBOX;
@@ -2724,563 +2520,15 @@ int gt7_live_test_attach(void)
 {
     pid_t pid;
     uintptr_t base;
-    return credits_game(&pid, &base) ? -1 : live_install(pid, base);
+    return game_process(&pid, &base) ? -1 : live_install(pid, base);
 }
 #endif
-static int live_submit(const Gt7Credits *expected, uint32_t amount)
-{
-    pid_t pid;
-    uintptr_t base, address;
-    LiveMailbox state;
-    if (amount > LIVE_MAX_CREDITS || credits_game(&pid, &base) || pid != expected->pid || live_resolve(pid, base, &address, &state) || !state.heartbeat)
-        return -1;
-    if (state.state == LIVE_QUEUED || state.state == LIVE_RUNNING)
-        return -3;
-    state.expected_object = expected->object;
-    state.expected_amount = expected->amount;
-    state.amount = amount;
-    state.observed = 0;
-    state.sequence++;
-    /* Leave state unchanged until the entire request is published. The game
-     * never claims a partially written request. Only the game writes RUNNING. */
-    if (verified_write(pid, address + offsetof(LiveMailbox, expected_object), &state.expected_object, 8) ||
-        verified_write(pid, address + offsetof(LiveMailbox, expected_amount), &state.expected_amount, 16))
-        return -1;
-    uint32_t queued = LIVE_QUEUED;
-    if (verified_write(pid, address + offsetof(LiveMailbox, state), &queued, 4))
-        return -1;
-    for (unsigned i = 0; i < 150; i++)
-    {
-        usleep(10000);
-        if (read_mem(pid, address, &state, sizeof(state)))
-            return -3;
-        if (state.state == LIVE_DONE)
-            return state.observed == amount ? 0 : -1;
-        if (state.state == LIVE_STALE)
-            return -2;
-        if (state.state == LIVE_INVALID || state.state == LIVE_CANCELLED)
-            return -1;
-    }
-    /* Do not overwrite a possibly running request or fall back to raw writes.
-     * Subsequent submissions remain blocked until the game acknowledges it. */
-    return -3;
-}
-int gt7_credits_read(Gt7Credits *out)
-{
-    pid_t pid;
-    uintptr_t base, object = 0, vtable = 0, again = 0;
-    uint32_t amount = 0;
-    if (credits_game(&pid, &base) || read_mem(pid, base + 0x066e9648, &object, sizeof(object)) ||
-        object < 0x10000 || object > 0x00007ffffffffe00ULL || (object & 7) ||
-        read_mem(pid, object, &vtable, sizeof(vtable)) || vtable != base + 0x053edca8 ||
-        read_mem(pid, object + 0x14c, &amount, sizeof(amount)) || amount > INT32_MAX ||
-        read_mem(pid, base + 0x066e9648, &again, sizeof(again)) || again != object)
-        return -1;
-    *out = (Gt7Credits){pid, object, amount};
-    return 0;
-}
-int gt7_credits_set(const Gt7Credits *expected, uint32_t amount)
-{
-    Gt7Credits current, after;
-    if (amount > LIVE_MAX_CREDITS || gt7_credits_read(&current))
-        return -1;
-    /* Reject stale screens/sessions. This is a best-effort stale-value guard,
-     * not an atomic transaction with the game's own currency updates. */
-    if (current.pid != expected->pid || current.object != expected->object || current.amount != expected->amount)
-        return -2;
-    int result = live_submit(&current, amount);
-    if (result)
-        return result;
-    if (gt7_credits_read(&after) || after.pid != current.pid || after.object != current.object || after.amount != amount)
-        return -1;
-    return 0;
-}
-int gt7_wheel_width_read(Gt7WheelWidth *out)
-{
-    pid_t pid;
-    uintptr_t base, address;
-    LiveMailbox state;
-    if (!out || credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.heartbeat)
-        return -1;
-    int ready = state.car_state == CAR_READY;
-    if (ready)
-        *out = (Gt7WheelWidth){pid, state.car_model_code, state.car_sequence, state.wheel_width_front, state.wheel_width_rear};
-    if (state.car_state != CAR_QUEUED && state.car_state != CAR_RUNNING)
-    {
-        uint32_t queued = CAR_QUEUED;
-        if (verified_write(pid, address + offsetof(LiveMailbox, car_state), &queued, sizeof(queued)) && !ready)
-            return -1;
-    }
-    return ready ? 0 : -1;
-}
-static int wheel_width_submit(const Gt7WheelWidth *expected, int8_t front, int8_t rear)
-{
-    pid_t pid;
-    uintptr_t base, address;
-    LiveMailbox state;
-    if (!expected || credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.heartbeat)
-        return -1;
-    if (state.wheel_state == WHEEL_QUEUED || state.wheel_state == WHEEL_RUNNING)
-        return -3;
-    /* car_sequence is a read-refresh counter, not a car revision.  The
-     * values below are rechecked again by the game UI thread before writing. */
-    if ((state.car_state != CAR_READY && state.car_state != CAR_QUEUED) || state.car_model_code != expected->model_code ||
-        state.wheel_width_front != expected->front || state.wheel_width_rear != expected->rear)
-        return -2;
-    state.wheel_expected_sequence = expected->sequence;
-    state.wheel_expected_model_code = expected->model_code;
-    state.wheel_expected_front = expected->front;
-    state.wheel_expected_rear = expected->rear;
-    state.wheel_requested_front = front;
-    state.wheel_requested_rear = rear;
-    if (verified_write(pid, address + offsetof(LiveMailbox, wheel_expected_sequence), &state.wheel_expected_sequence, 12) ||
-        verified_write(pid, address + offsetof(LiveMailbox, wheel_expected_front), &state.wheel_expected_front, 4))
-        return -1;
-    uint32_t queued = WHEEL_QUEUED;
-    if (verified_write(pid, address + offsetof(LiveMailbox, wheel_state), &queued, 4))
-        return -1;
-    for (unsigned i = 0; i < 150; i++)
-    {
-        usleep(10000);
-        if (read_mem(pid, address, &state, sizeof(state)))
-            return -3;
-        if (state.wheel_state == WHEEL_DONE)
-            return state.car_model_code == expected->model_code && state.wheel_width_front == front && state.wheel_width_rear == rear ? 0 : -1;
-        if (state.wheel_state == WHEEL_STALE)
-            return -2;
-        if (state.wheel_state == WHEEL_INVALID || state.wheel_state == WHEEL_UNAVAILABLE)
-            return -1;
-    }
-    return -3;
-}
-int gt7_wheel_width_set(const Gt7WheelWidth *expected, int8_t front, int8_t rear)
-{
-    return wheel_width_submit(expected, front, rear);
-}
-int gt7_wheel_geometry_read(Gt7WheelGeometry *out)
-{
-    pid_t pid;
-    uintptr_t base, address;
-    LiveMailbox state;
-    if (!out || credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.heartbeat || state.car_state != CAR_READY)
-        return -1;
-    *out = (Gt7WheelGeometry){pid, state.car_model_code, state.wheel_inch_up, state.wheel_offset_front, state.wheel_offset_rear, state.hub_offset_front, state.hub_offset_rear};
-    return 0;
-}
-int gt7_wheel_geometry_set(const Gt7WheelGeometry *expected, int8_t inch_up, int16_t offset_front, int16_t offset_rear, int16_t hub_front, int16_t hub_rear)
-{
-    pid_t pid;
-    uintptr_t base, address;
-    LiveMailbox state;
-    if (!expected || credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.heartbeat)
-        return -1;
-    if (state.geometry_state == GEOMETRY_QUEUED || state.geometry_state == GEOMETRY_RUNNING)
-        return -3;
-    if ((state.car_state != CAR_READY && state.car_state != CAR_QUEUED) || state.car_model_code != expected->model_code || state.wheel_inch_up != expected->inch_up ||
-        state.wheel_offset_front != expected->offset_front || state.wheel_offset_rear != expected->offset_rear || state.hub_offset_front != expected->hub_front || state.hub_offset_rear != expected->hub_rear)
-        return -2;
-    if ((int)offset_front - expected->offset_front < INT8_MIN || (int)offset_front - expected->offset_front > INT8_MAX ||
-        (int)offset_rear - expected->offset_rear < INT8_MIN || (int)offset_rear - expected->offset_rear > INT8_MAX)
-        return -1;
-    state.geometry_expected_model_code = expected->model_code;
-    state.geometry_expected_inch_up = expected->inch_up;
-    state.geometry_requested_inch_up = inch_up;
-    state.geometry_expected_offset_front = expected->offset_front;
-    state.geometry_expected_offset_rear = expected->offset_rear;
-    state.geometry_expected_hub_front = expected->hub_front;
-    state.geometry_expected_hub_rear = expected->hub_rear;
-    state.geometry_requested_offset_front = offset_front;
-    state.geometry_requested_offset_rear = offset_rear;
-    state.geometry_requested_hub_front = hub_front;
-    state.geometry_requested_hub_rear = hub_rear;
-    if (verified_write(pid, address + offsetof(LiveMailbox, geometry_expected_model_code), &state.geometry_expected_model_code, sizeof(state) - offsetof(LiveMailbox, geometry_expected_model_code)))
-        return -1;
-    uint32_t queued = GEOMETRY_QUEUED;
-    if (verified_write(pid, address + offsetof(LiveMailbox, geometry_state), &queued, 4))
-        return -1;
-    for (unsigned i = 0; i < 150; i++)
-    {
-        usleep(10000);
-        if (read_mem(pid, address, &state, sizeof(state)))
-            return -3;
-        if (state.geometry_state == GEOMETRY_DONE)
-            return state.wheel_inch_up == inch_up && state.wheel_offset_front == offset_front && state.wheel_offset_rear == offset_rear && state.hub_offset_front == hub_front && state.hub_offset_rear == hub_rear ? 0 : -1;
-        if (state.geometry_state == GEOMETRY_STALE)
-            return -2;
-        if (state.geometry_state == GEOMETRY_INVALID || state.geometry_state == GEOMETRY_UNAVAILABLE)
-            return -1;
-    }
-    return -3;
-}
-int gt7_engine_swap_read(Gt7EngineSwap *out)
-{
-    pid_t pid;
-    uintptr_t base, address;
-    LiveMailbox state;
-    if (!out || credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.heartbeat || state.car_state != CAR_READY)
-        return -1;
-    *out = (Gt7EngineSwap){pid, state.car_model_code, state.engine_swap_category};
-    return 0;
-}
-int gt7_engine_swap_set(const Gt7EngineSwap *expected, uint8_t category, int unlock)
-{
-    pid_t pid;
-    uintptr_t base, address;
-    LiveMailbox state;
-    if (!expected || category > 2 || credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.heartbeat)
-        return -1;
-    if (state.engine_state == ENGINE_QUEUED || state.engine_state == ENGINE_RUNNING)
-        return -3;
-    if ((state.car_state != CAR_READY && state.car_state != CAR_QUEUED) || state.car_model_code != expected->model_code || state.engine_swap_category != expected->category)
-        return -2;
-    state.engine_expected_model_code = expected->model_code;
-    state.engine_expected_category = expected->category;
-    state.engine_requested_category = category;
-    state.engine_unlock = unlock ? 1 : 0;
-    if (verified_write(pid, address + offsetof(LiveMailbox, engine_expected_model_code), &state.engine_expected_model_code, 8))
-        return -1;
-    uint32_t queued = ENGINE_QUEUED;
-    if (verified_write(pid, address + offsetof(LiveMailbox, engine_state), &queued, 4))
-        return -1;
-    for (unsigned i = 0; i < 150; i++)
-    {
-        usleep(10000);
-        if (read_mem(pid, address, &state, sizeof(state)))
-            return -3;
-        if (state.engine_state == ENGINE_DONE)
-            return state.engine_swap_category == category ? 0 : -1;
-        if (state.engine_state == ENGINE_STALE)
-            return -2;
-        if (state.engine_state == ENGINE_INVALID || state.engine_state == ENGINE_UNAVAILABLE)
-            return -1;
-    }
-    return -3;
-}
-/* Rev limit: the physics limiter is the u16 maximum-RPM field of the engine
- * spec object at spec+0x298 (the value the getMaxRpm accessor reads). The sim
- * graph is reachable only through a fixed, version-locked arena address --
- * nothing global or in data points at it -- so the vehicle is located at the
- * known arena slot and every hop is verified against the object vtables before
- * anything is written. The override is an RPM increase on top of whatever
- * native value the car currently has, so it survives switching cars; the idle
- * tick re-applies it whenever the game rebuilds the spec for a new car. The
- * limiter, the spec red-zone fields and the tach-face record are all moved
- * together so the dial keeps matching the cut; idle and live engine RPM are
- * never touched. */
-#define GT7_REV_VEHICLE UINT64_C(0xec059a9070) /* active vehicle (the one populated arena slot) */
-#define GT7_REV_VEHICLE_VTABLE_RVA 0x054ccec8u
-#define GT7_REV_ENGINE_VTABLE_RVA 0x053d48f8u
-#define GT7_REV_ENGINE_VEHICLE_OFF 0x18u
-#define GT7_REV_ENGINE_SPEC_OFF 0x28u
-#define GT7_REV_SPEC_MAX_OFF 0x298u
-#define GT7_REV_SPEC_IDLE_OFF 0x29au
-#define GT7_REV_SPEC_RED_OFF 0x3aeu
-#define GT7_REV_RED_COUNT 4u
-#define GT7_REV_INCREASE_MAX 8000u
-#define GT7_REV_MAX_FLOOR 1500u
-#define GT7_REV_MAX_CEILING 20000u
-#define GT7_REV_RED_CEILING 22000u
-
-static uint16_t rev_increase;         /* requested increase, 0 = none */
-static uint16_t rev_applied;          /* limiter value last written, 0 = none */
-static uint16_t rev_native;           /* native limiter observed before applying */
-static uint16_t rev_applied_red;      /* red-zone value last written, 0 = none */
-static uint16_t rev_native_red;       /* native red-zone observed before applying */
-static uint16_t rev_dial_applied;     /* dial scale last written, 0 = none */
-static uint16_t rev_dial_native;      /* native dial scale observed before applying */
-static uint16_t rev_dial_red_applied; /* dial red-zone last written, 0 = none */
-static uint16_t rev_dial_red_native;  /* native dial red-zone observed before applying */
-/* The spec also carries four u16 red-zone copies next to the limiter; they are
- * shifted by the same amount so any spec consumer stays consistent. The tach
- * face itself is driven by the separate GT7_REV_DIAL record below. */
-static const uint16_t rev_red_offs[GT7_REV_RED_COUNT] = {GT7_REV_SPEC_RED_OFF, 0x3b0u, 0x3b2u, 0x3b4u};
-static int rev_read_red(pid_t pid, uintptr_t spec, uint16_t red[GT7_REV_RED_COUNT])
-{
-    for (unsigned i = 0; i < GT7_REV_RED_COUNT; i++)
-        if (read_mem(pid, spec + rev_red_offs[i], &red[i], 2))
-            return -1;
-    return 0;
-}
-static int rev_write_red(pid_t pid, uintptr_t spec, uint16_t value)
-{
-    for (unsigned i = 0; i < GT7_REV_RED_COUNT; i++)
-        if (verified_write(pid, spec + rev_red_offs[i], &value, 2))
-            return -1;
-    return 0;
-}
-static uint16_t rev_shift(uint16_t native, uint16_t increase, uint16_t ceiling)
-{
-    uint32_t want = (uint32_t)native + increase;
-    if (want > ceiling)
-        want = ceiling;
-    return (uint16_t)want;
-}
-/* The tachometer face (maximum scale and red-zone start) is a small u16 pair
- * the HUD reads directly; it is independent of the physics spec. The record
- * is a per-session arena allocation, so it is located by its shape - scale,
- * red, idle, scale - checked against a mirrored twin 0x9a0 bytes later, not
- * by a fixed address. A miss leaves the limiter-only behaviour intact. */
-#define GT7_REV_DIAL_SCALE_OFF 0x00u
-#define GT7_REV_DIAL_RED_OFF 0x02u
-#define GT7_REV_DIAL_IDLE_OFF 0x04u
-#define GT7_REV_DIAL_FLOOR 500u
-#define GT7_REV_DIAL_CEILING 30000u
-#define GT7_REV_DIAL_TWIN_DELTA 0x9a0u
-#define GT7_REV_DIAL_SCAN_START UINT64_C(0xec04000000)
-#define GT7_REV_DIAL_SCAN_END UINT64_C(0xec0c000000)
-#define GT7_REV_DIAL_SCAN_CHUNK 0x40000u
+/* Replay free camera speed. */
 #define GT7_FREE_CAMERA_NORMAL_ADDR UINT64_C(0x4af5c10)
 #define GT7_FREE_CAMERA_FAST_ADDR UINT64_C(0x4af7568)
 #define GT7_FREE_CAMERA_NORMAL_MIN 6u
 #define GT7_FREE_CAMERA_FAST_MIN 12u
 #define GT7_FREE_CAMERA_MAX 1000u
-static uintptr_t rev_dial_addr; /* located tach-face record, 0 = unknown */
-static int rev_read_dial(pid_t pid, uint16_t idle, uint16_t *scale_out, uint16_t *red_out)
-{
-    uint16_t w[4];
-    if (!rev_dial_addr)
-        return -1;
-    if (read_mem(pid, rev_dial_addr, w, 8))
-        return -1;
-    if (w[0] < GT7_REV_DIAL_FLOOR || w[0] > GT7_REV_DIAL_CEILING)
-        return -1;
-    if (w[1] < GT7_REV_DIAL_FLOOR || w[1] > GT7_REV_DIAL_CEILING || w[1] > w[0])
-        return -1;
-    if (w[2] != idle)
-        return -1;
-    if (scale_out)
-        *scale_out = w[0];
-    if (red_out)
-        *red_out = w[1];
-    return 0;
-}
-static int rev_write_dial(pid_t pid, uint16_t scale, uint16_t red)
-{
-    if (!rev_dial_addr)
-        return -1;
-    if (verified_write(pid, rev_dial_addr + GT7_REV_DIAL_SCALE_OFF, &scale, 2))
-        return -1;
-    if (verified_write(pid, rev_dial_addr + GT7_REV_DIAL_RED_OFF, &red, 2))
-        return -1;
-    return 0;
-}
-static int rev_dial_shape(const uint8_t *p, uint16_t idle)
-{
-    uint16_t w[4];
-    memcpy(w, p, 8);
-    if (w[0] < GT7_REV_DIAL_FLOOR || w[0] > GT7_REV_DIAL_CEILING)
-        return 0;
-    if (w[1] < GT7_REV_DIAL_FLOOR || w[1] > GT7_REV_DIAL_CEILING || w[1] > w[0])
-        return 0;
-    if (w[2] != idle)
-        return 0;
-    if (w[3] != w[0])
-        return 0;
-    return 1;
-}
-static uintptr_t rev_dial_locate(pid_t pid, uint16_t idle)
-{
-    static uint8_t buf[GT7_REV_DIAL_SCAN_CHUNK + 8];
-    for (uintptr_t a = GT7_REV_DIAL_SCAN_START; a < GT7_REV_DIAL_SCAN_END; a += GT7_REV_DIAL_SCAN_CHUNK)
-    {
-        size_t n = GT7_REV_DIAL_SCAN_CHUNK + 8;
-        if (a + n > GT7_REV_DIAL_SCAN_END)
-            n = (size_t)(GT7_REV_DIAL_SCAN_END - a);
-        if (read_mem(pid, a, buf, n))
-            continue;
-        for (size_t o = 0; o + 8 <= n; o += 2)
-        {
-            uintptr_t addr = a + o;
-            if (addr + 8 > GT7_REV_DIAL_SCAN_END)
-                break;
-            if (!rev_dial_shape(buf + o, idle))
-                continue;
-            uint8_t twin[8];
-            if (read_mem(pid, addr + GT7_REV_DIAL_TWIN_DELTA, twin, 8))
-                continue;
-            if (memcmp(twin, buf + o, 8) == 0)
-                return addr;
-        }
-    }
-    return 0;
-}
-static int rev_resolve(pid_t *pid_out, uintptr_t *spec_out, uint16_t *max_out, uint16_t *idle_out, uint16_t red_out[GT7_REV_RED_COUNT])
-{
-    pid_t pid;
-    uintptr_t base, vtable = 0, engine = 0, evtable = 0, spec = 0;
-    uint16_t max = 0, idle = 0, red[GT7_REV_RED_COUNT] = {0};
-    if (credits_game(&pid, &base))
-        return -1;
-    /* Verify the whole chain: a moved/exited process, or a different GT7
-     * build, must fail here rather than corrupt unrelated memory. */
-    if (read_mem(pid, GT7_REV_VEHICLE, &vtable, 8) || vtable != base + GT7_REV_VEHICLE_VTABLE_RVA)
-        return -1;
-    if (read_mem(pid, GT7_REV_VEHICLE + GT7_REV_ENGINE_VEHICLE_OFF, &engine, 8) || engine < 0x10000 || (engine & 7))
-        return -1;
-    if (read_mem(pid, engine, &evtable, 8) || evtable != base + GT7_REV_ENGINE_VTABLE_RVA)
-        return -1;
-    if (read_mem(pid, engine + GT7_REV_ENGINE_SPEC_OFF, &spec, 8) || spec < 0x10000 || (spec & 1))
-        return -1;
-    if (read_mem(pid, spec + GT7_REV_SPEC_MAX_OFF, &max, 2) || read_mem(pid, spec + GT7_REV_SPEC_IDLE_OFF, &idle, 2) ||
-        rev_read_red(pid, spec, red))
-        return -1;
-    if (max < GT7_REV_MAX_FLOOR || max > GT7_REV_MAX_CEILING || idle < 300 || idle > 2000)
-        return -1;
-    if (pid_out)
-        *pid_out = pid;
-    if (spec_out)
-        *spec_out = spec;
-    if (max_out)
-        *max_out = max;
-    if (idle_out)
-        *idle_out = idle;
-    for (unsigned i = 0; i < GT7_REV_RED_COUNT; i++)
-        red_out[i] = red[i];
-    return 0;
-}
-int gt7_rev_limit_read(Gt7RevLimit *out)
-{
-    pid_t pid;
-    uintptr_t spec;
-    uint16_t max, idle, red[GT7_REV_RED_COUNT];
-    if (!out || rev_resolve(&pid, &spec, &max, &idle, red))
-        return -1;
-    /* When our override is in force the limiter holds native+increase; report
-     * the native limit separately so the page can show both. If the game has
-     * since replaced the value (a new car), the increase no longer applies. */
-    uint16_t native = max;
-    if (rev_applied && max == rev_applied)
-        native = rev_native;
-    out->pid = pid;
-    out->max_rpm = max;
-    out->idle_rpm = idle;
-    out->red_rpm = red[0];
-    out->native_rpm = native;
-    out->increase = rev_increase;
-    out->applied = (uint8_t)(rev_increase ? 1 : 0);
-    uint16_t dial_scale = 0, dial_red = 0;
-    rev_read_dial(pid, idle, &dial_scale, &dial_red);
-    out->dial_addr = (uint64_t)rev_dial_addr;
-    out->dial_scale = dial_scale;
-    out->dial_red = dial_red;
-    return 0;
-}
-int gt7_rev_limit_set(const Gt7RevLimit *expected, uint16_t increase)
-{
-    pid_t pid;
-    uintptr_t spec;
-    uint16_t max, idle, red[GT7_REV_RED_COUNT];
-    if (!expected || increase > GT7_REV_INCREASE_MAX)
-        return -1;
-    if (rev_resolve(&pid, &spec, &max, &idle, red))
-        return -1;
-    /* Reject a stale sample: a different process, or a car/limiter that moved
-     * since the page last refreshed. The page tracks the limiter sample, not
-     * the pid, so only enforce the pid when the caller actually supplied one. */
-    if (expected->pid && pid != expected->pid)
-        return -2;
-    if (expected->max_rpm != max || expected->idle_rpm != idle)
-        return -2;
-    uint16_t native = max, red_native = red[0];
-    if (rev_applied && max == rev_applied)
-        native = rev_native;
-    if (rev_applied_red && red[0] == rev_applied_red)
-        red_native = rev_native_red;
-    uint16_t value = rev_shift(native, increase, GT7_REV_MAX_CEILING);
-    uint16_t value_red = rev_shift(red_native, increase, GT7_REV_RED_CEILING);
-    if (verified_write(pid, spec + GT7_REV_SPEC_MAX_OFF, &value, 2))
-        return -1;
-    if (rev_write_red(pid, spec, value_red))
-        return -1;
-    rev_increase = increase;
-    rev_native = native;
-    rev_applied = increase ? value : 0;
-    rev_native_red = red_native;
-    rev_applied_red = increase ? value_red : 0;
-    /* Move the tach face by the same amount so the dial keeps matching the cut.
-     * The record is a per-session allocation, so it is searched for on every
-     * apply; a previous address is only kept while it still validates. */
-    uintptr_t dial_found = rev_dial_locate(pid, idle);
-    if (dial_found)
-        rev_dial_addr = dial_found;
-    uint16_t dial_scale = 0, dial_red = 0;
-    if (rev_read_dial(pid, idle, &dial_scale, &dial_red))
-    {
-        rev_dial_addr = 0;
-    }
-    else
-    {
-        uint16_t dial_native = dial_scale, dial_red_native = dial_red;
-        if (rev_dial_applied && dial_scale == rev_dial_applied)
-            dial_native = rev_dial_native;
-        if (rev_dial_red_applied && dial_red == rev_dial_red_applied)
-            dial_red_native = rev_dial_red_native;
-        uint16_t dial_value = rev_shift(dial_native, increase, GT7_REV_DIAL_CEILING);
-        uint16_t dial_red_value = rev_shift(dial_red_native, increase, GT7_REV_DIAL_CEILING);
-        if (rev_write_dial(pid, dial_value, dial_red_value))
-            return -1;
-        rev_dial_native = dial_native;
-        rev_dial_applied = increase ? dial_value : 0;
-        rev_dial_red_native = dial_red_native;
-        rev_dial_red_applied = increase ? dial_red_value : 0;
-    }
-    return 0;
-}
-int gt7_rev_limit_tick(void)
-{
-    if (!rev_increase)
-        return 0;
-    pid_t pid;
-    uintptr_t spec;
-    uint16_t max, idle, red[GT7_REV_RED_COUNT];
-    if (rev_resolve(&pid, &spec, &max, &idle, red))
-        return -1;
-    int changed = 0;
-    if (max != rev_applied || red[0] != rev_applied_red)
-    {
-        /* The game rewrote the limiter (typically a new car was loaded). Treat
-         * the values now present as the new native and re-apply the increase. */
-        rev_native = max;
-        rev_native_red = red[0];
-        uint16_t value = rev_shift(max, rev_increase, GT7_REV_MAX_CEILING);
-        uint16_t value_red = rev_shift(red[0], rev_increase, GT7_REV_RED_CEILING);
-        if (verified_write(pid, spec + GT7_REV_SPEC_MAX_OFF, &value, 2))
-        {
-            rev_applied = 0;
-            return -1;
-        }
-        if (rev_write_red(pid, spec, value_red))
-        {
-            rev_applied_red = 0;
-            return -1;
-        }
-        rev_applied = value;
-        rev_applied_red = value_red;
-        changed = 1;
-        rev_dial_addr = 0; /* car changed: the face record moved */
-    }
-    /* Keep the tach face in step with the limiter as well. */
-    uint16_t dial_scale = 0, dial_red = 0;
-    if (rev_read_dial(pid, idle, &dial_scale, &dial_red))
-    {
-        rev_dial_addr = 0; /* record moved or gone; re-locate on next apply */
-    }
-    else if (dial_scale != rev_dial_applied || dial_red != rev_dial_red_applied)
-    {
-        rev_dial_native = dial_scale;
-        rev_dial_red_native = dial_red;
-        uint16_t dial_value = rev_shift(dial_scale, rev_increase, GT7_REV_DIAL_CEILING);
-        uint16_t dial_red_value = rev_shift(dial_red, rev_increase, GT7_REV_DIAL_CEILING);
-        if (!rev_write_dial(pid, dial_value, dial_red_value))
-        {
-            rev_dial_applied = dial_value;
-            rev_dial_red_applied = dial_red_value;
-            changed = 1;
-        }
-    }
-    return changed;
-}
-
 /* Aligned padding after the camera integrator's final unconditional jump. */
 #define CAMERA_VERTICAL_SLOT 0x2a10124u
 #define CAMERA_VERTICAL_NATIVE 0x4af5450u
@@ -3391,7 +2639,7 @@ int gt7_free_camera_read(Gt7FreeCamera *out)
     float normal, fast, vertical;
     int32_t displacements[2], horizontal_disp;
     uint32_t horizontal_slot;
-    if (!out || credits_game(&pid, &base) ||
+    if (!out || game_process(&pid, &base) ||
         camera_horizontal_read(pid, 0, &horizontal_disp, &horizontal_slot, &normal) ||
         camera_horizontal_read(pid, 1, &horizontal_disp, &horizontal_slot, &fast) ||
         camera_vertical_read(pid, displacements, &vertical))
@@ -3488,7 +2736,7 @@ int gt7_hud_read(Gt7Hud *out)
     pid_t pid;
     uintptr_t base, address;
     LiveMailbox state;
-    if (!out || credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.heartbeat)
+    if (!out || game_process(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.heartbeat)
         return -1;
     memset(out, 0, sizeof(*out));
     out->pid = pid;
@@ -3507,7 +2755,7 @@ int gt7_hud_set(const char (*entries)[LIVE_HUD_PATH], uint32_t count)
     LiveMailbox state;
     if (count > LIVE_HUD_MAX || (!entries && count))
         return -1;
-    if (credits_game(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.heartbeat)
+    if (game_process(&pid, &base) || live_resolve(pid, base, &address, &state) || !state.enabled || !state.heartbeat)
         return -1;
     /* Write the keys first and raise the count last: the bridge never reads a
      * half-updated list, and a transient count/key mismatch only delays a
@@ -3522,24 +2770,121 @@ int gt7_hud_set(const char (*entries)[LIVE_HUD_PATH], uint32_t count)
         return -1;
     return 0;
 }
-static int bridge_prepare(void)
+/* The launch hook. hook.c lies over the first bytes of ShellCore's .eh_frame
+ * (`bridge`), and the pointer to ShellCore's callback for a new process (`slot`)
+ * leads there instead of to the callback itself (`original`).
+ *
+ * .eh_frame is a page of a file, and what write_locked writes counts as
+ * unchanged. Such a page was dropped when memory was short, and read from the
+ * file again, while the pointer stayed: the next new process then jumps into
+ * data, ShellCore crashes and the PS5 switches itself off. Every start of a
+ * game or an app is one, and so is every payload (elfldr runs it as an app), so
+ * nobody can repair that from outside. So both pages are locked before they are
+ * written, the pointer goes in last, and hook_watch looks once a second. When the
+ * code is not whole any more, the pointer is taken back before anything else.
+ *
+ * The place stays the same for as long as ShellCore lives: a thread that is
+ * still inside returns into the same bytes after a repair. */
+static pthread_mutex_t hook_lock = PTHREAD_MUTEX_INITIALIZER; /* for shell, module, bridge, slot, original, expected_bridge */
+/* Taken before the lock of kernel_access.h and after every other one. */
+enum
 {
-    engine_log("Bridge: locating ShellCore and main module");
-    if (bridge)
-        return damaged ? -1 : 0;
-    shell = find_shell();
-    if (shell < 0 || main_module(shell, &module))
+    HOOK_OUT,
+    HOOK_IN,
+    HOOK_FOREIGN, /* the pointer leads to somebody else */
+    HOOK_STUCK    /* it leads to our place, the code is gone and it cannot be taken back */
+};
+static atomic_int hook_state, hook_locked;
+static atomic_uint hook_repairs, hook_failures; /* failures: looks in a row that did not find it in */
+static int hook_was_in; /* in this ShellCore or the one before */
+static _Atomic(const char *) hook_problem = "";
+static int hook_refused(const char *why)
+{
+    atomic_store(&hook_problem, why);
+    return -1;
+}
+static const char kstuff_silent[] = "The launch hook is not in: kstuff does not answer. GT7 EE keeps trying",
+                  step_refused[] = "The launch hook is not in: the PS5 refused it. GT7 EE keeps trying",
+                  shell_silent[] = "The launch hook is not in: ShellCore does not answer. GT7 EE keeps trying",
+                  not_found[] = "The launch hook could not be set up on this firmware",
+                  other_engine[] = "Something else handles the start of games. Restart the PS5 and load only GT7 Enhanced Edition",
+                  do_not_start[] = "Restart the PS5 now. Until then start no game, no app and no payload",
+                  icon_left[] = "Setting up the home-screen icon went wrong. Restart the PS5";
+/* ShellCore and its program; a new process has nothing of ours. */
+static int shell_locate(void)
+{
+    Module now;
+    pid_t pid = find_shell();
+    if (pid < 0 || main_module(pid, &now))
         return -1;
-    engine_log("Bridge: scanning OnNewProcess and callback pointer");
-    if (!module.mapsize || module.mapsize > 128 * 1024 * 1024 || module.eh_frame_size < sizeof(hook_blob))
-        return -1;
+    if (pid != shell || now.mapbase != module.mapbase)
+        bridge = slot = original = 0;
+    shell = pid;
+    module = now;
+    return 0;
+}
+static int lock_shell(uintptr_t address, size_t size)
+{
+    static int said;
+    int result = sdk_lock_memory(shell, address, size);
+    if (result && result != said)
+        engine_log_result("Hook: memory not locked, error", result);
+    said = result;
+    if (!result)
+        return 0;
+    return hook_refused(result < 0 ? kstuff_silent : step_refused);
+}
+static int hook_point(uintptr_t to) { return verified_write(shell, slot, &to, sizeof(to)); }
+/* The same code, whatever process it was made for. */
+static int is_hook_code(const unsigned char *code, size_t size)
+{
+    enum
+    {
+        AFTER = HOOK_IMPORTS + 9 * sizeof(uintptr_t)
+    };
+    return !memcmp(code, hook_blob, size < HOOK_IMPORTS ? size : HOOK_IMPORTS) &&
+           (size <= AFTER || !memcmp(code + AFTER, hook_blob + AFTER, size - AFTER));
+}
+/* What the page holds when it was dropped: ShellCore's own table again (its
+ * first entry has the number 0, version 1 and the letters zR), or nothing. */
+static int is_dropped(const unsigned char *code, size_t size)
+{
+    static const unsigned char table[] = {0, 0, 0, 0, 1, 'z', 'R', 0};
+    size_t i = 0;
+    while (i < size && !code[i])
+        i++;
+    return i == size || !memcmp(code + 4, table, sizeof(table));
+}
+enum
+{
+    FOUND,
+    NOT_FOUND = -1,
+    NOT_READ = -2, /* ShellCore does not answer */
+    FOUND_OTHER = 1,
+    FOUND_STUCK = 2
+};
+/* Finds the callback and the pointer to it, and leaves the pointer at the
+ * callback. A payload that is gone may have left it at its hook. That is taken
+ * back when it is certain: the code there is ours (GT7Patcher 0.41 has the same)
+ * or it is lost. Anything else stays as it is. A lost one is the exception: it
+ * normally takes ShellCore down before a new payload gets here (see above), so
+ * it was lost after this payload had been loaded. With only_lost a hook that is
+ * whole stays, too: its payload may be alive. What is known of this ShellCore is
+ * forgotten only for a better answer: stop must not leave a pointer behind. */
+static int hook_find(int only_lost)
+{
+    if (shell_locate())
+        return NOT_READ;
+    if (!module.mapsize || module.mapsize > 128 * 1024 * 1024 || module.eh_frame_size < sizeof(hook_blob) ||
+        module.eh_frame < module.mapbase || module.eh_frame + sizeof(hook_blob) > module.mapbase + module.mapsize)
+        return NOT_FOUND;
     unsigned char *image = malloc(module.mapsize);
     if (!image)
-        return -1;
+        return NOT_FOUND;
     if (read_mem(shell, module.mapbase, image, module.mapsize))
     {
         free(image);
-        return -1;
+        return NOT_READ;
     }
     /* ps-patch-system identifies three ShellCore layouts: 4.00-10.00,
      * 11.xx, and 12.00+.  The old implementation only recognized the last
@@ -3569,161 +2914,242 @@ static int bridge_prepare(void)
     }
     else
         engine_log("Bridge: using 4.00-10.00 signature");
-    unsigned matches = 0, pointers = 0;
+    unsigned matches = 0, pointers = 0, leading = 0;
+    uintptr_t callback = 0, place = 0, hooked = 0, entry = 0;
     for (size_t i = 0; i + signature_size <= module.mapsize; i++)
     {
         if ((wildcard_start == 0 || !memcmp(image + i, signature, wildcard_start)) &&
             (wildcard_start + wildcard_size == signature_size || !memcmp(image + i + wildcard_start + wildcard_size, signature + wildcard_start + wildcard_size, signature_size - wildcard_start - wildcard_size)))
         {
-            original = module.mapbase + i;
+            callback = module.mapbase + i;
             matches++;
         }
     }
-    /* A stopped prior payload intentionally leaves its inert bridge in
-     * eh_frame. Exclude that region so the bridge's saved function address is
-     * not mistaken for the live callback slot during restart or reinjection. */
+    /* A stopped payload leaves its code in .eh_frame, with the callback's
+     * address in it: that is no pointer ShellCore uses. */
     if (matches == 1)
         for (size_t i = 0; i + 8 <= module.mapsize; i += 8)
         {
-            uintptr_t address = module.mapbase + i;
-            int in_frame = address >= module.eh_frame && address - module.eh_frame < module.eh_frame_size;
-            if (!in_frame && !memcmp(image + i, &original, 8))
+            uintptr_t address = module.mapbase + i, value;
+            if (address >= module.eh_frame && address - module.eh_frame < module.eh_frame_size)
+                continue;
+            memcpy(&value, image + i, 8);
+            if (value == callback)
             {
-                slot = address;
+                place = address;
                 pointers++;
             }
-        }
-    if (matches == 1 && pointers != 1)
-    {
-        unsigned char stale[sizeof(hook_blob)];
-        uintptr_t stale_original = 0, stale_entry = module.eh_frame + HOOK_LAUNCH;
-        unsigned stale_slots = 0;
-        int stale_bridge = !read_mem(shell, module.eh_frame, stale, sizeof(stale)) &&
-                           !memcmp(stale, hook_blob, HOOK_IMPORTS) &&
-                           !memcmp(stale + HOOK_IMPORTS + sizeof(uintptr_t) * 9,
-                                   hook_blob + HOOK_IMPORTS + sizeof(uintptr_t) * 9,
-                                   sizeof(stale) - HOOK_IMPORTS - sizeof(uintptr_t) * 9);
-        if (stale_bridge)
-        {
-            memcpy(&stale_original, stale + HOOK_IMPORTS, sizeof(stale_original));
-            for (size_t i = 0; i + 8 <= module.mapsize; i += 8)
+            else if (value >= module.eh_frame && value - module.eh_frame < sizeof(hook_blob))
             {
-                uintptr_t address = module.mapbase + i;
-                int in_frame = address >= module.eh_frame &&
-                               address - module.eh_frame < module.eh_frame_size;
-                if (!in_frame && !memcmp(image + i, &stale_entry, 8))
-                {
-                    slot = address;
-                    stale_slots++;
-                }
+                hooked = address;
+                entry = value;
+                leading++;
             }
         }
-        if (stale_bridge && stale_original == original && stale_slots == 1 &&
-            !verified_write(shell, slot, &stale_original, sizeof(stale_original)))
-        {
-            engine_log("Bridge: restored callback from stale bridge");
-            pointers = 1;
-        }
-    }
+    unsigned char code[sizeof(hook_blob)];
+    memcpy(code, image + (module.eh_frame - module.mapbase), sizeof(code));
     free(image);
-    if (matches != 1 || pointers != 1)
-        return -1;
-    engine_log("Bridge: resolving imports");
-    unsigned char blob[sizeof(hook_blob)];
-    memcpy(blob, hook_blob, sizeof(blob));
+    if (matches != 1 || pointers > 1)
+        return NOT_FOUND;
     const char *names[] = {"sceKernelGetAppInfo", "socket", "connect", "setsockopt", "send", "recv", "close"};
-    uintptr_t imports[9] = {original};
+    uintptr_t imports[9] = {callback};
     for (unsigned i = 0; i < 7; i++)
-    {
-        imports[i + 1] = kernel_dynlib_dlsym(shell, 0x2001, names[i]);
-        if (!imports[i + 1])
-            return -1;
-    }
+        if (!(imports[i + 1] = kernel_dynlib_dlsym(shell, 0x2001, names[i])))
+            return NOT_FOUND;
     /* The launch hook never calls this import, but the icon hook in the same
      * bridge does.  Select it by exact firmware when the profile is known. */
     const IconProfile *profile = icon_profile();
     imports[8] = module.mapbase + (profile ? profile->title_dir : 0x2e0050);
-    memcpy(blob + HOOK_IMPORTS, imports, sizeof(imports));
-    memcpy(expected_bridge, blob, sizeof(blob));
-    saved_frame = malloc(sizeof(blob));
-    if (!saved_frame)
-        return -1;
-    bridge = module.eh_frame;
-    if (!bridge || read_mem(shell, bridge, saved_frame, sizeof(blob)))
+    memcpy(expected_bridge, hook_blob, sizeof(hook_blob));
+    memcpy(expected_bridge + HOOK_IMPORTS, imports, sizeof(imports));
+    if (!pointers)
     {
-        free(saved_frame);
-        saved_frame = NULL;
-        bridge = 0;
-        return -1;
+        /* The code can lie across two pages, and one of them can be lost. */
+        size_t first = 0x4000 - (module.eh_frame & 0x3fff);
+        first = first < sizeof(code) ? first : sizeof(code);
+        uintptr_t leads_to;
+        int same = is_hook_code(code, first), whole = same && is_hook_code(code, sizeof(code));
+        memcpy(&leads_to, code + HOOK_IMPORTS, sizeof(leads_to));
+        if (leading != 1 || entry != module.eh_frame + HOOK_LAUNCH || (!same && !is_dropped(code, first)) ||
+            (whole && (only_lost || leads_to != callback)))
+            return FOUND_OTHER;
+        place = hooked;
+        engine_log(whole ? "Hook: an earlier payload left its pointer" : "Hook: an earlier payload left a pointer to a lost hook");
     }
-    engine_log("Bridge: writing and verifying code");
-    int protect_result = kernel_mprotect(shell, bridge & ~(uintptr_t)0x3fff, ((bridge + sizeof(blob) + 0x3fff) & ~(uintptr_t)0x3fff) - (bridge & ~(uintptr_t)0x3fff), PROT_READ | PROT_WRITE | PROT_EXEC);
-    engine_log_result("Bridge: mprotect result", protect_result);
-    int write_result = verified_write(shell, bridge, blob, sizeof(blob));
-    engine_log_result("Bridge: verified write result", write_result);
-    if (protect_result || write_result)
-    {
-        if (verified_write(shell, bridge, saved_frame, sizeof(blob)))
-            damaged = 1;
-        free(saved_frame);
-        saved_frame = NULL;
-        bridge = 0;
+    original = callback;
+    slot = place;
+    bridge = module.eh_frame;
+    if (pointers)
+        return FOUND;
+    (void)lock_shell(slot, 8); /* best effort: anything is better than this pointer */
+    if (!hook_point(original))
+        return FOUND;
+    atomic_store(&hook_state, HOOK_STUCK); /* the next look finds it and tries again */
+    return FOUND_STUCK;
+}
+/* The code, in memory that stays. The pointer must not lead there yet. */
+static int bridge_write(void)
+{
+    if (make_rwx(shell, bridge, sizeof(expected_bridge)))
+        return hook_refused(step_refused);
+    if (lock_shell(bridge, sizeof(expected_bridge)))
         return -1;
+    if (verified_write(shell, bridge, expected_bridge, sizeof(expected_bridge)))
+    {
+        engine_log("Hook: code not written");
+        return hook_refused(step_refused);
     }
     return 0;
 }
-/* The build-environment string ("release") is not at a fixed address and, on
- * 01.710.000, is no longer preceded by the 16 zero bytes older builds used.
- * It lives in the module's string table as an entry {len,strptr} immediately
- * followed by {entryptr,hash}; the record that owns it therefore
- * self-references the string pointer at P+0x28, while the string itself sits in
- * zero padding. Older images instead padded 16 zero bytes directly before the
- * string. Accept either fingerprint, restricted to the module image, and
- * require exactly one unambiguous hit before rewriting it to "debug". */
-static int resolve_debug_environment(pid_t pid, const Module *game, uintptr_t *target_out)
+enum
 {
-    if (!game->mapsize || game->mapsize > 128u * 1024 * 1024)
+    LOOK_NO_ANSWER,
+    LOOK_IN,
+    LOOK_OUT,
+    LOOK_LOST,         /* our pointer, and the code is not whole */
+    LOOK_FOREIGN,
+    LOOK_FOREIGN_LOST, /* somebody else's pointer to another place; they may go on to our code */
+    LOOK_NEW           /* another ShellCore */
+};
+static int hook_look(void)
+{
+    uintptr_t value = 0;
+    unsigned char code[sizeof(expected_bridge)];
+    if (!slot || !bridge)
+        return LOOK_NEW;
+    if (sdk_lock_within(200))
+        return LOOK_NO_ANSWER;
+    int unread = read_mem(shell, slot, &value, 8) || read_mem(shell, bridge, code, sizeof(code));
+    sdk_unlock();
+    int whole = !unread && !memcmp(code, expected_bridge, sizeof(code));
+    if (!unread && value == bridge + HOOK_LAUNCH)
+        return whole ? LOOK_IN : LOOK_LOST;
+    pid_t now = find_shell();
+    if (now >= 0 && now != shell)
+        return LOOK_NEW;
+    if (unread || now < 0)
+        return LOOK_NO_ANSWER;
+    /* A pointer into our place at another entry: the code there is theirs. */
+    int theirs = value - bridge < sizeof(expected_bridge);
+    return value == original ? LOOK_OUT : whole || theirs ? LOOK_FOREIGN : LOOK_FOREIGN_LOST;
+}
+static int hook_put_in(void)
+{
+    atomic_store(&hook_locked, 0);
+    if (bridge_write() || lock_shell(slot, 8))
         return -1;
-    unsigned char *image = malloc(game->mapsize);
-    if (!image)
-        return -1;
-    for (size_t off = 0; off < game->mapsize;)
+    atomic_store(&hook_locked, 1);
+    int written = !hook_point(bridge + HOOK_LAUNCH);
+    if (written && hook_look() != LOOK_LOST)
+        return 0;
+    engine_log(written ? "Hook: code lost at once" : "Hook: pointer not written");
+    hook_refused(step_refused);
+    if (hook_point(original))
     {
-        size_t n = game->mapsize - off;
-        if (n > 1024 * 1024)
-            n = 1024 * 1024;
-        if (read_mem(pid, game->mapbase + off, image + off, n))
-        {
-            free(image);
-            return -1;
-        }
-        off += n;
+        atomic_store(&hook_state, HOOK_STUCK);
+        hook_refused(do_not_start);
     }
-    size_t matches = 0;
-    uintptr_t target = 0;
-    for (size_t i = 8; i + 0x38 <= game->mapsize; i++)
+    return -1;
+}
+/* With hook_lock held: looks, and repairs what is not as it should be. try: also
+ * put the hook in when it is out. No answer changes nothing for ten looks. */
+static void hook_tend(int try)
+{
+    static unsigned unanswered;
+    int look = hook_look(), found;
+    if (look == LOOK_NO_ANSWER && ++unanswered < 10)
+        return;
+    if (look == LOOK_NO_ANSWER && sdk_hangs())
+        return;
+    unanswered = 0;
+    if (look == LOOK_IN)
     {
-        if (memcmp(image + i, "release\x00", 8))
+        atomic_store(&hook_problem, "");
+        atomic_store(&hook_state, HOOK_IN);
+        hook_was_in = 1;
+        return;
+    }
+    if (look == LOOK_FOREIGN || look == LOOK_FOREIGN_LOST)
+    {
+        if (look == LOOK_FOREIGN_LOST)
+            (void)bridge_write();
+        hook_refused(other_engine);
+        atomic_store(&hook_state, HOOK_FOREIGN);
+        return;
+    }
+    if (look == LOOK_LOST && hook_point(original))
+    {
+        atomic_store(&hook_state, HOOK_STUCK);
+        hook_refused(do_not_start);
+        return;
+    }
+    atomic_store(&hook_state, HOOK_OUT);
+    if (!try)
+        return;
+    if ((look == LOOK_NEW || look == LOOK_NO_ANSWER) && (found = hook_find(0)))
+    {
+        hook_refused(found == NOT_FOUND ? not_found : found == NOT_READ ? shell_silent : found == FOUND_OTHER ? other_engine : do_not_start);
+        if (found == FOUND_OTHER)
+            atomic_store(&hook_state, HOOK_FOREIGN);
+        return;
+    }
+    if (hook_put_in())
+        return;
+    atomic_store(&hook_problem, "");
+    atomic_store(&hook_state, HOOK_IN);
+    if (!hook_was_in)
+    {
+        hook_was_in = 1;
+        return;
+    }
+    unsigned repairs = atomic_fetch_add(&hook_repairs, 1) + 1;
+    if (repairs > 20 && repairs % 100)
+        return;
+    if (look == LOOK_LOST)
+        engine_log_result("Hook: ShellCore had dropped the code, pointer taken back, in again, repair", repairs);
+    else if (look == LOOK_OUT)
+        engine_log_result("Hook: the pointer was back at the callback, in again, repair", repairs);
+    else
+        engine_log_result("Hook: ShellCore was started anew, in again, repair", repairs);
+}
+/* A look that counts. After ten failures the expensive part follows every 30th. */
+static int hook_step(void)
+{
+    unsigned failures = atomic_load(&hook_failures);
+    hook_tend(failures < 10 || failures % 30 == 0);
+    int in = atomic_load(&hook_state) == HOOK_IN;
+    atomic_store(&hook_failures, in ? 0 : failures + 1);
+    return in;
+}
+static atomic_int hook_told; /* what the player heard last: 0 nothing or "in", 1 "not in", 2 "do not start" */
+static void hook_tell(void)
+{
+    unsigned failures = atomic_load(&hook_failures);
+    int stuck = atomic_load(&hook_state) == HOOK_STUCK, news = stuck ? failures >= 2 ? 2 : 0 : failures >= 10;
+    if (news > atomic_load(&hook_told))
+    {
+        atomic_store(&hook_told, news);
+        notify("GT7 EE: %s.", atomic_load(&hook_problem));
+    }
+    else if (!failures && atomic_exchange(&hook_told, 0))
+        notify("GT7 EE: The launch hook is in now.");
+}
+static void places_check(void);
+static void *hook_watch(void *unused)
+{
+    for (unsigned n = 1; !atomic_load(&ending); n++)
+    {
+        usleep(100000);
+        if (n % 10 || pthread_mutex_trylock(&hook_lock))
             continue;
-        uint64_t owned_by_table = 0;
-        memcpy(&owned_by_table, image + i + 0x28, 8);
-        int owned = owned_by_table == (uint64_t)(game->mapbase + i);
-        int padded = 1;
-        for (size_t z = i - 8; z < i && padded; z++)
-            padded = !image[z];
-        for (size_t z = i + 8; z < i + 0x18 && padded; z++)
-            padded = !image[z];
-        if (owned || padded)
-        {
-            target = game->mapbase + i;
-            matches++;
-        }
+        if (atomic_load(&active))
+            (void)hook_step();
+        pthread_mutex_unlock(&hook_lock);
+        hook_tell();
+        if (n % 300 == 0)
+            places_check();
     }
-    free(image);
-    if (matches != 1)
-        return -1;
-    *target_out = target;
-    return 0;
+    return unused;
 }
 /* GT7 draws the world-map clock from sceRtcGetCurrentTick, which libSceRtc
  * implements with clock_gettime(clock id 0x10). On this console that clock runs
@@ -3733,6 +3159,7 @@ static int resolve_debug_environment(pid_t pid, const Module *game, uintptr_t *t
  * id 0 (CLOCK_REALTIME); retarget this one to match. The instruction
  * `bf 10 00 00 00` (mov edi,0x10) is at libSceRtc+0x5b5; a signature around it
  * is verified so an unexpected firmware layout is skipped, never corrupted.
+ * The library's page can still have `bf 00 00 00 00` from an earlier GT7.
  * The syscall itself is fine, so no import or GOT surgery is needed. */
 static int resolve_clock_fix(pid_t pid, uintptr_t *target_out)
 {
@@ -3749,6 +3176,8 @@ static int resolve_clock_fix(pid_t pid, uintptr_t *target_out)
             unsigned char bytes[sizeof(signature)];
             if (!read_mem(pid, rtc.mapbase + 0x5a5, bytes, sizeof(bytes)))
             {
+                if (!bytes[17]) /* the clock id */
+                    bytes[17] = signature[17];
                 if (memcmp(bytes, signature, sizeof(signature)))
                     return -1;
                 *target_out = rtc.mapbase + clock_id;
@@ -3763,14 +3192,12 @@ typedef struct
 {
     uintptr_t address;
     const unsigned char *replacement;
-    const unsigned char *expected;
     unsigned char *original;
     size_t length;
     const char *name;
 } PatchRecord;
 static int transaction_record(pid_t pid, PatchRecord *record, uintptr_t address,
-                              const unsigned char *expected, const unsigned char *replacement,
-                              size_t length, const char *name)
+                              const unsigned char *replacement, size_t length, const char *name)
 {
     if (!length || length > 8192 || !replacement)
         return -1;
@@ -3781,15 +3208,8 @@ static int transaction_record(pid_t pid, PatchRecord *record, uintptr_t address,
         record->original = NULL;
         return -1;
     }
-    if (expected && memcmp(record->original, expected, length))
-    {
-        free(record->original);
-        record->original = NULL;
-        return -1;
-    }
     record->address = address;
     record->replacement = replacement;
-    record->expected = expected;
     record->length = length;
     record->name = name;
     return 0;
@@ -3810,125 +3230,251 @@ static int transaction_rollback(pid_t pid, PatchRecord *records, size_t count)
     }
     return result;
 }
-static int apply_patch_plan(pid_t pid, const Module *game, const PatchPlan *plan,
-                            const char **failed_name, int *patched)
+/* Why a patch did not go in, for the player and startup.log. */
+static void patch_failed(char *failed, size_t size, const char *name, const char *why, uintptr_t address)
 {
-    static const unsigned char debug_bytes[] = {'d', 'e', 'b', 'u', 'g', 0, 0};
+    char line[192];
+    snprintf(failed, size, "%s %s", name, why);
+    snprintf(line, sizeof(line), "Patch failed: %s at %#lx", failed, (unsigned long)address);
+    engine_log(line);
+}
+/* One more place of the game that was compared with the clean one. */
+static void count_place(LaunchCheck *check, const char *name, uintptr_t address, int fits)
+{
+    PlaceCheck *p = check->features;
+    while (p < check->features + check->count && strcmp(p->name, name))
+        p++;
+    if (p == check->features + CHECK_FEATURES)
+        return;
+    if (p == check->features + check->count)
+    {
+        check->count++;
+        p->name = name;
+    }
+    p->checked++;
+    if (fits)
+        return;
+    if (p->wrong < CHECK_ADDRESSES)
+        p->address[p->wrong] = (uint32_t)address;
+    p->wrong++;
+}
+enum
+{
+    HALF_PATCHED = -2
+};
+/* What went into the code of the running GT7, for places_check. pid is 0 while
+ * this is being written: who reads looks at it before and after. */
+static struct
+{
+    atomic_int pid;
+    uintptr_t base;
+    unsigned count;
+    struct
+    {
+        uint32_t address;
+        unsigned char size, old[8];
+    } place[PATCH_PLAN_MAX_OPERATIONS];
+} places;
+static void places_remember(uintptr_t base, const PatchRecord *records, size_t count)
+{
+    places.base = base;
+    places.count = 0;
+    for (size_t i = 0; i < count; i++)
+    {
+        const PatchRecord *p = &records[i];
+        size_t at = 0;
+        while (at < p->length && p->original[at] == p->replacement[at])
+            at++;
+        /* Only code: the game writes to its data. The camera's speed changes in the running game. */
+        if (at == p->length || p->address < base || p->address >= base + GT7_CODE_SIZE ||
+            !strcmp(p->name, feature_name(FEATURE_FREE_PHOTO_CAMERA)))
+            continue;
+        size_t size = p->length - at < 8 ? p->length - at : 8;
+        places.place[places.count].address = (uint32_t)(p->address + at - base);
+        places.place[places.count].size = (unsigned char)size;
+        memcpy(places.place[places.count++].old, p->original + at, size);
+    }
+}
+/* 0, -1 with the game as it was, or HALF_PATCHED: writing failed and so did
+ * putting the old bytes back. check: every place is counted, also after the
+ * first one that does not fit.
+ * The clock's place is `clock`, 0 when it was not found. Everything under one
+ * hold of the lock, so nothing here may wait. */
+static int apply_locked(pid_t pid, const Module *game, const PatchPlan *plan, uintptr_t clock,
+                        char *failed, size_t failed_size, int *patched, LaunchCheck *check)
+{
     static const unsigned char clock_bytes[] = {0xbf, 0, 0, 0, 0};
-    PatchRecord *records = calloc(PATCH_PLAN_MAX_OPERATIONS * 3, sizeof(*records));
+    static const char changed[] = "does not fit: the game files were changed before. Use the file cleaner on the web page";
+    PatchRecord *records = calloc(PATCH_PLAN_MAX_OPERATIONS, sizeof(*records));
     size_t count = 0, applied = 0;
-    int committing = 0;
+    int result = -1, fits = 1;
+    atomic_store(&places.pid, 0);
     if (!records)
+    {
+        snprintf(failed, failed_size, "out of memory");
         return -1;
+    }
+    /* Every site is checked before anything is written. */
+    if (plan->fixed_base && game->mapbase != LIVE_IMAGE_BASE)
+    {
+        patch_failed(failed, failed_size, "Player country", "does not fit: GT7 was loaded at another address", game->mapbase);
+        goto done;
+    }
+    if (plan->live_bridge || plan->wheel_runtime)
+    {
+        const char *name = plan->live_bridge ? "Race Display" : "More wheel offsets";
+        fits = !live_check(pid, game->mapbase);
+        count_place(check, name, LIVE_BOOT_RVA, fits);
+        if (!fits)
+            patch_failed(failed, failed_size, name, changed, game->mapbase + LIVE_BOOT_RVA);
+    }
     for (size_t i = 0; i < plan->count; i++)
     {
         const PatchOperation *op = &plan->operations[i];
-        uintptr_t address = op->address;
+        uintptr_t address = game->mapbase + op->address - LIVE_IMAGE_BASE;
         const unsigned char *replacement = op->replacement;
         size_t length = op->length;
-        if (op->type == PATCH_OPERATION_BYTES)
+        if (op->type == PATCH_OPERATION_CLOCK_FIX)
         {
-            records[count].name = op->name;
-            if (address < 0x400000 || transaction_record(pid, &records[count],
-                                                         game->mapbase + address - 0x400000, op->expected, replacement,
-                                                         length, op->name))
-                goto fail;
-            count++;
-        }
-        else if (op->type == PATCH_OPERATION_DEBUG_ENVIRONMENT)
-        {
-            records[count].name = op->name;
-            if (resolve_debug_environment(pid, game, &address) || transaction_record(pid,
-                                                                                     &records[count], address, (const unsigned char *)"release\0", debug_bytes,
-                                                                                     sizeof(debug_bytes), op->name))
-                goto fail;
-            count++;
-        }
-        else if (op->type == PATCH_OPERATION_CLOCK_FIX)
-        {
-            records[count].name = op->name;
-            if (resolve_clock_fix(pid, &address))
-            {
-                engine_log_result("Clock fix result", -1);
+            if (!clock)
                 continue;
-            }
-            if (transaction_record(pid, &records[count], address,
-                                   (const unsigned char *)"\xbf\x10\0\0\0", clock_bytes,
-                                   sizeof(clock_bytes), op->name))
-                goto fail;
-            count++;
+            address = clock;
+            replacement = clock_bytes;
+            length = sizeof(clock_bytes);
         }
-        else if (op->type == PATCH_OPERATION_COUNTRY)
+        if (transaction_record(pid, &records[count], address, replacement, length, op->name))
         {
-            records[count].name = op->name;
-            if (game->mapbase != LIVE_IMAGE_BASE || transaction_record(pid, &records[count],
-                                                                       COUNTRY_CAVE, NULL, op->replacement, op->length, op->name))
-                goto fail;
-            count++;
-            records[count].name = op->name;
-            if (transaction_record(pid, &records[count], op->address, op->expected,
-                                   op->replacement + op->length, 10, op->name))
-                goto fail;
-            count++;
+            if (fits)
+                patch_failed(failed, failed_size, op->name, "could not be checked", address);
+            check->stopped = 1;
+            goto done;
         }
-        else if (op->type == PATCH_OPERATION_ASPECT)
-        {
-            records[count].name = op->name;
-            if (transaction_record(pid, &records[count], op->address, NULL,
-                                   op->replacement, 4, op->name))
-                goto fail;
-            count++;
-            records[count].name = op->name;
-            if (transaction_record(pid, &records[count], 0x921915, NULL,
-                                   op->replacement + 4, 4, op->name))
-                goto fail;
-            count++;
-            records[count].name = op->name;
-            if (transaction_record(pid, &records[count], ASPECT_CAVE, NULL,
-                                   op->replacement + 8, 8, op->name))
-                goto fail;
-            count++;
-        }
+        count++;
+        if (op->type != PATCH_OPERATION_BYTES)
+            continue;
+        int ready = patch_site_ready(plan, i, records[count - 1].original);
+        count_place(check, op->name, op->address - LIVE_IMAGE_BASE, ready);
+        if (!ready && fits)
+            patch_failed(failed, failed_size, op->name, changed, address);
+        fits &= ready;
     }
-    committing = 1;
+    if (!fits)
+        goto done;
     for (applied = 0; applied < count; applied++)
         if (verified_write(pid, records[applied].address, records[applied].replacement,
                            records[applied].length))
-            goto fail;
-    transaction_free(records, count);
-    free(records);
+        {
+            patch_failed(failed, failed_size, records[applied].name, "could not be written", records[applied].address);
+            if (transaction_rollback(pid, records, applied + 1))
+            {
+                engine_log("The old bytes could not be put back");
+                result = HALF_PATCHED;
+            }
+            goto done;
+        }
+    places_remember(game->mapbase, records, count);
+    atomic_store(&places.pid, pid);
     *patched = count != 0;
-    return 0;
-fail:
-    if (*failed_name == NULL)
-        *failed_name = (count < PATCH_PLAN_MAX_OPERATIONS * 3 && records[count].name) ? records[count].name : "Unknown patch";
-    transaction_rollback(pid, records, committing && applied < count ? applied + 1 : count);
+    result = 0;
+done:
     transaction_free(records, count);
     free(records);
-    return -1;
+    return result;
+}
+/* Can GT7's own pages come back with their old bytes, as ShellCore's did? A few
+ * places every half minute, only read, said once for each game. */
+static void places_check(void)
+{
+    static unsigned next;
+    static int said;
+    AppInfo app;
+    int pid = atomic_load(&places.pid);
+    if (!pid || pid == said || sceKernelGetAppInfo(pid, &app) || strcmp(app.title_id, "PPSA01317"))
+        return;
+    for (unsigned i = 0; i < 32 && places.count; i++, next++)
+    {
+        unsigned char now[8];
+        uint32_t address = places.place[next % places.count].address;
+        unsigned size = places.place[next % places.count].size;
+        if (size > sizeof(now) || read_mem(pid, places.base + address, now, size))
+            return;
+        if (memcmp(now, places.place[next % places.count].old, size) || atomic_load(&places.pid) != pid)
+            continue;
+        engine_log_result("GT7: a patch is gone, the game's own bytes are back at", (long)address);
+        said = pid;
+        return;
+    }
+}
+static int apply_patch_plan(pid_t pid, const Module *game, const PatchPlan *plan,
+                            char *failed, size_t failed_size, int *patched, LaunchCheck *check)
+{
+    uintptr_t clock = 0;
+    for (size_t i = 0; i < plan->count; i++)
+        if (plan->operations[i].type == PATCH_OPERATION_CLOCK_FIX && resolve_clock_fix(pid, &clock))
+        {
+            clock = 0;
+            engine_log_result("Clock fix result", -1);
+        }
+    if (sdk_lock())
+    {
+        snprintf(failed, failed_size, "The console does not answer. Restart the PS5");
+        engine_log(failed);
+        return -1;
+    }
+    int result = apply_locked(pid, game, plan, clock, failed, failed_size, patched, check);
+    sdk_unlock();
+    return result;
+}
+/* A GT7 with a part of its patches must not go on: Offline Mode could save
+ * without its checks. */
+static pid_t half_patched;
+static void close_half_patched(void)
+{
+    pid_t pid = half_patched;
+    int closed = 0;
+    half_patched = 0;
+    /* The system may not know a game yet that is just starting. */
+    for (int i = 0; i < 10 && !closed; i++)
+    {
+        closed = !gt7_close_game(pid);
+        if (!closed)
+            usleep(500000);
+    }
+    if (!closed)
+        set_launch_failure("The patches went in only in part. Close GT7 and start it again");
+    notify(closed ? "GT7 EE: GT7 was closed because its patches went in only in part. Start it again."
+                  : "GT7 EE: The patches went in only in part. Do not play: close GT7 and start it again.");
 }
 static int apply_gt7(pid_t pid, int final_attempt)
 {
     AppInfo app = {0};
     char version[32] = {0};
     Module game;
+    LaunchCheck check = {0};
+    set_launch_check(&check);
     if (sceKernelGetAppInfo(pid, &app) || strcmp(app.title_id, "PPSA01317"))
     {
         atomic_store(&launch_stage, LAUNCH_NOT_GT7);
         return 0;
     }
-    if (sceShellCoreUtilGetAppLaunchedParamString(app.app_id, "CONTENT_VERSION", version, sizeof(version)) || strcmp(version, "01.710.000"))
+    int unknown = sceShellCoreUtilGetAppLaunchedParamString(app.app_id, "CONTENT_VERSION", version, sizeof(version));
+    snprintf(check.version, sizeof(check.version), "%s", unknown ? "" : version);
+    set_launch_check(&check);
+    if (unknown || strcmp(version, "01.710.000"))
     {
         atomic_store(&launch_stage, LAUNCH_VERSION);
         if (final_attempt)
-            notify("GT7: patches skipped. This payload requires version 01.710.000.");
+            notify("GT7 EE: patches skipped. This payload requires version 01.710.000.");
         return 0;
     }
     if (main_module(pid, &game) || !game.mapbase)
     {
         atomic_store(&launch_stage, LAUNCH_MODULE);
+        if (sdk_hangs())
+            set_launch_failure("The console does not answer. Restart the PS5");
         if (final_attempt)
-            notify("GT7: could not locate the game executable. Close GT7 and retry.");
+            notify(sdk_hangs() ? "GT7 EE: GT7 runs without patches. The console does not answer. Restart the PS5."
+                               : "GT7 EE: could not locate the game executable. Close GT7 and retry.");
         return 0;
     }
     Config config;
@@ -3936,7 +3482,7 @@ static int apply_gt7(pid_t pid, int final_attempt)
     {
         atomic_store(&launch_stage, LAUNCH_CONFIG);
         if (final_attempt)
-            notify("GT7: could not read saved patch choices. Close GT7 and save again.");
+            notify("GT7 EE: could not read saved patch choices. Close GT7 and save again.");
         return 0;
     }
     PatchPlan *plan = malloc(sizeof(*plan));
@@ -3945,35 +3491,58 @@ static int apply_gt7(pid_t pid, int final_attempt)
         free(plan);
         atomic_store(&launch_stage, LAUNCH_PREPARE);
         if (final_attempt)
-            notify("GT7: could not prepare patches.");
+            notify("GT7 EE: could not prepare patches.");
         return 0;
     }
+    if (plan->career_data)
+    {
+        CareerChoices choices;
+        career_start_choices(pid, &choices);
+        memcpy(plan->career_data, &choices, sizeof(choices));
+    }
     int patched = 0;
-    const char *failed_name = NULL;
-    int failed = apply_patch_plan(pid, &game, plan, &failed_name, &patched);
+    char failure[PATCH_FAILURE_SIZE] = "";
+    int failed = apply_patch_plan(pid, &game, plan, failure, sizeof(failure), &patched, &check);
+    set_launch_check(&check);
+    if (!failed && plan->skipped)
+        strcpy(failure, "Race Display, More wheel offsets and Flag are left out while Car DLC is on");
+    int skipped = !failed && plan->skipped;
+    if (!failed && config.mask & FEATURE_BIT(FEATURE_OFFLINE_MODE))
+    {
+        const char *done = dealers_prepare();
+        if (done)
+            engine_log(done);
+    }
+    set_launch_failure(failure);
+    atomic_store(&race_lost, 0);
     if (!failed && (plan->live_bridge || plan->wheel_runtime) && live_install(pid, game.mapbase))
     {
+        runtime_failed(plan->live_bridge, plan->wheel_runtime, final_attempt);
         free(plan);
-        atomic_store(&launch_stage, LAUNCH_LIVE);
-        if (final_attempt)
-            notify("GT7: could not install the selected runtime patches. Close GT7 before retrying.");
         return 0;
     }
     if (!failed && plan->wheel_runtime)
     {
         pending_wheel.pid = pid;
         pending_wheel.base = game.mapbase;
-        pending_wheel.live_settings = plan->live_bridge;
+        pending_wheel.race_info = plan->live_bridge;
     }
     if (!failed && (plan->live_bridge || plan->wheel_runtime))
         patched = 1;
     free(plan);
+    if (failed == HALF_PATCHED)
+    {
+        /* Closed by patch_service once ShellCore has its answer. No second attempt. */
+        atomic_store(&launch_stage, LAUNCH_CLOSED);
+        set_launch_failure("The patches went in only in part, so GT7 was closed. Start it again");
+        half_patched = pid;
+        return 1;
+    }
     if (failed)
     {
         atomic_store(&launch_stage, LAUNCH_PATCH);
         if (final_attempt)
-            notify("GT7: Patch failed: %s. Close the game before retrying.",
-                   failed_name ? failed_name : "Unknown patch");
+            notify("GT7 EE: GT7 runs without patches. %s.", failure);
         return 0;
     }
     else if (pending_wheel.pid)
@@ -3983,28 +3552,79 @@ static int apply_gt7(pid_t pid, int final_attempt)
     else if (patched)
     {
         atomic_store(&launch_stage, LAUNCH_APPLIED);
-        notify("GT7Patcher: Saved patches applied.");
+        if (skipped)
+            notify("GT7 EE: Saved patches applied. %s.", failure);
+        else
+            notify("GT7 EE: Saved patches applied.");
     }
     else
     {
         atomic_store(&launch_stage, LAUNCH_UNCHANGED);
-        notify("GT7: all patches are disabled. Launching without changes.");
+        notify("GT7 EE: all patches are disabled. Launching without changes.");
     }
     return 1;
+}
+/* Where the launch hook reports a start of GT7. The socket, or -1. */
+static int open_service(void)
+{
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0)
+        return -1;
+    struct sockaddr_in addr = {0};
+    addr.sin_len = sizeof(addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(SERVICE_PORT);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int opt = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    if (bind(s, (void *)&addr, sizeof(addr)) || listen(s, 4))
+    {
+        int error = errno;
+        close(s);
+        errno = error;
+        return -1;
+    }
+    return s;
+}
+/* The next launch request, or -1: look again. Rest mode can make the listening
+ * socket unusable (open_listener in main.c); without a new one GT7 would start
+ * without patches. Wakes up by itself, so that nobody has to shut down a socket
+ * that this thread may be replacing. */
+static int next_request(void)
+{
+    fd_set set;
+    struct timeval timeout = {0, 250000};
+    FD_ZERO(&set);
+    FD_SET(service, &set);
+    int ready = select(service + 1, &set, NULL, NULL, &timeout), fd = ready > 0 ? accept(service, NULL, NULL) : -1;
+    if (!ready || fd >= 0)
+    {
+        /* A new socket counts once it has worked. */
+        if (!atomic_load(&live))
+            engine_log("Launch service: listening again");
+        atomic_store(&live, 1);
+        return fd;
+    }
+    if (errno == EINTR)
+        return -1;
+    int error = errno;
+    if (atomic_exchange(&live, 0))
+        engine_log_result("Launch service: listener lost, errno", error);
+    close(service);
+    /* The next socket may fail at once, too: never without a pause. */
+    do
+        usleep(100000);
+    while ((service = open_service()) < 0 && !atomic_load(&ending));
+    return -1;
 }
 static void *patch_service(void *unused)
 {
     (void)unused;
-    atomic_store(&live, 1);
-    while (atomic_load(&live))
+    while (!atomic_load(&ending))
     {
-        int fd = accept(service, NULL, NULL);
+        int fd = next_request();
         if (fd < 0)
-        {
-            if (errno == EINTR)
-                continue;
-            break;
-        }
+            continue;
         struct timeval timeout = {10, 0};
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
@@ -4019,45 +3639,83 @@ static void *patch_service(void *unused)
         }
         if (n == sizeof(request) && request.pid > 0)
         {
-            atomic_fetch_add(&launch_requests, 1);
             atomic_store(&launch_pid, request.pid);
             atomic_store(&launch_stage, LAUNCH_REQUESTED);
+            atomic_fetch_add(&launch_requests, 1); /* last: who sees it does not see the stage before */
             unsigned char ack = apply_gt7(request.pid, request.final_attempt) ? 1 : 0;
             send(fd, &ack, 1, 0);
         }
         close(fd);
+        if (half_patched)
+            close_half_patched();
         if (pending_wheel.pid)
         {
-            if (wheel_install_finish())
-            {
-                atomic_store(&launch_stage, LAUNCH_PATCH);
-                notify("GT7: split wheel offset installation failed. Close GT7 before retrying.");
-            }
+            int race_missing, result = wheel_install_finish(&race_missing);
+            pending_wheel.pid = 0;
+            if (result < 0)
+                runtime_failed(race_missing, 1, 1);
             else
             {
                 atomic_store(&launch_stage, LAUNCH_APPLIED);
-                notify("GT7Patcher: Saved patches applied.");
+                if (!result) /* else GT7 is closed already */
+                    notify("GT7 EE: Saved patches applied.");
             }
         }
     }
-    atomic_store(&live, 0);
     return NULL;
 }
+static void end_service(void)
+{
+    atomic_store(&ending, 1);
+    pthread_join(thread, NULL);
+    pthread_join(watch, NULL);
+    atomic_store(&live, 0);
+    if (service >= 0)
+        close(service);
+    service = -1;
+}
+/* As hook_watch saw it last, at most a second ago. */
 int gt7_engine_ready(void)
 {
-    uintptr_t value = 0;
-    unsigned char code[sizeof(hook_blob)];
-    return active && !damaged && atomic_load(&live) && !read_mem(shell, slot, &value, 8) && value == bridge + HOOK_LAUNCH &&
-           !read_mem(shell, bridge, code, sizeof(code)) && !memcmp(code, expected_bridge, sizeof(code));
+    return atomic_load(&active) && !atomic_load(&damaged) && atomic_load(&hook_state) == HOOK_IN && atomic_load(&live) && !sdk_hangs();
 }
-int gt7_engine_active(void) { return active && !damaged; }
-void gt7_engine_launch_status(unsigned *requests, int *pid, const char **stage)
+int gt7_engine_active(void) { return atomic_load(&active) && !atomic_load(&damaged); }
+void gt7_engine_hook(EngineHook *out)
 {
-    unsigned state = (unsigned)atomic_load(&launch_stage);
+    static const char *const states[] = {"out", "in", "foreign", "stuck"};
+    int state = atomic_load(&hook_state), on = atomic_load(&active);
+    out->state = states[state];
+    out->address = on && state == HOOK_IN ? bridge : 0;
+    out->locked = out->address && atomic_load(&hook_locked);
+    out->repairs = atomic_load(&hook_repairs);
+    out->damaged = atomic_load(&damaged);
+    if (sdk_hangs())
+        out->problem = "The console does not answer. Restart the PS5";
+    else if (out->damaged && !(on && state == HOOK_STUCK))
+        out->problem = icon_left;
+    else /* what is over in a moment is no problem */
+        out->problem = on && (state == HOOK_FOREIGN || state == HOOK_STUCK || atomic_load(&hook_failures) >= 3) ? atomic_load(&hook_problem) : "";
+}
+/* A GT7 that the launch hook did not report runs unchanged, and what is known is
+ * about the start before it. A report that comes in meanwhile wins. */
+static void forget_other_start(int running)
+{
+    int pid = atomic_load(&launch_pid), stage = atomic_load(&launch_stage);
+    if (pid && running > 0 && running != pid && atomic_compare_exchange_strong(&launch_pid, &pid, 0) &&
+        atomic_compare_exchange_strong(&launch_stage, &stage, LAUNCH_NONE))
+        set_launch_failure("");
+}
+void gt7_engine_launch_status(int running, unsigned *requests, int *pid, const char **stage, char failure[PATCH_FAILURE_SIZE])
+{
+    forget_other_start(running);
+    pthread_mutex_lock(&launch_failure_lock);
+    memcpy(failure, launch_failure, sizeof(launch_failure));
+    pthread_mutex_unlock(&launch_failure_lock);
+    unsigned count = atomic_load(&launch_requests), state = (unsigned)atomic_load(&launch_stage);
     if (state >= sizeof(launch_stages) / sizeof(launch_stages[0]))
         state = LAUNCH_NONE;
     if (requests)
-        *requests = atomic_load(&launch_requests);
+        *requests = count;
     if (pid)
         *pid = atomic_load(&launch_pid);
     if (stage)
@@ -4065,82 +3723,123 @@ void gt7_engine_launch_status(unsigned *requests, int *pid, const char **stage)
 }
 int gt7_engine_start(void)
 {
-    if (active)
-        return gt7_engine_ready() ? 0 : -1;
-    if (damaged || bridge_prepare())
-        return -1;
-    service = socket(AF_INET, SOCK_STREAM, 0);
-    if (service < 0)
-        return -1;
-    struct sockaddr_in addr = {0};
-    addr.sin_len = sizeof(addr);
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(7211);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    int opt = 1;
-    setsockopt(service, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    if (bind(service, (void *)&addr, sizeof(addr)) || listen(service, 4))
+    if (atomic_load(&damaged))
+        return ENGINE_FAILED;
+    if (!atomic_load(&active))
     {
-        close(service);
-        service = -1;
-        return -1;
+        /* First the port: whoever has it is another engine, and its hook stays. */
+        service = open_service();
+        if (service < 0)
+            return errno == EADDRINUSE ? ENGINE_OTHER : ENGINE_FAILED;
+        atomic_store(&ending, 0);
+        atomic_store(&live, 1);
+        int threads = !pthread_create(&thread, NULL, patch_service, NULL);
+        threads += threads && !pthread_create(&watch, NULL, hook_watch, NULL);
+        if (threads < 2)
+        {
+            atomic_store(&ending, 1);
+            if (threads)
+                pthread_join(thread, NULL);
+            atomic_store(&live, 0);
+            close(service);
+            service = -1;
+            return ENGINE_FAILED;
+        }
+        pthread_mutex_lock(&hook_lock);
+        hook_was_in = 0;
+        atomic_store(&hook_told, 0);
+        atomic_store(&hook_failures, 0);
+        for (int i = 0; i < 3 && !hook_step() && atomic_load(&hook_state) != HOOK_FOREIGN; i++)
+            usleep(200000);
+        const char *why = atomic_load(&hook_problem);
+        int state = atomic_load(&hook_state), nothing = state == HOOK_FOREIGN || (state == HOOK_OUT && why == not_found);
+        atomic_store(&active, !nothing);
+        pthread_mutex_unlock(&hook_lock);
+        if (nothing)
+        {
+            end_service();
+            return state == HOOK_FOREIGN ? ENGINE_OTHER : ENGINE_FAILED;
+        }
+        if (state != HOOK_IN)
+            atomic_store(&hook_told, state == HOOK_STUCK ? 2 : 1); /* by the caller */
     }
-    atomic_store(&live, 1);
-    if (pthread_create(&thread, NULL, patch_service, NULL))
+    else
     {
-        close(service);
-        service = -1;
-        atomic_store(&live, 0);
-        return -1;
+        pthread_mutex_lock(&hook_lock);
+        (void)hook_step();
+        pthread_mutex_unlock(&hook_lock);
     }
-    uintptr_t entry = bridge + HOOK_LAUNCH;
-    if (verified_write(shell, slot, &entry, 8))
-    {
-        damaged = 1;
-        verified_write(shell, slot, &original, 8);
-        shutdown(service, SHUT_RDWR);
-        pthread_join(thread, NULL);
-        close(service);
-        service = -1;
-        return -1;
-    }
-    active = 1;
-    return 0;
+    if (atomic_load(&hook_state) != HOOK_IN)
+        return ENGINE_REFUSED;
+    /* The listener may be on its way back. */
+    for (int i = 0; i < 20 && !atomic_load(&live); i++)
+        usleep(100000);
+    return atomic_load(&live) ? ENGINE_STARTED : ENGINE_LATER;
 }
 int gt7_engine_stop(void)
 {
-    if (active)
+    int out = 0;
+    pthread_mutex_lock(&hook_lock); /* a start that is under way ends first */
+    if (!atomic_load(&active))
     {
-        if (!gt7_engine_ready() || verified_write(shell, slot, &original, 8))
-        {
-            damaged = 1;
-            return -1;
-        }
-        active = 0;
-        shutdown(service, SHUT_RDWR);
-        pthread_join(thread, NULL);
-        close(service);
-        service = -1;
+        pthread_mutex_unlock(&hook_lock);
+        return atomic_load(&damaged) ? -1 : 0;
     }
-    if (ime_slot && ime_original)
+    for (int i = 0; i < 10 && !out; i++)
     {
-        uintptr_t current = 0;
-        if (!read_mem(shell, ime_slot, &current, 8) && current == ime_hook && verified_write(shell, ime_slot, &ime_original, 8))
-        {
-            damaged = 1;
-            return -1;
-        }
-        ime_slot = ime_original = ime_hook = 0;
+        if (i)
+            usleep(100000);
+        int look = hook_look();
+        /* Somebody else's pointer stays, and our code with it: they may go on
+         * to it. It does nothing when nobody answers. */
+        if (look == LOOK_FOREIGN_LOST)
+            (void)bridge_write();
+        out = look == LOOK_IN || look == LOOK_LOST ? !hook_point(original) : look != LOOK_NO_ANSWER;
     }
-    /* Leave the bridge memory in place: another ShellCore thread may still
-     * be returning through it. The restored pointer prevents new calls. */
+    if (out)
+    {
+        atomic_store(&active, 0);
+        atomic_store(&hook_state, HOOK_OUT);
+    }
+    pthread_mutex_unlock(&hook_lock);
+    if (!out)
+        return -1;
+    end_service();
+    /* The code stays where it is, and locked: another ShellCore thread may still
+     * return through it. The restored pointer prevents new calls. */
     return 0;
 }
-int gt7_launch_game(void)
+/* Another engine has the port. Its hook stays, unless it has come apart since
+ * this payload was loaded (hook_find). */
+int gt7_engine_rescue(void)
 {
-    uint32_t user = 0xffffffffU;
-    const char *argv[] = {NULL};
-    Gt7LaunchContext context = {0};
+    if (atomic_load(&active))
+        return 0;
+    pthread_mutex_lock(&hook_lock);
+    int result = hook_find(1);
+    pthread_mutex_unlock(&hook_lock);
+    return result == FOUND_STUCK ? -1 : 0;
+}
+int gt7_close_game(int pid)
+{
+    AppInfo app = {0};
+    if (sceKernelGetAppInfo(pid, &app) || strcmp(app.title_id, "PPSA01317"))
+        return -1;
+    if (sceSystemServiceKillApp((int)app.app_id, -1, 0, 0))
+        return -1;
+    for (int i = 0; i < 40; i++)
+    {
+        int now;
+        uintptr_t base;
+        if (gt7_game_pid(&now, &base) || now != pid)
+            return 0;
+        usleep(250000);
+    }
+    return -1;
+}
+int gt7_foreground_user(uint32_t *user)
+{
+    *user = 0;
     if (!user_service_ready)
     {
         int result = sceUserServiceInitialize(NULL);
@@ -4148,7 +3847,19 @@ int gt7_launch_game(void)
             return result;
         user_service_ready = 1;
     }
-    if (!sceUserServiceGetForegroundUser(&user) && user != 0xffffffffU && (int32_t)user != -1)
+    if (sceUserServiceGetForegroundUser(user) || *user == 0xffffffffU)
+        *user = 0;
+    return 0;
+}
+int gt7_launch_game(void)
+{
+    uint32_t user;
+    const char *argv[] = {NULL};
+    Gt7LaunchContext context = {0};
+    int result = gt7_foreground_user(&user);
+    if (result)
+        return result;
+    if (user)
     {
         context.structsize = sizeof(context);
         context.user_id = user;
@@ -4193,7 +3904,7 @@ static int install_with_shadowmount_bridge(const IconProfile *profile, int (*ins
 }
 static void mark_icon_installed(void)
 {
-    FILE *f = fopen("/data/gt7p/gt7patcher-icon-installed", "w");
+    FILE *f = fopen(DATA_DIR "/icon-installed", "w");
     if (f)
     {
         fputs("GTPS00001\n", f);
@@ -4202,53 +3913,164 @@ static void mark_icon_installed(void)
         fclose(f);
     }
 }
-int gt7_install_icon(void)
+/* stat, not access: access reported the installed icon's param.json missing
+ * while the file was there (access checks the real uid, likely not raised for a
+ * payload), so starts reinstalled the icon; one reinstall hung in dlopen on
+ * 2026-11-23 and left the payload unkillable. */
+static int file_exists(const char *path)
 {
-    engine_log("Icon: checking installation");
-    const char *marker = "/data/gt7p/gt7patcher-icon-installed";
-    const char *metadata = "/user/app/GTPS00001/sce_sys/param.json";
-    if (access(marker, F_OK) == 0)
-    {
-        if (access(metadata, F_OK) == 0)
-            return 0;
-        engine_log("Icon: stale installation marker removed");
-        unlink(marker);
-    }
-    /* AppInstUtil requires UserService to be loaded first on 12.40. Keep both
-     * optional so shortcut setup cannot prevent the payload from starting. */
+    struct stat info;
+    return stat(path, &info) == 0;
+}
+/* AppInstUtil, ready for use, or NULL. It requires UserService to be loaded
+ * first on 12.40. Both are optional so shortcut setup cannot prevent the
+ * payload from starting. */
+static void *app_inst_util(void)
+{
+    void *user_library, *install_library;
     engine_log("Icon: loading UserService prerequisite");
-    static void *user_library, *install_library;
     user_library = dlopen("/system/common/lib/libSceUserService.sprx", RTLD_LAZY);
     if (!user_library)
     {
         engine_log("Icon: UserService load failed");
-        return -1;
+        return NULL;
     }
     engine_log("Icon: loading AppInstUtil");
     install_library = dlopen("/system/common/lib/libSceAppInstUtil.sprx", RTLD_LAZY);
     if (!install_library)
     {
         engine_log("Icon: AppInstUtil load failed");
-        return -1;
+        return NULL;
     }
     int (*initialize)(void) = (int (*)(void))dlsym(install_library, "sceAppInstUtilInitialize");
+    if (!initialize || initialize())
+    {
+        engine_log("Icon: AppInstUtil initialization failed");
+        return NULL;
+    }
+    return install_library;
+}
+/* The system's own uninstall, as for any game. The next start of the payload
+ * puts the icon back. */
+int gt7_remove_icon(void)
+{
+    unlink(DATA_DIR "/icon-installed");
+    if (!file_exists("/user/app/GTPS00001/sce_sys/param.json"))
+        return 0;
+    void *library = app_inst_util();
+    int (*uninstall)(const char *) = library ? (int (*)(const char *))dlsym(library, "sceAppInstUtilAppUnInstall") : NULL;
+    if (!uninstall)
+        return -1;
+    int result = uninstall("GTPS00001");
+    engine_log_result("Icon: removal result", result);
+    return result ? -1 : 0;
+}
+/* With hook_lock held: the hook's place in ShellCore is used. */
+static int register_icon(const IconProfile *profile, int (*install_all)(void *))
+{
+    if (shell_locate())
+    {
+        engine_log("Icon: ShellCore lookup failed");
+        return -1;
+    }
+    int handled = 0, shared = install_with_shadowmount_bridge(profile, install_all, &handled);
+    if (handled)
+    {
+        if (shared > 0)
+        {
+            mark_icon_installed();
+            return 0;
+        }
+        return -1;
+    }
+    int ready;
+    if (atomic_load(&active))
+        ready = hook_step();
+    else
+    {
+        /* The hook of another engine that is alive stays. */
+        int port = open_service();
+        if (port >= 0)
+            close(port);
+        ready = !hook_find(port < 0) && !bridge_write();
+    }
+    if (!ready)
+    {
+        engine_log("Icon: bridge preparation failed");
+        return -1;
+    }
+    /* Firmware 12 removed the public TitleDir RPC. Temporarily redirect the
+     * internal AppInstallAll dispatcher to our fixed-title registration call.
+     * Restore and verify its bytes regardless of registration result. */
+    uintptr_t target = module.mapbase + profile->install_all, destination = bridge + HOOK_ICON;
+    unsigned char original_bytes[12], jump[12] = {0x48, 0xb8};
+    const unsigned char prologue[] = {0x55, 0x48, 0x89, 0xe5};
+    if (read_mem(shell, target, original_bytes, sizeof(original_bytes)) || memcmp(original_bytes, prologue, 4))
+    {
+        engine_log("Icon: AppInstallAll target prologue mismatch");
+        return -1;
+    }
+    unsigned char install_prologue[4];
+    if (read_mem(shell, module.mapbase + profile->title_dir, install_prologue, 4) || memcmp(install_prologue, prologue, 4))
+    {
+        engine_log("Icon: TitleDir target prologue mismatch");
+        return -1;
+    }
+    memcpy(jump + 2, &destination, 8);
+    jump[10] = 0xff;
+    jump[11] = 0xe0;
+    engine_log("Icon: redirecting fixed-title registration call");
+    if (stopped_swap(target, original_bytes, jump, sizeof(jump)))
+    {
+        engine_log("Icon: redirect swap failed");
+        return -1;
+    }
+    int result = install_all(NULL);
+    if (stopped_swap(target, jump, original_bytes, sizeof(original_bytes)))
+    {
+        damaged = 1;
+        return -1;
+    }
+    FILE *log = fopen(DATA_DIR "/startup.log", "a");
+    if (log)
+    {
+        fprintf(log, "Icon: registration result 0x%08x\n", (unsigned)result);
+        fclose(log);
+    }
+    if (result == 0 || (uint32_t)result == 0x80990002U)
+    {
+        mark_icon_installed();
+        return 0;
+    }
+    return -1;
+}
+int gt7_install_icon(void)
+{
+    engine_log("Icon: checking installation");
+    const char *marker = DATA_DIR "/icon-installed";
+    const char *metadata = "/user/app/GTPS00001/sce_sys/param.json";
+    if (file_exists(marker))
+    {
+        if (file_exists(metadata))
+            return 0;
+        engine_log("Icon: stale installation marker removed");
+        unlink(marker);
+    }
+    void *install_library = app_inst_util();
+    if (!install_library)
+        return -1;
     int (*install_all)(void *) = (int (*)(void *))dlsym(install_library, "sceAppInstUtilAppInstallAll");
     int (*install_title_dir)(const char *, const char *, void *) = (int (*)(const char *, const char *, void *))dlsym(install_library, "sceAppInstUtilAppInstallTitleDir");
     int (*uninstall)(const char *) = (int (*)(const char *))dlsym(install_library, "sceAppInstUtilAppUnInstall");
-    if (!initialize || (!install_all && firmware_version() >= 0x1200) || (!install_title_dir && firmware_version() < 0x1200))
+    if ((!install_all && firmware_version() >= 0x1200) || (!install_title_dir && firmware_version() < 0x1200))
     {
         engine_log("Icon: registration API resolution failed");
         return -1;
     }
-    if (initialize())
-    {
-        engine_log("Icon: AppInstUtil initialization failed");
-        return -1;
-    }
-    /* Refresh the existing GTPS00001 registration once when adopting the new
-     * GT7Patcher name and icon. The registration call does not replace cached
-     * metadata for an already-installed title. */
-    if (access("/user/app/GTPS00001/sce_sys/param.json", F_OK) == 0 && uninstall)
+    /* Remove an existing GTPS00001 once (GT7Patcher's shortcut) to put this
+     * edition's name and icon in its place: the registration call does not
+     * replace the cached metadata of an installed title. */
+    if (file_exists("/user/app/GTPS00001/sce_sys/param.json") && uninstall)
     {
         int result = uninstall("GTPS00001");
         engine_log_result("Icon: previous registration removal result", result);
@@ -4296,69 +4118,8 @@ int gt7_install_icon(void)
         engine_log("Icon: unsupported firmware profile");
         return -1;
     }
-    shell = find_shell();
-    if (shell < 0 || main_module(shell, &module))
-    {
-        engine_log("Icon: ShellCore lookup failed");
-        return -1;
-    }
-    int handled = 0, shared = install_with_shadowmount_bridge(profile, install_all, &handled);
-    if (handled)
-    {
-        if (shared > 0)
-        {
-            mark_icon_installed();
-            return 0;
-        }
-        return -1;
-    }
-    if (bridge_prepare())
-    {
-        engine_log("Icon: bridge preparation failed");
-        return -1;
-    }
-    /* Firmware 12 removed the public TitleDir RPC. Temporarily redirect the
-     * internal AppInstallAll dispatcher to our fixed-title registration call.
-     * Restore and verify its bytes regardless of registration result. */
-    uintptr_t target = module.mapbase + profile->install_all, destination = bridge + HOOK_ICON;
-    unsigned char original_bytes[12], jump[12] = {0x48, 0xb8};
-    const unsigned char prologue[] = {0x55, 0x48, 0x89, 0xe5};
-    if (read_mem(shell, target, original_bytes, sizeof(original_bytes)) || memcmp(original_bytes, prologue, 4))
-    {
-        engine_log("Icon: AppInstallAll target prologue mismatch");
-        return -1;
-    }
-    unsigned char install_prologue[4];
-    if (read_mem(shell, module.mapbase + profile->title_dir, install_prologue, 4) || memcmp(install_prologue, prologue, 4))
-    {
-        engine_log("Icon: TitleDir target prologue mismatch");
-        return -1;
-    }
-    memcpy(jump + 2, &destination, 8);
-    jump[10] = 0xff;
-    jump[11] = 0xe0;
-    engine_log("Icon: redirecting fixed-title registration call");
-    if (stopped_swap(target, original_bytes, jump, sizeof(jump)))
-    {
-        engine_log("Icon: redirect swap failed");
-        return -1;
-    }
-    int result = install_all(NULL);
-    if (stopped_swap(target, jump, original_bytes, sizeof(original_bytes)))
-    {
-        damaged = 1;
-        return -1;
-    }
-    FILE *log = fopen("/data/gt7p/startup.log", "a");
-    if (log)
-    {
-        fprintf(log, "Icon: registration result 0x%08x\n", (unsigned)result);
-        fclose(log);
-    }
-    if (result == 0 || (uint32_t)result == 0x80990002U)
-    {
-        mark_icon_installed();
-        return 0;
-    }
-    return -1;
+    pthread_mutex_lock(&hook_lock);
+    int result = register_icon(profile, install_all);
+    pthread_mutex_unlock(&hook_lock);
+    return result;
 }

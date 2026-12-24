@@ -7,8 +7,8 @@
  * a zero size.
  *
  * gt7save.bin, in the save "gt7offline": written by the Offline Mode patch
- * (gt7patcher), a list of { u64 index; u32 flag; u32 size; u64 stamp;
- * char name[32]; u8 body[size]; }. The patch's loader checks index < 60 and
+ * (the community patch), a list of { u32 index; u32 kind; u32 flag; u32 size;
+ * u64 stamp; char name[32]; u8 body[size]; }. The patch's loader checks index < 60 and
  * size < 16 MiB, then hands each body to the game by its index. A flag of
  * 0xFFFFFFFF marks a record the game keeps in a save of its own (driver file,
  * liveries) and stores no body.
@@ -32,7 +32,8 @@
 typedef struct
 {
     char name[GT7_NAME_MAX + 1];
-    uint64_t index;
+    uint32_t index;
+    uint32_t kind; /* 2 = kept in a save of its own */
     uint32_t flag;
     uint32_t size;
     uint64_t stamp;
@@ -47,6 +48,7 @@ typedef struct
     size_t cap;
     size_t end;
     int salvaged;
+    int cut; /* memory.dat: the list stops at something that is no record */
 } gt7_records;
 
 typedef struct
@@ -63,14 +65,36 @@ typedef struct
     gt7_merge_line lines[128];
     size_t count;
     size_t carried;
-    char dropped[512];
+    char dropped[512]; /* online records the offline save has no place for */
+    char kept[512];    /* records that stay from the offline career */
     char newer[512];
 } gt7_merge_report;
+
+/* What a page can show of a career. Only values whose place in the record is
+ * known for that record version; has_* is 0 otherwise. */
+typedef struct
+{
+    int has_garage;
+    uint32_t cars;
+    int has_stats;
+    uint64_t play_seconds;
+    uint64_t earned;
+    uint64_t spent;
+    uint64_t driven_metres;
+} gt7_stats;
 
 void gt7_records_free(gt7_records *r);
 const gt7_record *gt7_find(const gt7_records *r, const char *name);
 int gt7_record_version(const gt7_record *r);
 size_t gt7_records_bytes(const gt7_records *r);
+
+void gt7_read_stats(const gt7_records *r, gt7_stats *out);
+
+/* A hash of what the records hold. The stamps are left out: they are memory
+ * addresses, different at every save. */
+uint64_t gt7_content_hash(const gt7_records *r);
+/* The same without what offline play writes into the online save. */
+uint64_t gt7_online_hash(const gt7_records *r);
 
 /* Parse a gt7save.bin. Returns 0, or -1 with a reason in err. */
 int gt7_parse_offline(const uint8_t *data, size_t len, gt7_records *out, char *err, size_t errlen);
@@ -81,6 +105,14 @@ int gt7_parse_offline(const uint8_t *data, size_t len, gt7_records *out, char *e
  * start of the file leaves the older records behind it. Sets out->salvaged
  * when the records came from that search. Returns the record count. */
 size_t gt7_parse_memory(const uint8_t *data, size_t len, const gt7_records *pattern, gt7_records *out);
+
+/* The names of the records an online career lacks, empty when it is whole. A
+ * list that was cut or searched for (above) has to hold everything the offline
+ * save has; otherwise the ones no career is without are enough. offline may be
+ * NULL. */
+/* Has anybody played it? Offline play could write a new career over an online save. */
+int gt7_has_career(const gt7_records *r);
+void gt7_missing(const gt7_records *online, const gt7_records *offline, char *out, size_t len);
 
 /* Build a new gt7save.bin: the offline save's records in its order, each with
  * the online body when the online save has a record of that name. Returns 0,

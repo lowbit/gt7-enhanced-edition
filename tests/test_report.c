@@ -1,0 +1,235 @@
+/* SPDX-License-Identifier: GPL-3.0-only
+ * The report: what it says, that it stays short, and that nothing about the player gets in. */
+#include "career_start.h"
+#include "report.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "log_lines.h"
+
+static char dir[] = "/tmp/report-XXXXXX", text[REPORT_SIZE + 1], career[160];
+
+/* Made up: a player, the ids of the player, the console on the network, another game. */
+static const char *const secrets[] = {
+    "player_one", "Player One", "1a2b3c4d", "0x1a2b3c4d", "439041101", "0123456789abcdef", "192.168.0.44", "10.0.0.7", "CUSA12345", "player@example.com"};
+
+static FILE *open_log(const char *name, const char *mode)
+{
+    char path[320];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    FILE *f = fopen(path, mode);
+    assert(f);
+    return f;
+}
+static void put(const char *name, const char *lines)
+{
+    FILE *f = open_log(name, "wb");
+    assert(fputs(lines, f) >= 0 && !fclose(f));
+}
+static int has(const char *part) { return strstr(text, part) != NULL; }
+static void none_of_them(void)
+{
+    for (size_t i = 0; i < sizeof(secrets) / sizeof(*secrets); i++)
+        if (has(secrets[i]))
+        {
+            fprintf(stderr, "%s is in the report:\n%s", secrets[i], text);
+            abort();
+        }
+}
+
+static LaunchCheck check;
+static Config config;
+static ReportFacts facts(void)
+{
+    career_start_report(career, sizeof(career));
+    return (ReportFacts){.version = "1.0.0", .firmware = 0x1300, .firmware_known = 1, .stage = "patch write failed", .launches = 2,
+                         .failed = "Offline Mode does not fit: the game files were changed before. Use the file cleaner on the web page",
+                         .check = &check, .config = &config, .balance = "Balance: pay rates on\n", .career = career, .root = dir};
+}
+static void write_report(ReportFacts f)
+{
+    size_t n = report_write(&f, text);
+    assert(n == strlen(text) && n <= REPORT_SIZE);
+}
+
+static void test_content(void)
+{
+    check = (LaunchCheck){.version = "01.710.000", .count = 2, .features = {{.name = "Offline Mode", .checked = 700, .wrong = 10, .address = {0x8ce14c, 0x8ce18d, 3, 4, 5, 6, 7, 8}}, {.name = "Display units", .checked = 5}}};
+    write_report(facts());
+    assert(has("Version: 1.0.0\n") && has("Firmware: 13.00\n") && has("Game: PPSA01317 01.710.000\n") && has("Reason: Offline Mode does not fit"));
+    assert(has("Places: 705 checked, 695 fit, 10 do not fit\n"));
+    assert(has("- Offline Mode: 690 of 700 fit, not: 0x8ce14c 0x8ce18d 0x3 0x4 0x5 0x6 0x7 0x8 ...\n") && has("- Display units: 5 of 5 fit\n"));
+    assert(has("Turned on: offline_mode ") && has(" clock_fix") && has(" career_check\n"));
+    ReportFacts f = facts();
+    f.firmware = 0x1422;
+    f.firmware_known = 0;
+    f.running = -1;
+    check.stopped = 1;
+    strcpy(check.version, "01.720.000");
+    write_report(f);
+    assert(has("Firmware: 14.22, not in the tables\n") && has("Game: PPSA01317 01.720.000\n") && has("GT7 is running: not known\n") && has("could not be read\n"));
+    /* The version comes from the system: only a version gets in. */
+    for (const char *const *odd = (const char *const[]){"Player One", "192.168.0.44", "10.0.0.7", "01.7 x", NULL}; *odd; odd++)
+    {
+        strcpy(check.version, *odd);
+        write_report(facts());
+        assert(has("Game: PPSA01317 unknown version\n"));
+        none_of_them();
+    }
+    check = (LaunchCheck){0};
+    write_report(facts());
+    assert(has("version not seen yet") && has("Places: 0 checked"));
+}
+
+/* Which settings are on, never which language or flag. */
+static void test_settings(void)
+{
+    char before[REPORT_SIZE + 1];
+    config.language = 6;
+    config.country = 12;
+    write_report(facts());
+    assert(has(" language") && has(" flag"));
+    strcpy(before, text);
+    config.language = 9;
+    config.country = 30;
+    write_report(facts());
+    assert(!strcmp(before, text));
+    config = defaults();
+}
+
+static void test_startup_log(void)
+{
+    /* Every text the engine writes gets in ... */
+    for (size_t i = 0; i < sizeof(log_lines) / sizeof(*log_lines); i++)
+    {
+        char line[256], *number = NULL;
+        snprintf(line, sizeof(line), "%s", log_lines[i]);
+        if ((number = strstr(line, ": # (#)")))
+            strcpy(number, ": -14 (0xfffffffffffffff2)");
+        put("startup.log", line);
+        write_report(facts());
+        assert(has(line) && has("(0 more lines"));
+        /* ... and with a word more it does not. */
+        FILE *f = open_log("startup.log", "ab");
+        assert(fputs(" player_one", f) >= 0 && !fclose(f));
+        write_report(facts());
+        assert(!has(line) && has("(1 more lines"));
+        none_of_them();
+    }
+    put("startup.log", "GT7 Enhanced Edition 1.0.0 main reached; firmware=13000040; web socket listening on 7210\n"
+                       "Game lookup: pid=94 gai=0 title=PPSA01317 pvs=0 ver=01.710.00 mm=0 base=0x400000 size=0x7158000\n"
+                       "Resolve: boot fields invalid\nResolve: boot fields invalid\nResolve: boot fields invalid\n"
+                       "Icon: registration result 0x80b21104\n");
+    write_report(facts());
+    assert(has("firmware=13000040") && has("size=0x7158000\n") && has("Resolve: boot fields invalid (3 times)\n") && has("0x80b21104\n") && has("(0 more lines"));
+
+    /* The rest never does, also when it looks nearly right. */
+    static const char *const frames[] = {
+        "%s\n", "User %s signed in\n", "Launch service: listening again %s\n", "%s Launch service: listening again\n", "Launch service: listener lost, errno: %s\n",
+        "Launch service: listener lost, errno: 5 (%s)x\n", "Game lookup: pid=94 gai=0 title=%s pvs=0 ver=01.710.00 mm=0 base=0x400000 size=0x7158000\n",
+        "Game lookup: pid=94 gai=0 title=PPSA01317 pvs=0 ver=%s mm=0 base=0x400000 size=0x7158000\n", "GT7 Enhanced Edition %s main reached; firmware=13000040; web socket listening on 7210\n",
+        "Patch failed: %s could not be written at 0x400000\n", "/user/home/%s/savedata_prospero\n", "\t%s", "Icon: checking installation\r%s\n"};
+    for (size_t i = 0; i < sizeof(frames) / sizeof(*frames); i++)
+        for (size_t j = 0; j < sizeof(secrets) / sizeof(*secrets); j++)
+        {
+            char line[320];
+            int hex = strspn(secrets[j], "0123456789abcdefx") == strlen(secrets[j]);
+            /* The error number is one whatever it looks like: the payload has nothing else for that place. */
+            if (hex && strstr(frames[i], "errno: %s"))
+                continue;
+            snprintf(line, sizeof(line), frames[i], secrets[j]);
+            put("startup.log", line);
+            write_report(facts());
+            none_of_them();
+            assert(has("(1 more lines"));
+        }
+}
+
+/* The logs that hold names, ids and places of saves are never read. */
+static void test_other_logs(void)
+{
+    put("startup.log", "Launch service: listening again\n");
+    for (const char *const *name = (const char *const[]){"career.log", "mods.log", "config.json", "import-choice.json", NULL}; *name; name++)
+    {
+        FILE *f = open_log(*name, "wb");
+        for (size_t j = 0; j < sizeof(secrets) / sizeof(*secrets); j++)
+            fprintf(f, "Launch service: listening again\n%s\n", secrets[j]);
+        assert(!fclose(f));
+    }
+    write_report(facts());
+    none_of_them();
+    assert(has("listening again\n") && !has("times)") && has("(0 more lines"));
+}
+
+/* career-start.log as the payload writes it, with the user in every line. */
+static void test_starts(void)
+{
+    CareerState s = {.step = CAREER_STEP_DONE, .user = 0x1a2b3c4d, .load = CAREER_LOADED, .online = 2, .loaded_ms = 18189, .done_ms = 18302};
+    char line[64], stamp[32];
+    for (unsigned i = 0; i < 9; i++)
+    {
+        s.done_ms = 18300 + i;
+        career_start_closed();
+        career_start_look(500 + (int)i, &s);
+    }
+    FILE *f = open_log("career-start.log", "rb");
+    char all[4096];
+    size_t n = fread(all, 1, sizeof(all) - 1, f);
+    fclose(f);
+    all[n] = 0;
+    assert(strstr(all, "user=1a2b3c4d"));
+    f = open_log("career-start.log", "ab");
+    assert(fputs("2026-12-23 10:00:00 pid=1 player_one\nplayer_one\n", f) >= 0 && !fclose(f));
+    write_report(facts());
+    none_of_them();
+    time_t now = time(NULL);
+    strftime(stamp, sizeof(stamp), "%Y-%m-%d", localtime(&now));
+    snprintf(line, sizeof(line), "\n%s ", stamp);
+    assert(has("Career: loaded load=0x1 online=0x2 import=0") && has(line) && has("step=") && has("ms=18189/0/0/18308"));
+    assert(has("ms=18189/0/0/18303") && !has("ms=18189/0/0/18302"));
+}
+
+/* Long logs: short all the same, and the newest lines stay. */
+static void test_length(void)
+{
+    FILE *f = open_log("startup.log", "wb");
+    for (unsigned i = 0; i < 4000; i++)
+        fprintf(f, "Game lookup: pid=%u gai=0 title=PPSA01317 pvs=0 ver=01.710.00 mm=0 base=0x400000 size=0x7158000\nplayer_one %u\n", i, i);
+    fputs("Launch service: listening again\n", f);
+    fclose(f);
+    check = (LaunchCheck){.version = "01.710.000", .count = CHECK_FEATURES};
+    for (unsigned i = 0; i < CHECK_FEATURES; i++)
+    {
+        check.features[i] = (PlaceCheck){.name = "Offline Mode (network waits)", .checked = 999, .wrong = 999};
+        for (unsigned j = 0; j < CHECK_ADDRESSES; j++)
+            check.features[i].address[j] = 0x7157fff;
+    }
+    config.mask = (1u << PATCH_COUNT) - 1;
+    write_report(facts());
+    assert(has("Launch service: listening again\n") && has("pid=3999") && !has("pid=3900 "));
+    none_of_them();
+    check.count = 1;
+    write_report(facts());
+    assert(has("pid=3970 ") && has("pid=3999 ") && text[strlen(text) - 1] == '\n');
+}
+
+int main(void)
+{
+    assert(mkdtemp(dir));
+    career_start_begin(dir);
+    config = defaults();
+    test_content();
+    test_settings();
+    test_startup_log();
+    test_other_logs();
+    test_starts();
+    test_length();
+    char command[64];
+    snprintf(command, sizeof(command), "rm -r %s", dir);
+    assert(!system(command));
+    puts("report: ok");
+    return 0;
+}

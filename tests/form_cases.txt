@@ -1,0 +1,97 @@
+# What the page sends in a form body or a query, and whether the payload takes it. Read by test_saves.c (career/...), test_http.py (the other
+# routes) and test_page.js (all of them, against tools/mock_api.js), so that the mock never takes what the payload refuses.
+# route | yes or no (400, a download: 404) | the bytes | the fields the page makes them of (- when it never sends this)
+career/move | yes | uid=1a2b3c4d&source=live | {"uid": "1a2b3c4d", "source": "live"}
+career/move | yes | uid=1a2b3c4d&source=add%3Aold_copy | {"uid": "1a2b3c4d", "source": "add:old_copy"}
+career/move | yes | uid=1a2b3c4d&source=add%3aold_copy&dry=1 | -
+career/move | yes | uid=1a2b3c4d&source=l%69ve&dry=0 | -
+career/move | yes | uid=1a2b3c4d&source=add%3Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | {"uid": "1a2b3c4d", "source": "add:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+career/move | no | uid=1a2b3c4d&source=add%3Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | {"uid": "1a2b3c4d", "source": "add:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+career/move | no | uid=1a2b3c4d&source=add%3Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | -
+career/move | yes | uid=1a2b3c4d&source=mine%3Aold_copy | {"uid": "1a2b3c4d", "source": "mine:old_copy"}
+career/move | no | uid=1a2b3c4d&source=mine%3A | {"uid": "1a2b3c4d", "source": "mine:"}
+career/move | no | uid=1a2b3c4d&source=mine%3A..%2F5e6f7a8b%2Fold_copy | {"uid": "1a2b3c4d", "source": "mine:../5e6f7a8b/old_copy"}
+career/move | no | uid=1a2b3c4d&source=add%3A5e6f7a8b%2Fold_copy | {"uid": "1a2b3c4d", "source": "add:5e6f7a8b/old_copy"}
+career/move | no | uid=1a2b3c4d&source=add%3Aold%20copy%20(1)%20%5B2%5D | {"uid": "1a2b3c4d", "source": "add:old copy (1) [2]"}
+career/move | no | uid=1a2b3c4d&source=add%3Aold+copy | -
+career/move | no | uid=1a2b3c4d&source=add%3A..%2Fold_copy | {"uid": "1a2b3c4d", "source": "add:../old_copy"}
+career/move | no | uid=1a2b3c4d&source=add%3A%2e%2e%2fold_copy | -
+career/move | no | uid=1a2b3c4d&source=add%3A..%5Cold_copy | {"uid": "1a2b3c4d", "source": "add:..\\old_copy"}
+career/move | no | uid=1a2b3c4d&source=add%253Aold_copy | -
+career/move | no | uid=1a2b3c4d&source=add%3Aold_copy%00 | {"uid": "1a2b3c4d", "source": "add:old_copy\u0000"}
+career/move | no | uid=1a2b3c4d&source=live%00x | -
+career/move | no | uid=1a2b3c4d&source=live% | -
+career/move | no | uid=1a2b3c4d&source=live%6 | -
+career/move | no | uid=1a2b3c4d&source=live%6&dry=1 | -
+career/move | no | uid=1a2b3c4d&source=add%3Gold_copy | -
+career/move | no | uid=1a2b3c4d&source=add%+3old_copy | -
+career/move | no | uid=1a2b3c4d&source=add%3A%C3%A9 | {"uid": "1a2b3c4d", "source": "add:é"}
+career/move | no | uid=1a2b3c4d&source= | {"uid": "1a2b3c4d", "source": ""}
+career/move | no | uid=1a2b3c4d | {"uid": "1a2b3c4d"}
+career/move | no | uid=1a2b3c4d&source=live&dry=11111 | -
+career/move | no | uid=1a2b3c4d&source=live&dry=yes | -
+career/move | no | uid=1a2b3c4d&source=live&dry= | -
+career/move | no | uid=1a2b3c4d%2F..&source=live | {"uid": "1a2b3c4d/..", "source": "live"}
+career/backup | yes | uid=1a2b3c4d | {"uid": "1a2b3c4d"}
+career/backup | no | uid=..%2F1a2b3c4d | {"uid": "../1a2b3c4d"}
+career/start-anyway | yes | uid=1a2b3c4d | {"uid": "1a2b3c4d"}
+career/start-anyway | no | uid=1a2b+c4d | -
+career/import-at-start | yes | uid=1a2b3c4d | {"uid": "1a2b3c4d"}
+career/import-at-start | no | uid=1a2b3c4d%0A | {"uid": "1a2b3c4d\n"}
+career/go-back | yes | uid=1a2b3c4d&source=live | {"uid": "1a2b3c4d", "source": "live"}
+career/go-back | yes | uid=1a2b3c4d&source=kept | {"uid": "1a2b3c4d", "source": "kept"}
+career/go-back | yes | uid=1a2b3c4d&source=1a2b3c4d-PPSA01317-0 | {"uid": "1a2b3c4d", "source": "1a2b3c4d-PPSA01317-0"}
+career/go-back | no | uid=1a2b3c4d&source=1a2b3c4d-PPSA01317-0%2F.. | {"uid": "1a2b3c4d", "source": "1a2b3c4d-PPSA01317-0/.."}
+career/go-back | no | uid=1a2b3c4d&source=add%3Aold_copy | {"uid": "1a2b3c4d", "source": "add:old_copy"}
+career/restore | yes | id=1a2b3c4d-PPSA01317-0 | {"id": "1a2b3c4d-PPSA01317-0"}
+career/restore | no | id=1a2b3c4d-PPSA01317-0%2F..%2F1a2b3c4d-PPSA01317-0 | {"id": "1a2b3c4d-PPSA01317-0/../1a2b3c4d-PPSA01317-0"}
+career/restore | no | id=1a2b3c4d-PPSA01317-0%20(1)%20%5B2%5D | {"id": "1a2b3c4d-PPSA01317-0 (1) [2]"}
+career/cancel-restore | yes | uid=1a2b3c4d | {"uid": "1a2b3c4d"}
+career/cancel-restore | no | uid=%2E%2E | -
+career/let-go | yes | uid=1a2b3c4d | {"uid": "1a2b3c4d"}
+career/let-go | no | uid=1a2b3c4d%2 | -
+career/upload | yes | name=sdimg_sce_sdmemory | {"name": "sdimg_sce_sdmemory"}
+career/upload | yes | name=sdimg_sce_sdmemory&uid=1a2b3c4d | {"name": "sdimg_sce_sdmemory", "uid": "1a2b3c4d"}
+career/upload | no | name=sdimg_sce_sdmemory&uid=99999999 | {"name": "sdimg_sce_sdmemory", "uid": "99999999"}
+career/upload | no | name=sdimg_sce_sdmemory&uid=1a2b3c4d%2F.. | {"name": "sdimg_sce_sdmemory", "uid": "1a2b3c4d/.."}
+career/upload | no | name=sdimg_sce_sdmemory&uid= | {"name": "sdimg_sce_sdmemory", "uid": ""}
+career/upload | no | uid=1a2b3c4d | {"uid": "1a2b3c4d"}
+career/upload | no | name=sdimg_sce_sdmemory%20(1)%20%5B2%5D.bin | {"name": "sdimg_sce_sdmemory (1) [2].bin"}
+career/upload | no | name=..%2Fsdimg_sce_sdmemory | {"name": "../sdimg_sce_sdmemory"}
+career/upload | no | name=.sdimg | {"name": ".sdimg"}
+career/upload | no | name=sdimg%3Acopy | {"name": "sdimg:copy"}
+career/download | yes | id=1a2b3c4d-PPSA01317-0&file=sdimg_gt7offline | {"id": "1a2b3c4d-PPSA01317-0", "file": "sdimg_gt7offline"}
+career/download | no | id=1a2b3c4d-PPSA01317-0&file=..%2F1a2b3c4d-PPSA01317-0%2Fsdimg_gt7offline | {"id": "1a2b3c4d-PPSA01317-0", "file": "../1a2b3c4d-PPSA01317-0/sdimg_gt7offline"}
+career/download | no | id=1a2b3c4d-PPSA01317-0&file=sdimg_gt7offline%2 | -
+career/download | no | id=1a2b3c4d-PPSA01317-0&file=sdimg%20(1)%20%5B2%5D | {"id": "1a2b3c4d-PPSA01317-0", "file": "sdimg (1) [2]"}
+career/remove-added | no | name=old%20copy%20(1)%20%5B2%5D | {"name": "old copy (1) [2]"}
+career/remove-added | no | name=..%2Fonline-saves%2Fold_copy | {"name": "../online-saves/old_copy"}
+career/remove-added | no | name=old_copy%00 | {"name": "old_copy\u0000"}
+career/remove-added | no | name=old_copy&uid=..%2Fbackups | {"name": "old_copy", "uid": "../backups"}
+career/remove-added | no | name=..%2Fold_copy&uid=1a2b3c4d | {"name": "../old_copy", "uid": "1a2b3c4d"}
+career/remove-added | yes | name=old_copy&uid=1a2b3c4d | {"name": "old_copy", "uid": "1a2b3c4d"}
+career/remove-added | yes | name=old_copy | {"name": "old_copy"}
+career/delete | no | id=1a2b3c4d-PPSA01317-0%2F. | {"id": "1a2b3c4d-PPSA01317-0/."}
+career/delete | yes | id=1a2b3c4d-PPSA01317-0 | {"id": "1a2b3c4d-PPSA01317-0"}
+start-check/new-career | yes | user=1a2b3c4d | {"user": "1a2b3c4d"}
+start-check/new-career | no | user=1a2b3c4 | {"user": "1a2b3c4"}
+start-check/new-career | no | user=00000000 | {"user": "00000000"}
+start-check/new-career | no | user=1a2b3c4d%20(1)%20%5B2%5D | {"user": "1a2b3c4d (1) [2]"}
+start-check/new-career | no |  | -
+start-check/ask-again | yes | user=1a2b3c4d | {"user": "1a2b3c4d"}
+start-check/ask-again | yes |  | -
+start-check/ask-again | no | user%3D1a2b3c4d | -
+config | yes | patches=clock_fix%2Cfree_photo_camera&language=-1&speed=1 | {"patches": "clock_fix,free_photo_camera", "language": -1, "speed": 1}
+config | yes | patches= | {"patches": ""}
+config | no | patches=clock_fix%2Cfree%20photo%20camera%20(1)%20%5B2%5D | {"patches": "clock_fix,free photo camera (1) [2]"}
+config | no | patches=clock_fix%2 | -
+config | no | speed=1x | {"speed": "1x"}
+config | no | speed=0&speed=1 | -
+config | no | temperature=0 | {"temperature": 0}
+config | no | country=400 | {"country": 400}
+config | no | mask=1 | {"mask": 1}
+payload/stop | no | icon=other | {"icon": "other"}
+payload/stop | no | icon%3Dremove | -
+live/free-camera | yes | normal=90&fast=180&vertical=60&expectedNormal=90&expectedFast=180&expectedVertical=60 | {"normal": 90, "fast": 180, "vertical": 60, "expectedNormal": 90, "expectedFast": 180, "expectedVertical": 60}
+live/free-camera | no | normal=5&fast=180&vertical=60&expectedNormal=90&expectedFast=180&expectedVertical=60 | {"normal": 5, "fast": 180, "vertical": 60, "expectedNormal": 90, "expectedFast": 180, "expectedVertical": 60}
+live/free-camera | no | normal=%390&fast=180&vertical=60&expectedNormal=90&expectedFast=180&expectedVertical=60 | -

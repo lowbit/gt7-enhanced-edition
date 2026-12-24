@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * Installed once into GT7. All state and native UI callbacks remain in the
- * game process until it exits, independently of GT7Patcher and Live Settings.
+ * game process until it exits, independently of the payload and the live bridge.
  */
 #include "wheel_patch.h"
 #include "menu_runtime.h"

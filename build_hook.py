@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Turn the linked, relocation-free bridge into bytes and verified offsets."""
 import json
 import subprocess

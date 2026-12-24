@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Says what a report from the page (Help, Report a problem) means.
+
+    python3 tools/read_report.py [report.txt]        without a file: from stdin
+
+Compares it with data/clean_blocks.json, data/clean_sites.json and the places that data/cleaner.json corrects.
+"""
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BASE = 0x400000
+# Where the clean eboot.bin of 01.710.000 keeps the parts of data/clean_blocks.json, in their order.
+FILE_PARTS = 0x202f0, 0x3f37560, 0x50a01d0, 0x5610850
+TESTED = {"13.00"}
+
+
+def load(name):
+    return json.loads((ROOT / "data" / name).read_text(encoding="utf-8"))
+
+
+class Program:
+    """The clean program in numbered blocks, as the page counts them."""
+
+    def __init__(self):
+        clean = load("clean_blocks.json")
+        self.block, self.parts, self.count = clean["block"], [], 0
+        assert len(FILE_PARTS) == len(clean["segments"])
+        for part, offset in zip(clean["segments"], FILE_PARTS):
+            self.parts.append((part["address"], part["size"], offset, self.count))
+            self.count += -(-part["size"] // self.block)
+
+    def address(self, block):
+        return next(a + (block - first) * self.block for a, _, _, first in reversed(self.parts) if first <= block)
+
+    def at(self, address):
+        return next((first + (address - a) // self.block for a, size, _, first in self.parts if a <= address < a + size), None)
+
+    def at_offset(self, offset):
+        return next((first + (offset - o) // self.block for _, size, o, first in self.parts if o <= offset < o + size), None)
+
+
+def old_patch_blocks(program):
+    """The blocks in which the known offline-patched eboot.bin differs."""
+    eboot = next(f for f in load("cleaner.json")["files"] if f["path"] == "eboot.bin")
+    found = {program.at_offset(at + i) for at, data in eboot["inputs"][0]["records"] for i in range(len(data) // 2)}
+    return found - {None}
+
+
+def differing(lines, count):
+    """Block numbers from the lines under "program:"."""
+    found = set()
+    for line in lines:
+        if line.startswith("  map: "):
+            for i, digit in enumerate(line[7:].strip()):
+                found |= {i * 4 + bit for bit in range(4) if int(digit, 16) & 8 >> bit}
+        elif re.fullmatch(r"  ([0-9a-f]{3}:[0-9a-f]{8} ?)+", line):
+            found |= {int(pair[:3], 16) for pair in line.split()}
+        else:
+            break
+    return {block for block in found if block < count}
+
+
+def judge_program(lines, program):
+    """lines: from "  program:" on."""
+    head = lines[0].strip()
+    counts = re.fullmatch(r"program: (\d+) blocks, (\d+) differ from the clean game", head)
+    if not counts:
+        if "laid out differently" in head:
+            return ["The program is laid out differently: another version of GT7, not 01.710.000 of PPSA01317."]
+        return [f"The program could not be compared ({head[9:]})."]
+    if int(counts[1]) != program.count:
+        return [f"The report counts {counts[1]} blocks, data/clean_blocks.json has {program.count}: it was made by another version."]
+    found = differing(lines[1:], program.count)
+    if len(found) != int(counts[2]):
+        return [f"The report is damaged: it says {counts[2]} blocks and lists {len(found)}."]
+    if not found:
+        return ["The program is the clean one, only packed or signed in another way. The payload works with it."]
+    old, ours = old_patch_blocks(program), {program.at(int(a, 16) - BASE) for a, _, _ in load("clean_sites.json")}
+    out = []
+    if found == old:
+        out.append("Changed in the same blocks as the known offline-patched copy: most likely the same patch, signed in another way. "
+                   "Get the file and add its size and SHA-256 to data/cleaner.json (build_cleaner.py).")
+    elif len(found) > program.count // 2:
+        out.append("Most of the program differs: another build of GT7, or a damaged file.")
+    elif found >= old:
+        out.append(f"The known offline patch with more on top: {len(found - old)} more blocks. Clean blocks for these are needed in data/cleaner.json.")
+    else:
+        out.append(f"Changed by an unknown patch: {len(found)} blocks, {len(found & old)} of them as in the known offline patch.")
+    out.append(f"{len(found & ours)} of the changed blocks hold places that this payload patches.")
+    listed = [f"{program.address(b):#x}{'' if b in old else ' new'}{' ours' if b in ours else ''}" for b in sorted(found)]
+    out.append("Blocks (address in the program): " + ", ".join(listed[:60]) + (f", {len(listed) - 60} more" if len(listed) > 60 else ""))
+    return out
+
+
+def judge(text, program):
+    lines = [line.rstrip() for line in text.replace("\r", "").split("\n")]
+    # A quote or a code block of an issue around it.
+    lines = [re.sub(r"^> ?", "", line) for line in lines]
+    start = next((i for i, line in enumerate(lines) if line.strip().startswith("GT7 Enhanced Edition report ")), None)
+    if start is None:
+        return ["This is not a report."]
+    lines, out = lines[start:], []
+    if lines[0].strip() != "GT7 Enhanced Edition report 1":
+        return ["The report has a newer form than this tool knows."]
+
+    def value(name):
+        return next((line[len(name) + 2:] for line in lines if line.startswith(name + ": ")), "")
+
+    out.append(f"Version {value('Version')}, firmware {value('Firmware') or 'not given'}, game {value('Game')}")
+    firmware = value("Firmware")
+    if firmware and "not in the tables" in firmware:
+        out.append("This firmware is not in the payload's tables.")
+    elif firmware and firmware not in TESTED:
+        out.append("This firmware is in the tables but was not tested by us.")
+    stage = next((line[12:] for line in lines if line.startswith("Last start: ")), "")
+    out.append("Last start: " + stage + (f" Reason: {value('Reason')}." if value("Reason") else ""))
+    places = re.match(r"(\d+) checked, (\d+) fit, (\d+) do not fit(.*)", value("Places"))
+    if places and places[1] == "0":
+        out.append("GT7 was not started, or it was refused before its places were compared.")
+    elif places and places[3] == "0" and not places[4]:
+        out.append(f"All {places[1]} places fit: a clean copy as far as the payload looks.")
+        if stage.startswith("saved patches applied"):
+            out.append("Everything went in: this firmware and this copy work up to there.")
+    elif places:
+        names = [line[2:].split(":")[0] for line in lines if re.match(r"- .*: \d+ of \d+ fit, not:", line)]
+        out.append(f"{places[3]} of {places[1]} places do not fit, in: {', '.join(names)}{places[4]}")
+    files = False
+    for i, line in enumerate(lines):
+        named = re.fullmatch(r"(\S+): (clean|known, can be cleaned|known, not supported|not known), (\d+) bytes, SHA-256 ([0-9a-f]{64})", line)
+        if named:
+            files = True
+            out.append(f"File {named[1]}: {named[2]}, {named[3]} bytes, {named[4]}")
+        elif line.startswith("  program: "):
+            out += ["  " + part for part in judge_program(lines[i:], program)]
+    if not files and places and places[3] != "0":
+        out.append("Ask for the report again after eboot.bin was chosen in the file cleaner.")
+    return out
+
+
+if __name__ == "__main__":
+    report = Path(sys.argv[1]).read_text(encoding="utf-8") if len(sys.argv) > 1 else sys.stdin.read()
+    print("\n".join(judge(report, Program())))

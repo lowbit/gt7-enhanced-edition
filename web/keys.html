@@ -1,0 +1,48 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Key test</title>
+<style>
+body{margin:0;background:#0b0b0d;color:#fff;font:22px/1.4 monospace;padding:24px 40px;overflow:hidden}
+#move{position:relative;height:90px;border-bottom:1px solid #333}#dot{position:absolute;left:0;top:10px;width:70px;height:70px;border-radius:50%;background:#e5162d;will-change:transform}
+#log{white-space:pre-wrap;margin-top:12px}.dim{color:#94949c}b{font-weight:400;color:#52c878}
+</style>
+</head>
+<body>
+<div>Key test. Press every button, one at a time, then hold Down and Cross for two seconds. <b id="fps"></b></div>
+<div class="dim" id="env"></div>
+<div id="move"><div id="dot"></div></div>
+<div id="pad" class="dim">No controller seen by the Gamepad API</div>
+<div id="log"></div>
+<script>
+'use strict';
+var log = document.getElementById('log'), lines = [], t0 = performance.now();
+function say(text) { lines.unshift(((performance.now() - t0) / 1000).toFixed(3) + '  ' + text); lines.length = Math.min(lines.length, 26); log.textContent = lines.join('\n'); }
+document.getElementById('env').textContent = navigator.userAgent + ' | ' + innerWidth + ' x ' + innerHeight + ' at ' + devicePixelRatio + ' | gamepad ' + (navigator.getGamepads ? 'yes' : 'no') + ' | history ' + history.length;
+history.pushState({}, '');
+['keydown', 'keyup', 'keypress'].forEach(function (n) { addEventListener(n, function (e) { say(n + '  key "' + e.key + '"  code "' + e.code + '"  number ' + e.keyCode + (e.repeat ? '  repeat' : '')); if (e.key !== 'F5' && e.key !== 'F12') e.preventDefault(); }); });
+['click', 'pointerdown', 'pointerup', 'mousedown', 'contextmenu', 'wheel'].forEach(function (n) { addEventListener(n, function (e) { say(n + '  ' + (e.pointerType || '') + '  button ' + e.button + '  at ' + Math.round(e.clientX) + ', ' + Math.round(e.clientY)); }); });
+['popstate', 'blur', 'focus', 'gamepadconnected', 'gamepaddisconnected', 'pagehide'].forEach(function (n) { addEventListener(n, function () { say(n); if (n === 'popstate') history.pushState({}, ''); }); });
+document.addEventListener('visibilitychange', function () { say('visibility ' + document.visibilityState); });
+var moved = 0, was = {}, frames = 0, worst = 0, last = 0, since = 0;
+addEventListener('pointermove', function (e) { if (performance.now() - moved > 700) say('pointermove  ' + e.pointerType); moved = performance.now(); });
+requestAnimationFrame(function frame(t) {
+    if (last) { worst = Math.max(worst, t - last); frames++; } else since = t;
+    last = t;
+    if (t - since > 1000) { document.getElementById('fps').textContent = Math.round(frames * 1000 / (t - since)) + ' frames a second, longest ' + worst.toFixed(1) + ' ms'; frames = worst = 0; since = t; }
+    document.getElementById('dot').style.transform = 'translate3d(' + (Math.sin(t / 900) * .5 + .5) * (innerWidth - 160) + 'px,0,0)';
+    var pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    for (var i = 0; i < pads.length; i++) {
+        var p = pads[i];
+        if (!p) continue;
+        document.getElementById('pad').textContent = p.id + ' | ' + p.mapping + ' | ' + p.buttons.length + ' buttons | sticks ' + p.axes.map(function (a) { return a.toFixed(2); }).join(' ');
+        p.buttons.forEach(function (b, n) { var k = i + '.' + n; if (!!was[k] !== b.pressed) say('pad ' + i + '  button ' + n + (b.pressed ? '  down' : '  up')); was[k] = b.pressed; });
+    }
+    requestAnimationFrame(frame);
+});
+</script>
+</body>
+</html>

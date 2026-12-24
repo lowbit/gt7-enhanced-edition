@@ -33,7 +33,9 @@ function crcUpdate(crc, bytes){for(const b of bytes)crc=(crc>>>8)^CRC_TABLE[(crc
 function classify(spec, size, hash) {
     if(size===spec.size && hash===spec.sha256)return {kind:'clean',label:'Already clean'};
     const recipe=spec.inputs.find(x=>x.size===size&&x.sha256===hash);
-    return recipe?{kind:'old',label:'Ready to unpatch',recipe}:{kind:'unsupported',label:'Unrecognized file — not supported'};
+    if(recipe&&recipe.supported===false)return {kind:'unsupported',known:true,label:'This patched copy is not supported'};
+    // An input without records of its own was changed in the same places as the file's first one.
+    return recipe?{kind:'old',label:'Ready to unpatch',recipe:{records:spec.inputs[0].records,...recipe}}:{kind:'unsupported',label:'Unrecognized file: not supported'};
 }
 function collect(files, manifest) {
     const paths=new Map(), names=new Map();
@@ -56,6 +58,39 @@ async function convertFile(file,spec,recipe) {
     }
     if(hash.hex()!==spec.sha256)throw Error('Output verification failed: '+spec.path);
     return {path:spec.path,size:spec.size,crc:(crc^0xffffffff)>>>0,blob:new Blob(parts)};
+}
+// The program in an eboot.bin against the checksums of the clean one: what the console loads, wherever this file keeps it.
+async function compareProgram(file, clean) {
+    const head=new DataView(await file.slice(0,0x4000).arrayBuffer()),u64=at=>head.getUint32(at,true)+head.getUint32(at+4,true)*0x100000000;
+    const parts=[];
+    try{
+        const magic=head.getUint32(0),packed=magic===0x4f153d1d||magic===0x5414f5ee?new Map():null,elf=packed?32+32*head.getUint16(0x18,true):0;
+        for(let at=32;at<elf;at+=32){const flags=head.getUint32(at,true);if(flags&0x800)packed.set(flags>>>20,{at:u64(at+8),flags})}
+        if(head.getUint32(elf)!==0x7f454c46)return {error:'not a program file'};
+        const table=elf+u64(elf+0x20),count=head.getUint16(elf+0x38,true);
+        for(let i=0;i<count;i++){
+            const at=table+56*i,size=u64(at+32);
+            if(head.getUint32(at,true)!==1||!head.getUint32(at+4,true)||!size)continue;
+            const place=packed?packed.get(i):{at:u64(at+8),flags:0};
+            if(!place||place.at+size>file.size)return {error:'a part is missing'};
+            if(place.flags&0xa)return {error:'encrypted or compressed'};
+            parts.push({address:u64(at+16),size,at:place.at});
+        }
+    }catch(error){return {error:'cut off'}}
+    if(parts.length!==clean.segments.length||parts.some((p,i)=>p.address!==clean.segments[i].address||p.size!==clean.segments[i].size))return {parts:parts.slice(0,8).map(p=>[p.address,p.size])};
+    const differ=[];let blocks=0;
+    for(let i=0;i<parts.length;i++){
+        const text=atob(clean.segments[i].crc),want=new DataView(Uint8Array.from(text,c=>c.charCodeAt(0)).buffer),{at,size}=parts[i];
+        for(let from=0;from<size;from+=CHUNK){
+            const chunk=new Uint8Array(await file.slice(at+from,at+Math.min(from+CHUNK,size)).arrayBuffer());
+            for(let b=0;b<chunk.length;b+=clean.block){
+                const crc=(crcUpdate(0xffffffff,chunk.subarray(b,b+clean.block))^0xffffffff)>>>0;
+                if(crc!==want.getUint32((from+b)/clean.block*4,true))differ.push([blocks,crc]);
+                blocks++;
+            }
+        }
+    }
+    return {blocks,differ};
 }
 function zip(entries) {
     let offset=0;const parts=[],central=[];const encoder=new TextEncoder();
@@ -83,15 +118,20 @@ async function handle(message, send) {
                 if(message.type==='add'&&!paths.has(spec.path))continue;
                 inventory.delete(spec.path);
                 let selected=null;
-                const found=paths.get(spec.path)||[];let result={kind:'missing',label:spec.required?'Required file missing':spec.unchanged?'Not supplied — no conversion needed':'Optional — not supplied'};
-                if(found.length>1)result={kind:'unsupported',label:'Duplicate path — supply one copy of each file'};
+                const found=paths.get(spec.path)||[],details={};let result={kind:'missing',label:spec.required?'Required file missing':spec.unchanged?'Not supplied: no conversion needed':'Optional: not supplied'};
+                if(found.length>1)result={kind:'unsupported',label:'Duplicate path: supply one copy of each file'};
                 else if(found.length===1){
                     send({type:'progress',text:'Checking '+spec.path});const file=found[0];
-                    if(file.size!==spec.size&&!spec.inputs.some(x=>x.size===file.size))result={kind:'unsupported',label:'Unrecognized file size — not supported'};
-                    else result=classify(spec,file.size,await hashFile(file));
+                    details.size=file.size;details.sha256=await hashFile(file);
+                    result=classify(spec,file.size,details.sha256);
+                    if(result.kind==='unsupported'&&spec.path==='eboot.bin'&&message.manifest.program){
+                        details.program=await compareProgram(file,message.manifest.program);
+                        // The same program in another wrapping: nothing to clean.
+                        if(details.program.differ&&!details.program.differ.length)result={kind:'clean',label:'Already clean, packed differently'};
+                    }
                     if(result.kind==='old')selected={file,spec,recipe:result.recipe};
                 }
-                const row={path:spec.path,present:found.length>0,kind:result.kind,label:result.label};
+                const row={path:spec.path,present:found.length>0,kind:result.kind,known:!!result.known,label:result.label,...details};
                 inventory.set(spec.path,{row,selected});send({type:'row',row});
             }
             const rows=message.manifest.files.map(spec=>inventory.get(spec.path)?.row||{kind:'missing'});
@@ -107,5 +147,5 @@ async function handle(message, send) {
         }else throw Error('Unknown conversion request');
     }finally{processing=false}
 }
-if(typeof module!=='undefined')module.exports={SHA256,hashFile,classify,collect,convertFile,zip,handle,crcUpdate};
+if(typeof module!=='undefined')module.exports={SHA256,hashFile,classify,compareProgram,collect,convertFile,zip,handle,crcUpdate};
 else self.onmessage=event=>handle(event.data,data=>self.postMessage(data)).catch(error=>self.postMessage({type:'error',text:error.message}));

@@ -1,94 +1,233 @@
-<!--# <img src="assets/icon0.png" width="64" align="absmiddle"> GT7Patcher-->
-# GT7Patcher
+# GT7 Enhanced Edition
 
-[![](https://img.shields.io/static/v1?label=Sponsor&message=%E2%9D%A4&logo=GitHub&color=fe8e86&style=for-the-badge)](https://github.com/sponsors/jimnastic89)
-[![ko-fi](https://img.shields.io/badge/ko--fi-%E2%9D%A4-fe8e86?logo=ko-fi&style=for-the-badge)](https://ko-fi.com/C7F829U518)
+Play Gran Turismo 7 offline on a jailbroken PS5, with the career you built online. One payload patches the game while it
+starts, the game files stay as they are.
 
-GT7Patcher is a payload for applying patches to the PS5 version of Gran Turismo 7 at runtime without modifying the game files. It provides a web interface for selecting patches, and can be configured to apply saved patches automatically when the payload starts.
+![GT7 asks at its start: Import or New career. Import is pressed, and the world map opens with the online career](docs/images/question.gif)
 
-Included patches as of version 0.41:
+- **Offline play** with saving, without PSN.
+- **Your online career in the offline game, with one press:** at its first offline start GT7 itself asks. Choose **Import**
+  and play on with your garage, credits and progress. No PC and no save tool needed.
+- **Automatic backups** of the offline save, and a way back to the online one.
+- **Fairer prizes:** 232 of the 272 World Circuits races pay more, none pays less. Used and legend cars cost what they
+  cost online.
+- **A page for all settings,** on the PS5 with the controller, or on a phone or PC.
 
-- Offline mode
-- Power Pack and vehicle DLC unlock
-- Language, unit, and country flag preferences
-- Quick Used and Legend Store Rotation
-- Independent front and rear wheel offset dropdowns in GT Auto
-- Edit visibility of individual race HUD items from in-game or via web UI
-- Unlock debug Settings
-- In-game credit editor
-- Silence short music jingles (race start, race finish, car purchase)
-- Sync game clock to PS5 system clock
-- File cleaner to remove old offline patches from game files
-- Save Data: move your online career into the Offline Mode save
+There is no credit editor. Two options that are off by default unlock add-ons of the PlayStation Store: one with cars, one
+with events, cars and 5,000,000 Cr. Both say so before you switch them on.
 
+## What you need
 
-Configuration is via the web interface on port `7210`, which can be access via a shortcut installed to the PS5's Media tab, or from any device on the same LAN.
+- A jailbroken PS5. Tested on firmware **13.00** with kstuff-ng 1.05. kstuff-lite 1.11 and firmware 12.00, 12.02, 12.20,
+  12.40, 12.60, 12.70, 13.20, 13.40, 13.42 and 13.60 should work, but are not tested. Does it work on yours, or not? A
+  [report](docs/help.md#report-a-problem) is welcome either way.
+- Gran Turismo 7 **`PPSA01317`, version `01.710.000`**. Do not update the game: 1.720 is not supported. Press Options on
+  the game, then **Information**: it has to say 1.710.000. The PS5 does not show the title ID there. Look at the name of
+  the package or game folder you installed: `PPSA01317` is usually in it.
+- If your copy already has an offline patch in its files, [clean it](docs/help.md#clean-older-game-files) first. The clean
+  files must be in the game itself, not in an overlay mounted over it.
 
-Patches only work on a clean version of `PPSA01317` version `01.710.000`. It has only been tested on firmware 12.40, but should work on other firmwares.
+It checks the game at every start. When a place it patches does not hold the game's own bytes, that start gets no patches at
+all, and a notification names the patch.
 
-## Run
+## Install
 
-1. Load `GT7Patcher.elf` with a PS5 ELF loader.
-2. Open the **GT7Patcher** shortcut installed in the media tab, or browse to `http://PS5_IP:7210/`.
-3. Choose the patches and display preferences; changes are saved automatically.
-4. Start the patch engine from the web interface.
-5. Optional: turn on automatic start to start the engine with the saved settings next time the payload runs.
-6. Launch GT7.
+Did you use GT7Patcher? Read [Coming from GT7Patcher](#coming-from-gt7patcher) first.
 
-The payload and patch engine must be running before GT7 launches. The saved settings and home-screen shortcut persist across reboots, but the payload must be loaded again after each console reboot. Do not run another patch engine at the same time.
+1. Get it in [PS5 Payload Manager](https://github.com/itsPLK/ps5-payload-manager). Addresses can only be typed in on a
+   phone or PC, so open `http://<PS5 address>:8084` there:
+   - **Settings**, **Payload Sources**: turn on **Multiple Payload Sources**, then open **Manage Sources**.
+   - **Add Source**, and paste this address:
 
-## Clean older game files
+     ```
+     https://github.com/lowbit/gt7-enhanced-edition/releases/latest/download/payloads.json
+     ```
+   - **Get Payloads**, **GT7 Enhanced Edition**, **Install**.
+   - **Autoload**: add it to the list **after kstuff**.
+2. Load it: tap it on the **Dashboard**, or restart the console and let the autoload do it.
+3. Wait for the notification "GT7 EE is ready".
+4. Start GT7, from the home screen or from the page. A notification says that the patches went in. A start from the page
+   on the PS5 leaves the page over the game: press Circle once to go to GT7.
 
-In **Help**, choose or drop the listed files from a supported older offline-patched PPSA01317 version 01.710.000 dump. Files can be added in several batches from different directories. Only newly added or replaced files are verified; earlier verification results are retained until cleared. The picker filters extensions; exact filenames are checked after selection. Unrelated files are ignored. The converter verifies their SHA-256 hashes and enables **Unpatch files** when it finds at least one supported older file. It warns before generating an incomplete set. Download the generated ZIP and extract its contents over the game folder while GT7 is closed. Keep the original files backed up.
+**By hand instead of step 1:** download `gt7-ee.elf` from the
+[latest release](https://github.com/lowbit/gt7-enhanced-edition/releases/latest), upload it under **Get Payloads** and add
+it to the autoload list after kstuff. Any other PS5 ELF loader works, too: load it after every restart of the console.
 
-Conversion runs locally in a browser worker. Game files are never uploaded to the payload and the original files are never overwritten. The ZIP contains only verified older files that can be reconstructed, using paths relative to the game root. The three unchanged files (`ampr_emu.index`, `fakelib/libSceAmpr.sprx`, and `fakelib/libScePlayGo.sprx`) are omitted from the converter; leave their existing copies in the installed game. Unknown or modified inputs are rejected. The four additional backport files are optional and are not generated when missing. A desktop browser is recommended for file selection and downloading the roughly 160 MB ZIP.
+**Have an online career? Load this payload before the first offline start.** In a test on a PS5, a build with the
+Offline Mode of GT7Patcher 0.41 emptied the online career on the console at the first offline start, and the PS5's own copy
+of it, too. This payload copies the online save before anything else.
 
-The file restoration manifest is in `data/cleaner.json`. It identifies supported older patched files and contains the byte-level recipes used to reconstruct clean versions. To regenerate it from private local reference files:
+The page is the **GT7 Enhanced Edition** shortcut in the Media tab, or `http://<PS5 address>:7210/` on a phone or PC. Use the
+PS5's IP address, not a name your router gave it: names are refused, so that no other website can pass itself off as this
+page. Anyone on your home network can open it. Do not make port 7210 reachable from the internet.
 
-```sh
-python3 build_cleaner.py --reference /path/to/GRAN_TURISMO_7_Clean_Backport --old /path/to/PPSA01317-app
-```
+![The page: every area is a place on a circuit](docs/images/page.gif)
 
-## Move your online career to Offline Mode
+The payload has to be loaded before GT7 starts. Settings apply at the next start of GT7. Do not run another GT7 patch
+payload or ps-patch-system at the same time.
 
-Offline Mode starts a new career, but the online game keeps a full copy of your career on the console, in each user's `sce_sdmemory` save. The **Save Data** tab moves it into the Offline Mode save, so your garage, credits and progress carry over.
+It never sends your saves, your game or anything about you. The only thing it looks up by itself is whether GitHub has a
+newer version.
 
-1. Start GT7 once with Offline Mode on and reach the world map, so the Offline Mode save exists. Close GT7.
-2. Open **Save Data**. It lists each user with GT7 saves, their Offline Mode save and the online career it found.
-3. Press **Move to Offline Mode**, then start GT7 with Offline Mode on. The game updates the old data to its current format the first time it saves.
+## Update, go back, remove
 
-![Save Data tab after a move](docs/career/3-moved.png)
+"Restart" always means a real one here: **Restart PS5** in the power menu, then the jailbreak again.
 
-Before writing anything, the tab copies the Offline Mode save to `/data/gt7p/career/backups/`. The new save is written into a mounted copy, mounted again and read back, and only then replaces the save. Every backup can be restored, downloaded or deleted from the tab. The online save is only read. It is your career as of the last time GT7 saved it on this console. Two online-only records have no place in Offline Mode and are left out: the queue of changes waiting for the server (`BATCHQUE`) and broadcast data (`BROADCAS`). Liveries and the driver file live in saves of their own, which Offline Mode uses as they are.
+- **Update:** with the source, press **Update** under **Get Payloads** when Payload Manager shows a new version. It keeps
+  its place in the autoload list. By hand, upload the new `gt7-ee.elf` over the old one. Then restart the console: until
+  then the old version runs on. Settings, saves and backups stay.
+- **From an upload to the source:** Payload Manager keeps the two apart, and the source does not update an uploaded file.
+  Install it from the source, put that one into the autoload list, and remove the uploaded `gt7-ee.elf`. Only one can run.
+- **Go back to the online save:** close GT7, open **Save Data** on the page, choose **Go back to the online save**. The
+  offline career becomes a backup. [More about it](docs/saves.md#back-to-the-online-save).
+- **Remove:** go back to the online save first, if you want it as it was. Then take `gt7-ee.elf` out of the autoload,
+  restart the console and delete the icon on the home screen. Settings and backups stay in `/data/gt7-ee/` until you
+  delete that folder. An offline career that is still there needs this payload to be played.
 
-If the online save is no longer on the console but you kept a copy of `sdimg_sce_sdmemory` from this console, add it with **Add an online save copy**. Saves from another console cannot be opened. If GT7 rewrote the start of the online save, the tab searches the rest of it for the career and says so; if the online save was written by a newer GT7 than the one installed, it warns before moving.
+## Coming from GT7Patcher
 
-How it works: `memory.dat` (online) holds records as `{ u32 size; char name[8]; body }`, and Offline Mode's `gt7save.bin` holds the same bodies as `{ u64 index; u32 flag; u32 size; u64 stamp; char name[32]; body }`. The tab keeps the Offline Mode save's order, indexes and stamps and puts in the online body of every record with the same name (`src/career.c`). `make test-career MEMORY=memory.dat OFFLINE=gt7save.bin [EXPECTED=gt7save.bin]` checks the merge on a PC against decrypted saves.
+1. Take GT7Patcher out of the autoload.
+2. **Restart the console.** Never load this payload while GT7Patcher is loaded, or was since the last restart: the PS5 can
+   crash and switch itself off.
+3. Load this payload as described above.
+
+**Your offline career stays as it is:** it is the same save, and you play on with it. Used and legend cars cost more from
+then on, see [Car dealers](#car-dealers).
+
+At its first start this payload takes over the settings, Balance values and save backups from `/data/gt7p/` into
+`/data/gt7-ee/`, and renames the shortcut. It reads the settings of GT7Patcher 0.40 and newer; set up older ones again.
+
+Not in this edition: the credit editor, Debug Settings and Debug Environment.
+
+## Features
+
+"Tested" is what was seen on a PS5 with firmware 13.00, in test builds of this edition.
+
+| Feature | Default | What it does | Tested |
+|---|---|---|---|
+| Offline Mode | On | Play without PSN, with a save of its own. Includes a fix for a crash while saving and shorter waits for failed downloads. Real prices at the [car dealers](#car-dealers), Brand Central without invitations | Yes. Not yet: buying a legend car |
+| Balance | On | Fairer World Circuits prizes, roulette tickets and custom race pay, see [below](#balance) | Partly: World Circuits prizes, shown and paid. Not yet: a custom or arcade race paid out, a ticket |
+| Save Data | | Brings your online career into the offline game, with automatic backups and a way back, see [below](#save-data) | Yes, also a save added from a PC. Not yet: **Start anyway once**, players with liveries |
+| Skip the opening movie | On | Hold Circle to skip the long opening movie. It can play again at later starts | Yes |
+| Right time in the game | On | The world map clock follows the PS5's clock | Not yet |
+| Race Display | Off | Show or hide single items while driving, in the game or on the page | Yes |
+| Car DLC | Off | Puts the cars that are add-ons of the PlayStation Store into your garage, 37 cars in a test. GT7 saves them, and turning it off again may not take them out: make a backup first, the page offers it. Leaves out Race Display, More wheel offsets and Flag, which need the same place in the game | Partly: the cars came and were saved. Not yet: turning it off again |
+| Power Pack | Off | Unlocks Sony's paid add-on: about 50 more events with qualifying and 24 hour races, 6 cars and 5,000,000 Cr. In the game it opens after Menu Book 9 | Partly: GT7 runs with it. Not yet: a career after Menu Book 9 |
+| More wheel offsets | Off | More wheel offsets in GT Auto, front and rear on their own | Partly: GT7 runs with it. Not yet: GT Auto |
+| Quick dealer rotation | Off | The used and legend car dealers change every minute. Needs Offline Mode | Yes |
+| No short jingles | Off | No short tunes at the race start, the finish and a car purchase | Partly: GT7 runs with it. Not yet: listened to |
+| Free camera in replays | Off | Photo mode's camera moves freely in replays, with adjustable speed | Yes |
+| Language, units, flag | Off | Set them apart from the console's region | Yes |
+| Screen shape | Off | Experimental, for screens that are not 16:9 | Partly: goes in, no difference on a 16:9 screen. Not yet: a wide screen |
+
+| | |
+|---|---|
+| ![High Speed Ring in GT7: GT Cup Gr.4 pays up to 68,000 Cr](docs/images/high-speed-ring.jpg)<br>World Circuits prizes in GT7 | ![The circuits of Europe on the page, with the prizes of the Nürburgring](docs/images/world-circuits.jpg)<br>Every circuit and its prizes on the page |
+| ![A used Lamborghini Murciélago for 345,300 Cr](docs/images/dealer.jpg)<br>A used car at its online price | ![Race Display on the page, with a picture of where each part is](docs/images/race-display.jpg)<br>Race Display, part by part |
+
+## Save Data
+
+The online game keeps a full copy of your career on the console, in each user's `sce_sdmemory` save. Offline Mode has a save
+of its own, and that copy can be brought into it. The online save has to be from this console; saves of another one cannot
+be opened.
+
+- **No offline career yet:** GT7 asks at its start, **Import** or **New career**. You can still import later.
+- **You already play offline:** close GT7, open **Save Data**, choose **Import online career** and hold the button. This
+  **replaces the offline career**, which is backed up first. **Undo the import** brings it back.
+- **Backups:** each time you close GT7, the offline save is backed up if it changed. The last 10 are kept, those made by
+  hand and before an import, a restore or going back stay until you delete them.
+- The online career stays in the online save. Offline play only changes two records there, driver and styles, and a copy
+  from before the first offline start is kept.
+- **Do not delete the data of GT7 in the PS5 settings:** your online career may go with it. Do not start another save tool
+  while GT7 EE works on the saves.
+
+[docs/saves.md](docs/saves.md) has the details: restoring, the way back to the online save, and what to do when a save
+cannot be loaded.
+
+## Balance
+
+- **World Circuits:** 1st place pays at least 10,000 Cr per minute of racing, 1.5 times that for hard and 2 times for
+  very hard races. No prize goes down; 232 of the 272 races pay more. The other places keep their share of the 1st prize.
+- **Roulette tickets, 1 to 6 star:** the smallest prize comes less often, credit prizes are larger, cars more likely.
+- **Custom and arcade races:** pay rate 1.5 instead of 0.6.
+
+![GT Cup Gr.4 at High Speed Ring: a prize set on the page and put back to 68,000 Cr, then the same race in GT7](docs/images/prize.gif)
+
+Balance does not touch the car dealers. [docs/balance.md](docs/balance.md) lists every change.
+
+Every value can be set to your own, or back to the game's, for each race, ticket and mode. Your values have limits, so
+that a race stays a race and not a cash machine:
+
+| Value | From | To |
+|---|---|---|
+| Custom and arcade pay rate | 0.6, the game's | 3.0 |
+| World Circuits 1st prize | the game's | 2 times Balance (2 times the game's where Balance changes nothing) |
+| Ticket credit prizes | 1 | 2 times Balance |
+| Odds of a ticket prize | 0 | 2 times Balance. The smallest credit prize takes what is left of 100% |
+
+A value beyond a limit is set to the limit. The values are stored in `/data/gt7-ee/mods.json`, and `mods.log` next to it
+says what was changed. Pay rates and tickets reach a running game within a few seconds, World Circuits prizes when you
+next open the race.
+
+## Car dealers
+
+Offline Mode brings its own list of used and legend cars, because the online one comes from the servers. Each car in it
+costs what players last paid for it online, as of 23 December 2026, and Brand Central, at the game's own prices, needs no
+invitations. [docs/dealers.md](docs/dealers.md) has examples.
+
+The list in the offline patch this is based on, also used by GT7Patcher, was cheaper. If you have it on your console, it
+is replaced when you start GT7 with Offline Mode on. The list is `/data/gt7offline/shop_catalog_1710.json`. One that you
+changed yourself is kept. Dealers empty? Delete the file, GT7 then writes the new one.
+
+Offline, GT7 does not let you sell cars, only discard them.
+
+## When something goes wrong
+
+- Close GT7 and start it again. When that does not help, restart the console.
+- **"Restart the PS5 now. Until then start no game, no app and no payload":** do just that. Nothing is lost.
+- "GT7 runs without patches": the notification and the page name the patch and the reason. A copy with an old offline
+  patch can be [cleaned](docs/help.md#clean-older-game-files).
+- "Something else handles the start of games", or port 7210 is in use: another patch payload is loaded, or was. Restart the
+  console and load only this one.
+
+[docs/help.md](docs/help.md) has the other messages, and how to [report a problem](docs/help.md#report-a-problem).
 
 ## Build
 
-Install [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk) at `/opt/ps5-payload-sdk`, then run from WSL or Linux:
-
 ```sh
-make all
+docker build -t gt7-ee-build tools/docker
+docker run --rm -v "$PWD:/src" gt7-ee-build make release     # build/gt7-ee.elf
 ```
 
-The normal development build is written to `build/gt7patcher.elf` with the
-optional live-memory inspection and instrumentation API enabled, so the same
-payload can be used while investigating the game.
+Without Docker it takes clang 22 and the PS5 payload SDK v0.42. [docs/build.md](docs/build.md) has that, the tests and the
+tools.
 
-Before packaging a release, run `make release`. This rebuilds the same
-`build/gt7patcher.elf` path without the diagnostic API, after which
-`python3 package.py` creates the release archive.
+## License and credits
 
-To create a release archive:
+GPL-3.0-only, see [LICENSE](LICENSE).
 
-```sh
-python3 package.py
-```
+GT7 Enhanced Edition grew out of [GT7Patcher](https://github.com/jimnastic89/gt7patcher) by jimnastic89. It is a modified
+version, made by lowbit from commit `f2df70a` between 23 November and 24 December 2026. Support jimnastic89 on
+[GitHub Sponsors](https://github.com/sponsors/jimnastic89) or [Ko-fi](https://ko-fi.com/C7F829U518). The offline patches
+build on work by High-Speed007 and PSVIETHOA, tested by Dr.Yenyen.
 
-## License and acknowledgements
+Moving an online career into the offline game was worked out for this project and first added to GT7Patcher. This edition
+goes its own way from there, without a credit editor: credits typed in by hand are fun for an evening and spoil the game
+after that. Instead, races and tickets pay what they are worth, so collecting cars by driving is fun again.
 
-GT7Patcher is licensed under GPL-3.0-only. See [LICENSE](LICENSE).
+- **Fixes and finds:** huntyh (the save crash, [issue 15](https://github.com/jimnastic89/gt7patcher/issues/15)), neonoxd
+  (shorter network waits, [issue 14](https://github.com/jimnastic89/gt7patcher/issues/14)), strongt1me (a second kind of
+  patched `eboot.bin` for the file cleaner, [issue 8](https://github.com/jimnastic89/gt7patcher/issues/8)), PopperTop
+  (screen shape and the free camera).
+- **Methods and tools:** illusionyy (ps-patch-system), drakmor (ShadowMountPlus), John Törnblom (elfldr), earthonion
+  (Garlic SaveMgr).
+- **Race times and difficulty:** [gtplus.app](https://gtplus.app/gt7/events) and the
+  [Gran Turismo Wiki](https://gran-turismo.fandom.com/wiki/World_Circuits).
+- **Dealer prices:** [gt7info](https://github.com/ddm999/gt7info) by ddm999.
+- **Maps, flags and font:** [Natural Earth](https://www.naturalearthdata.com/), flag-icons by Panayiotis Lipiridis,
+  Titillium Web.
 
-The GT7 patch definitions were AI-generated and released without author attribution. They build on work by High-Speed007 and PSVIETHOA, with testing credited to Dr.Yenyen. The notification helper is from `ps5-payload-dev/elfldr`; the physical-memory write method is based on `illusionyy/ps-patch-system`; and firmware offsets are derived from ShadowMountPlus by drakmor. The Save Data tab mounts save images the way Garlic SaveMgr by earthonion does. Full notices and retained upstream licenses are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and `vendor/`.
+The patch definitions were released without naming an author, and without a license of their own. Full notices and the
+licenses of the parts used are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and `vendor/`.
+
+Not affiliated with Sony Interactive Entertainment or Polyphony Digital.

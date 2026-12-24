@@ -6,9 +6,6 @@
 /* Optional live-memory inspection and instrumentation API. Release builds do
  * not include this header or compile the corresponding implementation. */
 int gt7_live_peek(uintptr_t address, void *buffer, uint32_t length);
-int gt7_live_car_pointers(uintptr_t *implementation, uintptr_t *expanded,
-                          uintptr_t *style, uint32_t *model_code,
-                          uint32_t *sequence);
 int gt7_live_snapshot(uintptr_t address, unsigned length);
 void gt7_live_snapshot_clear(void);
 int gt7_live_snapshot_diff(char *out, unsigned size, unsigned *changed_bytes,

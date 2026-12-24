@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Every push and pull request: the release payload and the tests that need no game files, in the image of
+# tools/docker. A tag (v1.0.0) also gets a draft release with gt7-ee.elf, its SHA-256 and the two files that make the
+# release a source for Payload Manager (tools/payload_manager.py). The draft is published by hand, when the SHA-256 is
+# that of the file that was tested on a PS5. All four files appear at that moment, so the source never names a file
+# that is not there.
+name: build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tag matches VERSION
+        if: github.ref_type == 'tag'
+        run: |
+          v="$(sed -n 's/^#define VERSION *"\(.*\)"/\1/p' src/main.c)"
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, but src/main.c says VERSION $v"; exit 1; }
+
+      - name: Compiler and SDK
+        run: docker build -t gt7-ee-build tools/docker
+
+      - name: Release payload
+        run: |
+          docker run --rm -v "$PWD:/src" gt7-ee-build make release
+          mkdir "$RUNNER_TEMP/release" && cp build/gt7-ee.elf "$RUNNER_TEMP/release/"
+          cd "$RUNNER_TEMP/release" && sha256sum gt7-ee.elf | tee gt7-ee.elf.sha256
+
+      - name: Source for Payload Manager
+        run: python3 tools/payload_manager.py "$RUNNER_TEMP/release/gt7-ee.elf" "$RUNNER_TEMP/release"
+
+      - name: Tests
+        run: |
+          docker run --rm -v "$PWD:/src" gt7-ee-build make test
+          node tests/test_cleaner.js
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gt7-ee
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: gt7-ee
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf 'SHA-256, built by GitHub Actions from this tag:\n\n    %s\n' "$(cat gt7-ee.elf.sha256)" > notes.md
+          gh release create "$GITHUB_REF_NAME" gt7-ee.elf gt7-ee.elf.sha256 payloads.json icons.json \
+            -R "$GITHUB_REPOSITORY" --draft --verify-tag --title "GT7 Enhanced Edition ${GITHUB_REF_NAME#v}" --notes-file notes.md
