@@ -1,0 +1,176 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
+<title>Bring your GT7 career into the offline game</title>
+<meta name="description" content="Put your online career of Gran Turismo 7 into the offline game. Choose two files and download the new save. Nothing leaves your browser.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Bring your GT7 career into the offline game">
+<meta property="og:description" content="Put your online career of Gran Turismo 7 into the offline game. Choose two files and download the new save. Nothing leaves your browser.">
+<meta property="og:url" content="https://lowbit.github.io/gt7-enhanced-edition/">
+<meta property="og:image" content="https://lowbit.github.io/gt7-enhanced-edition/preview.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script src="js/zip.js" defer></script>
+<script src="js/career.js" defer></script>
+<script src="js/saves.js" defer></script>
+<script src="js/page.js" defer></script>
+</head>
+<body data-view="start">
+<canvas id="land" aria-hidden="true"></canvas>
+
+<header class="wrap top">
+<b>GT7 Enhanced Edition</b><span class="where">Save transfer</span>
+<span class="safe"><i></i>Nothing leaves this browser</span>
+<a href="#help">Help</a>
+</header>
+
+<main>
+<div class="wrap head">
+<p id="over" hidden></p>
+<h1 id="title" tabindex="-1">Bring your online career into the offline game</h1>
+<p id="lead">Choose two files. This page makes a new offline save from them, with your online cars, credits and progress.</p>
+<p id="notice" role="status"></p>
+<noscript><p class="lead">This page needs JavaScript. It runs in your browser only.</p></noscript>
+</div>
+
+<!-- Choosing the files -->
+<section id="circuit" aria-label="The two files">
+<svg class="track" viewBox="0 0 1000 300" preserveAspectRatio="none" aria-hidden="true"><path class="bed"/><path class="road"/></svg>
+<svg class="track run" viewBox="0 0 1000 300" preserveAspectRatio="none" aria-hidden="true"><path class="done"/></svg>
+<ol>
+<li id="online">
+<svg class="bend" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path d="M50 0C50 25 12 30 12 50S50 75 50 100"/></svg>
+<div class="ic" aria-hidden="true"><svg viewBox="0 0 24 24"><g class="own"><circle cx="12" cy="12" r="8.5"/><path d="M3.500 12h17M12 3.500c3 2.500 3.500 5.500 3.500 8.500s-.5 6-3.500 8.500M12 3.500c-3 2.500-3.500 5.500-3.500 8.500s.5 6 3.500 8.500"/></g><path class="ok" d="M5.500 12.500l4.500 4.500 9-10"/><path class="no" d="M12 5v9M12 17.500v1.500"/></svg></div>
+<div class="tx">
+<h2>Online save</h2>
+<p class="what">Your old career, from the online game.</p>
+<p class="found"><b></b><span></span></p>
+<p class="file"></p>
+<button class="btn" type="button">Choose memory.dat</button>
+<input type="file" multiple tabindex="-1" aria-hidden="true" hidden>
+</div>
+</li>
+<li id="offline">
+<svg class="bend" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path d="M50 0C50 25 88 30 88 50S50 75 50 100"/></svg>
+<div class="ic" aria-hidden="true"><svg viewBox="0 0 24 24"><g class="own"><path d="M4.500 4.500h12l3 3v12h-15zM8 4.500v5h7v-5M8 19.500v-6h8v6"/></g><path class="ok" d="M5.500 12.500l4.500 4.500 9-10"/><path class="no" d="M12 5v9M12 17.500v1.500"/></svg></div>
+<div class="tx">
+<h2>Offline save</h2>
+<p class="what">The save you play with now.</p>
+<p class="found"><b></b><span></span></p>
+<p class="file"></p>
+<button class="btn" type="button">Choose gt7save.bin</button>
+<input type="file" multiple tabindex="-1" aria-hidden="true" hidden>
+</div>
+</li>
+<li id="goal">
+<div class="ic" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 21V3.500M5 4h14v9H5M9.700 4v9M14.300 4v9M5 8.500h14"/></svg></div>
+<div class="tx">
+<h2>New save</h2>
+<p class="what">Made here, ready to download. Your two files stay as they are.</p>
+</div>
+</li>
+</ol>
+</section>
+
+<!-- More than one save of a kind -->
+<section id="ask" class="wrap" aria-label="Choose one" hidden><ul></ul><button class="btn again" type="button">Choose other files</button></section>
+
+<!-- Both files are in -->
+<section id="compare" aria-label="What changes" hidden>
+<div class="dials">
+<svg class="track" viewBox="0 0 1000 300" preserveAspectRatio="none" aria-hidden="true"><path class="bed"/><path class="road"/><path class="done leg"/></svg>
+<div class="dial now"><svg viewBox="0 0 200 200" aria-hidden="true"><circle cx="100" cy="100" r="94"/><circle class="arc" cx="100" cy="100" r="94" pathLength="100"/></svg><p><span>Now</span> <b></b> <i></i></p></div>
+<div class="dial after"><svg viewBox="0 0 200 200" aria-hidden="true"><circle cx="100" cy="100" r="96"/><circle class="arc" cx="100" cy="100" r="96" pathLength="100"/></svg><p><span>After</span> <b></b> <i></i></p></div>
+</div>
+<div id="rows" role="table" aria-label="Offline career now and after"></div>
+<div class="wrap">
+<div class="acts"><button id="make" class="btn hot" type="button">Make the new save</button><button class="btn again" type="button">Choose other files</button></div>
+<p class="note">Is one save from a PS4 and the other from a PS5? The format is the same, but nobody has tried that mix in the game yet.</p>
+</div>
+</section>
+
+<!-- The new save is made -->
+<section id="done" aria-label="Download" hidden>
+<div class="finish">
+<svg class="track" viewBox="0 0 1000 300" preserveAspectRatio="none" aria-hidden="true"><path class="bed"/><path class="done"/></svg>
+<div class="dial after"><svg viewBox="0 0 200 200" aria-hidden="true"><circle cx="100" cy="100" r="96"/><circle class="arc" cx="100" cy="100" r="96" pathLength="100"/></svg><p><span>New save</span> <b></b> <i></i></p></div>
+<button id="save" class="btn hot" type="button">Download</button>
+<p class="file"></p>
+</div>
+<div class="todo">
+<div class="bar"><h2>What to do next</h2><div class="consoles" role="group" aria-label="Your console"><button type="button" data-console="ps4">PS4</button><button type="button" data-console="ps5">PS5</button></div></div>
+<p class="keep">First keep your old <code>gt7save.bin</code> in a safe place. With it you can always go back.</p>
+<div id="put-here"></div>
+<button class="btn again" type="button">Start over with other files</button>
+</div>
+</section>
+
+<section id="help" class="wrap" aria-labelledby="help-title">
+<div class="files">
+<div class="bar"><h2 id="help-title">Where the files are</h2><div class="consoles" role="group" aria-label="Your console"><button type="button" data-console="ps4">PS4</button><button type="button" data-console="ps5">PS5</button></div></div>
+
+<div data-for="ps4">
+<p class="intro">You need a PS4 with homebrew, a USB drive and <a href="https://github.com/bucanero/apollo-ps4">Apollo Save Tool</a>.</p>
+<div class="two">
+<div><h3>Get the two files</h3>
+<ol class="steps">
+<li>Close GT7. Plug in the USB drive, open Apollo and go to <b>HDD Saves</b>.</li>
+<li data-open>Open the GT7 save <code>gt7offline</code> and choose <b>Copy save game to USB</b>. Do the same with <code>sce_sdmemory</code>. Its name in the list can be a sentence like "A data record of your progress in the game".</li>
+<li>On a computer, open the folder <code>PS4/APOLLO</code> on the USB drive. Each save has its own folder there. <code>gt7save.bin</code> and <code>memory.dat</code> are inside. ZIP files from <b>Export save game to Zip</b> can be chosen here too, as they are.</li>
+<li>Copy both folders to the computer. That is your backup.</li>
+</ol></div>
+<div><h3>Put the new save back</h3>
+<ol class="steps" id="put-ps4">
+<li>Unpack the download. It holds one file, <code>gt7save.bin</code>.</li>
+<li data-open>On the USB drive, open <code>PS4/APOLLO</code> and the folder that ends in <code>gt7offline</code>. Replace <code>gt7save.bin</code> there and leave everything else as it is.</li>
+<li data-open>On the PS4, close GT7. In Apollo go to <b>USB Saves</b>, open that save and choose <b>Copy save game to HDD</b>.</li>
+<li>Start GT7.</li>
+</ol></div>
+</div>
+</div>
+
+<div data-for="ps5" hidden>
+<p class="intro">Is your online career still on this PS5? Then you do not need this page: <a href="https://github.com/lowbit/gt7-enhanced-edition">GT7 Enhanced Edition</a> brings it over by itself, under Save Data. For an older copy, use <a href="https://github.com/earthonion/garlic-savemgr">Garlic SaveMgr</a>.</p>
+<div class="two">
+<div><h3>Get the two files</h3>
+<ol class="steps">
+<li>Close GT7 and load Garlic SaveMgr. On a computer, open port 8082 of the PS5 in the browser, like <code>http://192.168.1.20:8082</code>. When GT7 Enhanced Edition is loaded, let it finish with the saves first.</li>
+<li>Under <b>Browse</b>, open the GT7 save <code>gt7offline</code> and choose <b>Download Decrypted Zip</b>. The ZIP can be chosen here as it is. Keep it as your backup.</li>
+<li>Is your old copy a file called <code>sdimg_sce_sdmemory</code>? Drop it on <b>Decrypt</b> and download the ZIP, it can be chosen here too. Do this on the PS5 the copy comes from.</li>
+</ol></div>
+<div><h3>Put the new save back</h3>
+<ol class="steps" id="put-ps5">
+<li>Unpack the download. It holds one file, <code>gt7save.bin</code>.</li>
+<li>Close GT7. In Garlic SaveMgr, go to <b>Browse</b> and open the GT7 save <code>gt7offline</code>.</li>
+<li>Drop <code>gt7save.bin</code> on the list of files, choose <b>Replace</b>, then <b>Unmount</b>.</li>
+<li>Start GT7.</li>
+</ol></div>
+</div>
+</div>
+</div>
+
+<h2 class="more">Good to know</h2>
+<details><summary>What changes in the new save?</summary><p>Cars, credits, progress, menu books and game settings come from the online save. The offline career is replaced, not mixed with it. Liveries are in a save of their own and are not touched.</p></details>
+<details><summary>Has this been tried?</summary><p>PS4 to PS4: yes, it works in the game for one player. That save was joined in the same way, before this page was there. PS5 to PS5: GT7 Enhanced Edition does the same on the console, and that works. PS4 to PS5, or back: nobody has tried it in the game.</p></details>
+<details><summary>There is no offline save yet</summary><p>Start the offline game once and play until the world map opens. Then close the game. The save <code>gt7offline</code> is there now.</p></details>
+<details><summary>The online save has no cars in it any more</summary><p>Then only an older copy helps, one from before it was emptied. Look on USB drives, on your computer and in the backups of your save tool.</p></details>
+<details><summary>Is anything uploaded?</summary><p>No. The files are read by your browser, on your device. The page forbids itself every connection, and it still works when you go offline after it has loaded.</p></details>
+</section>
+</main>
+
+<footer class="wrap">
+<p>Part of <a href="https://github.com/lowbit/gt7-enhanced-edition">GT7 Enhanced Edition</a>, free software under the GPL 3.0.</p>
+<p>Not made or approved by Sony Interactive Entertainment or Polyphony Digital.</p>
+</footer>
+<div id="drop" aria-hidden="true"><p>Drop the file here</p></div>
+</body>
+</html>
