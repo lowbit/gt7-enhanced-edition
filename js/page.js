@@ -115,7 +115,7 @@ function compare() {
         ['Credits earned', ...[now, after].map(s => value(s.career.earned, n => number(n) + ' Cr'))],
         ['Play time', ...[now, after].map(s => value(s.career.playSeconds, hours))],
         ['Driven', ...[now, after].map(s => value(s.career.drivenKm, n => number(n) + ' km'))],
-        ['File from', ...[now, after].map(s => value(s.date, when))],
+        ...now.date || after.date ? [['File from', ...[now, after].map(s => value(s.date, when))]] : [],
     ].forEach((cells, at) => {
         const row = rows.appendChild(document.createElement('div'));
         row.setAttribute('role', 'row');

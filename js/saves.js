@@ -30,7 +30,8 @@ const Saves = (() => {
         if (kind === 'closed') no('container');
         if (kind === 'empty') no('empty', {slot: 'online'});
         if (kind !== 'online' && kind !== 'offline') no(kind);
-        const save = {kind, name, size: data.length, date, data};
+        // Some save tools give their files no date; the system then shows one from before the game.
+        const save = {kind, name, size: data.length, date: date > Date.UTC(2022, 2) ? date : null, data};
         if (kind === 'offline') {
             let records;
             try { records = Career.parseOffline(data); } catch (e) { no('damaged', {slot: kind}); }
