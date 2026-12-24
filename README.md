@@ -101,24 +101,22 @@ Not in this edition: the credit editor, Debug Settings and Debug Environment.
 
 ## Features
 
-"Tested" is what was seen on a PS5 with firmware 13.00, in test builds of this edition.
-
-| Feature | Default | What it does | Tested |
-|---|---|---|---|
-| Offline Mode | On | Play without PSN, with a save of its own. Includes a fix for a crash while saving and shorter waits for failed downloads. Real prices at the [car dealers](#car-dealers), Brand Central without invitations | Yes. Not yet: buying a legend car |
-| Balance | On | Fairer World Circuits prizes, roulette tickets and custom race pay, see [below](#balance) | Partly: World Circuits prizes, shown and paid. Not yet: a custom or arcade race paid out, a ticket |
-| Save Data | | Brings your online career into the offline game, with automatic backups and a way back, see [below](#save-data) | Yes, also a save added from a PC. Not yet: **Start anyway once**, players with liveries |
-| Skip the opening movie | On | Hold Circle to skip the long opening movie. It can play again at later starts | Yes |
-| Right time in the game | On | The world map clock follows the PS5's clock | Not yet |
-| Race Display | Off | Show or hide single items while driving, in the game or on the page | Yes |
-| Car DLC | Off | Puts the cars that are add-ons of the PlayStation Store into your garage, 37 cars in a test. GT7 saves them, and turning it off again may not take them out: make a backup first, the page offers it. Leaves out Race Display, More wheel offsets and Flag, which need the same place in the game | Partly: the cars came and were saved. Not yet: turning it off again |
-| Power Pack | Off | Unlocks Sony's paid add-on: about 50 more events with qualifying and 24 hour races, 6 cars and 5,000,000 Cr. In the game it opens after Menu Book 9 | Partly: GT7 runs with it. Not yet: a career after Menu Book 9 |
-| More wheel offsets | Off | More wheel offsets in GT Auto, front and rear on their own | Partly: GT7 runs with it. Not yet: GT Auto |
-| Quick dealer rotation | Off | The used and legend car dealers change every minute. Needs Offline Mode | Yes |
-| No short jingles | Off | No short tunes at the race start, the finish and a car purchase | Partly: GT7 runs with it. Not yet: listened to |
-| Free camera in replays | Off | Photo mode's camera moves freely in replays, with adjustable speed | Yes |
-| Language, units, flag | Off | Set them apart from the console's region | Yes |
-| Screen shape | Off | Experimental, for screens that are not 16:9 | Partly: goes in, no difference on a 16:9 screen. Not yet: a wide screen |
+| Feature | Default | What it does |
+|---|---|---|
+| Offline Mode | On | Play without PSN, with a save of its own. Includes a fix for a crash while saving and shorter waits for failed downloads. Real prices at the [car dealers](#car-dealers), Brand Central without invitations |
+| Balance | On | Fairer World Circuits prizes, roulette tickets and custom race pay, see [below](#balance) |
+| Save Data | | Brings your online career into the offline game, with automatic backups and a way back, see [below](#save-data) |
+| Skip the opening movie | On | Hold Circle to skip the long opening movie. It can play again at later starts |
+| Right time in the game | On | The world map clock follows the PS5's clock |
+| Race Display | Off | Show or hide single items while driving, in the game or on the page |
+| Car DLC | Off | Puts the cars that are add-ons of the PlayStation Store into your garage, 37 cars in a test. GT7 saves them, and turning it off again may not take them out: make a backup first, the page offers it. Leaves out Race Display, More wheel offsets and Flag, which need the same place in the game |
+| Power Pack | Off | Unlocks Sony's paid add-on: about 50 more events with qualifying and 24 hour races, 6 cars and 5,000,000 Cr. In the game it opens after Menu Book 9 |
+| More wheel offsets | Off | More wheel offsets in GT Auto, front and rear on their own |
+| Quick dealer rotation | Off | The used and legend car dealers change every minute. Needs Offline Mode |
+| No short jingles | Off | No short tunes at the race start, the finish and a car purchase |
+| Free camera in replays | Off | Photo mode's camera moves freely in replays, with adjustable speed |
+| Language, units, flag | Off | Set them apart from the console's region |
+| Screen shape | Off | Experimental, for screens that are not 16:9 |
 
 | | |
 |---|---|
