@@ -21,10 +21,7 @@ import struct
 import sys
 from pathlib import Path
 
-from capstone import CS_ARCH_X86, CS_MODE_64, Cs
-from capstone.x86 import X86_OP_MEM
-import unicorn.x86_const as X86
-from unicorn import (UC_ARCH_X86, UC_HOOK_CODE, UC_HOOK_INSN_INVALID, UC_HOOK_MEM_INVALID, UC_HOOK_MEM_WRITE, UC_MODE_64,
+from unicorn import (UC_ARCH_X86, UC_HOOK_CODE, UC_HOOK_MEM_INVALID, UC_HOOK_MEM_WRITE, UC_MODE_64,
                      UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE, Uc, UcError)
 from unicorn.x86_const import (UC_X86_REG_FS_BASE, UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15,
                                UC_X86_REG_RAX, UC_X86_REG_RBP, UC_X86_REG_RBX, UC_X86_REG_RCX, UC_X86_REG_RDI,
@@ -34,6 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BUILD = Path(os.environ.get("BUILD", ROOT / "build"))
 sys.path.insert(0, str(ROOT))
 from generate import object_patch_lines  # noqa: E402
+from emulated_avx import Avx  # noqa: E402
 
 BASE, TEXT_END, IMAGE_END = 0x400000, 0x3f10000, 0x7158000
 LIB, HEAP, STACK, STACK_SIZE = 0x20000000, 0x30000000, 0x40000000, 0x40000
@@ -159,14 +157,11 @@ def build_image(path, check=True, without=None):
     return bytes(image)
 
 
-class Game:
+class Game(Avx):
     """One start of GT7: CreateInitialUserData, the login thread, and what is then written to the online save."""
-
-    clears = {}  # for step()
 
     def __init__(self, image, offline=None, online=None, mount=None, buttons=(), refuse=(), users=(), import_users=(), had=(), restore=(), make_error=None, anyway=(0, ()), sdmem_fails=0, dialog_error=0,
                  waits=400, reload_during_import=False, network=0, real_offline=False, files=None, account=b"", thread=None):
-        self.image = image
         self.offline, self.online, self.mount_errors = offline, online, list(mount or [])
         self.buttons, self.refuse, self.sdmem_fails, self.dialog_error = list(buttons), set(refuse), sdmem_fails, dialog_error
         self.waits, self.reload = waits, reload_during_import
@@ -285,8 +280,6 @@ class Game:
         self.w64(self.user + 0x18, inner)
         string(inner + 0x1cf0)
         self.w64(BASE + 0x66ea160, self.new(0x40))
-        self.md = Cs(CS_ARCH_X86, CS_MODE_64)
-        self.md.detail = True
         # CareerChoices: the users, and which of them are in each of the four lists.
         known = list(dict.fromkeys([*users, *import_users, *had, *restore]))
         lists = [sum(1 << known.index(x) for x in dict.fromkeys(l)) for l in (users, import_users, had, restore)]
@@ -295,11 +288,11 @@ class Game:
         u.hook_add(UC_HOOK_CODE, self.library, begin=LIB, end=LIB + 0xffff)
         for at in self.entries:
             u.hook_add(UC_HOOK_CODE, self.library, begin=at, end=at)
-        u.hook_add(UC_HOOK_INSN_INVALID, self.vector)
         u.hook_add(UC_HOOK_MEM_INVALID, self.fault)
         u.hook_add(UC_HOOK_MEM_WRITE, self.write, begin=BASE, end=BASE + IMAGE_END)
         self.image_writes = set()
-        self.error, self.trace, self.upper = None, [], [bytes(16)] * 16
+        self.trace = []
+        self.start_avx(u, image)
 
     # memory helpers
     def new(self, size):
@@ -334,73 +327,6 @@ class Game:
 
     def write(self, u, access, address, size, value, data):
         self.image_writes.add(address - BASE)
-
-    def vector(self, u, data):
-        """The emulator has no AVX. The game's code here moves, clears and fills with it, nothing else."""
-        at = u.reg_read(UC_X86_REG_RIP)
-        u.mem_protect(at & ~0xfff, 0x2000, UC_PROT_READ | UC_PROT_EXEC)
-        code = bytes(u.mem_read(at, 16))
-        u.mem_protect(at & ~0xfff, 0x2000, UC_PROT_EXEC)
-        i = next(self.md.disasm(code, at), None)
-        if not i or not self.avx(i):
-            self.error = f"instruction {i} at {at - BASE:#x}"
-            return False
-        u.reg_write(UC_X86_REG_RIP, at + i.size)
-        return True
-
-    def step(self, u, address, size, data):
-        """AVX on 128 bit registers runs by itself, but without clearing the upper half."""
-        if address not in self.clears:
-            i = next(self.md.disasm(self.image[address - BASE:address - BASE + 16], address), None)
-            name = i.op_str.split(",")[0] if i and i.mnemonic[0] == "v" else ""
-            self.clears[address] = int(name[3:]) if re.fullmatch(r"xmm\d+", name) else -1
-        if self.clears[address] >= 0:
-            self.upper[self.clears[address]] = bytes(16)
-
-    def avx(self, i):
-        u = self.u
-
-        def where(o):
-            at = o.mem.disp + (i.address + i.size if i.reg_name(o.mem.base) == "rip" else u.reg_read(REGS[i.reg_name(o.mem.base)]))
-            return at + (u.reg_read(REGS[i.reg_name(o.mem.index)]) * o.mem.scale if o.mem.index else 0)
-
-        def get(o):
-            if o.type == X86_OP_MEM:
-                return bytes(u.mem_read(where(o), o.size))
-            name = i.reg_name(o.reg)
-            if name[1:3] != "mm":
-                return u.reg_read(getattr(X86, "UC_X86_REG_" + name.upper())).to_bytes(o.size, "little")
-            low = u.reg_read(X86.UC_X86_REG_XMM0 + int(name[3:])).to_bytes(16, "little")
-            return (low + self.upper[int(name[3:])])[:o.size]
-
-        def put(o, value):
-            if o.type == X86_OP_MEM:
-                u.mem_write(where(o), value[:o.size])
-                return
-            name = i.reg_name(o.reg)
-            if name[1:3] != "mm":
-                u.reg_write(REGS["r" + name[1:] if name[0] == "e" else name], int.from_bytes(value[:o.size], "little"))
-                return
-            value = value.ljust(32, b"\0")  # AVX clears the rest of the register
-            u.reg_write(X86.UC_X86_REG_XMM0 + int(name[3:]), int.from_bytes(value[:16], "little"))
-            self.upper[int(name[3:])] = value[16:32]
-        o, name = i.operands, i.mnemonic
-        if name == "vzeroupper":
-            self.upper = [bytes(16)] * 16
-        elif name in ("vmovups", "vmovaps", "vmovdqu", "vmovdqa", "vmovupd", "vmovapd"):
-            put(o[0], get(o[1]))
-        elif name in ("vmovq", "vmovd", "vmovsd", "vmovss") and len(o) == 2:
-            put(o[0], get(o[1])[:4 if name[-1] in "ds" and name != "vmovsd" else 8].ljust(o[0].size, b"\0"))
-        elif name in ("vxorps", "vpxor", "vxorpd"):
-            put(o[0], bytes(x ^ y for x, y in zip(get(o[1]), get(o[2]))))
-        elif name == "vpslldq":
-            put(o[0], (bytes(o[2].imm) + get(o[1]))[:16])
-        elif name in ("vblendps", "vpblendd"):
-            x, y = get(o[1]), get(o[2])
-            put(o[0], b"".join((y if o[3].imm >> k & 1 else x)[4 * k:4 * k + 4] for k in range(len(x) // 4)))
-        else:
-            return False
-        return True
 
     def library(self, u, address, size, data):
         name = self.functions.get(address) or self.entries.get(address)
@@ -769,8 +695,6 @@ GAME = {0xad19d0: "fresh_data", 0x8304a0: "game_wait", 0x88b710: "record", 0x88b
         0x9e4000: "nothing", 0x8ef0: "nothing", 0x1f9f10: "nothing", 0x832df0: "nothing", 0x59af40: "nothing", 0x59c9f0: "nothing",
         0x9f85a0: "request", 0x245b540: "request_reset", 0x832370: "read_queue", 0x2ed47f0: "own_save", 0x2422630: "nothing", 0x2586470: "nothing",
         0x79bf60: "nothing", 0x79c960: "nothing", 0x832ca0: "time_counter"}
-REGS = {name: getattr(X86, "UC_X86_REG_" + name.upper())
-        for name in "rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15".split()}
 # What the functions above return: a bool in al, or all of rax; the rest an int.
 FLAGS = {"dialog_used", "rec_take", "rec_take2", "rec_load2"}
 WIDE = {"op_new", "strlen", "memcpy", "memset", "file_read", "time_counter", "process_time", "record", "rec_name", "rec_size", "rec_size2"}

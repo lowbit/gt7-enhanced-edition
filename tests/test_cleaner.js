@@ -37,7 +37,7 @@ function makeProgram(magic, shift = 0, flags = 0) {
 }
 async function testProgram() {
     const { crc32 } = require('zlib'), plain = makeProgram(0);
-    const clean = { block: 65536, segments: PARTS.map((p, i) => {
+    const clean = { block: 65536, original: [0, 80, 82], segments: PARTS.map((p, i) => {
         const crc = Buffer.alloc(Math.ceil(p.size / 65536) * 4), data = plain.file.subarray(plain.at[i], plain.at[i] + p.size);
         for (let b = 0; b * 65536 < p.size; b++) crc.writeUInt32LE(crc32(data.subarray(b * 65536, (b + 1) * 65536)), b * 4);
         return { address: p.address, size: p.size, crc: crc.toString('base64') };
@@ -54,7 +54,8 @@ async function testProgram() {
         assert.equal(found.differ[1][1], crc32(made.file.subarray(made.at[1], made.at[1] + 65536)));
         assert.deepEqual(await look(made.file.subarray(0, made.file.length - 100)), { error: 'a part is missing' });
     }
-    assert.deepEqual(await look(makeProgram(0x5414f5ee, 0, 2).file), { error: 'encrypted or compressed' });
+    assert.deepEqual(await look(makeProgram(0x5414f5ee, 0, 2).file), { error: 'encrypted' });
+    assert.deepEqual(await look(makeProgram(0x5414f5ee, 0, 8).file), { error: 'compressed' });
     assert.deepEqual(await look(Buffer.alloc(100000, 7)), { error: 'not a program file' });
     assert.deepEqual(await look(Buffer.alloc(3)), { error: 'cut off' });
     const other = { block: 65536, segments: [clean.segments[0], { ...clean.segments[1], size: 65536 }] };
@@ -71,6 +72,22 @@ async function testProgram() {
     assert.equal(row.sha256, sha(plain.file));
     assert.equal(row.program.differ.length, 3);
     assert.equal(sent.find(m => m.type === 'scanned').ready, false);
+
+    /* As it was sold: exactly the blocks where the clean copy is another one, or still encrypted. One block more or less is a changed file. */
+    const kind = async buffer => {
+        const said = [];
+        await handle({ type: 'scan', files: [Object.assign(new Blob([buffer]), { name: 'eboot.bin' })], manifest: { ...manifest, program: clean } }, m => said.push(m));
+        assert.equal(said.find(m => m.type === 'scanned').ready, false);
+        return said.find(m => m.type === 'row' && m.row.path === 'eboot.bin').row.kind;
+    };
+    for (const [blocks, says] of [[[0, 80, 82], 'original'], [[0, 80], 'unsupported'], [[0, 80, 81, 82], 'unsupported'], [[0, 81, 82], 'unsupported'], [[], 'clean']]) {
+        const { file, at } = makeProgram(0x5414f5ee);
+        for (const b of blocks) file[(b < 81 ? at[0] : at[1]) + b % 81 * 65536 + 5] ^= 1;
+        assert.equal(await kind(file), says, String(blocks));
+    }
+    assert.equal(await kind(makeProgram(0x5414f5ee, 0, 2).file), 'original');
+    assert.equal(await kind(makeProgram(0x5414f5ee, 0, 8).file), 'unsupported');
+    assert.deepEqual(program.original, [0x0, 0x83, 0x87, 0x88, 0x3f0, 1288 + 0x56]);
 
     assert.equal(program.segments.reduce((n, p) => n + Buffer.from(p.crc, 'base64').length / 4, 0), program.segments.reduce((n, p) => n + Math.ceil(p.size / program.block), 0));
 }

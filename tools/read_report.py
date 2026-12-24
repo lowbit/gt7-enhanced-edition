@@ -11,6 +11,8 @@ import re
 import sys
 from pathlib import Path
 
+import dealers
+
 ROOT = Path(__file__).resolve().parent.parent
 BASE = 0x400000
 # Where the clean eboot.bin of 01.710.000 keeps the parts of data/clean_blocks.json, in their order.
@@ -27,6 +29,7 @@ class Program:
 
     def __init__(self):
         clean = load("clean_blocks.json")
+        self.original = set(clean["original"])
         self.block, self.parts, self.count = clean["block"], [], 0
         assert len(FILE_PARTS) == len(clean["segments"])
         for part, offset in zip(clean["segments"], FILE_PARTS):
@@ -79,6 +82,8 @@ def judge_program(lines, program):
         return [f"The report is damaged: it says {counts[2]} blocks and lists {len(found)}."]
     if not found:
         return ["The program is the clean one, only packed or signed in another way. The payload works with it."]
+    if found == program.original:
+        return ["An original copy, from disc or store: it differs only where the clean copy was made for older firmware. The payload works with it."]
     old, ours = old_patch_blocks(program), {program.at(int(a, 16) - BASE) for a, _, _ in load("clean_sites.json")}
     out = []
     if found == old:
@@ -93,6 +98,25 @@ def judge_program(lines, program):
     out.append(f"{len(found & ours)} of the changed blocks hold places that this payload patches.")
     listed = [f"{program.address(b):#x}{'' if b in old else ' new'}{' ours' if b in ours else ''}" for b in sorted(found)]
     out.append("Blocks (address in the program): " + ", ".join(listed[:60]) + (f", {len(listed) - 60} more" if len(listed) > 60 else ""))
+    return out
+
+
+def judge_dealers(line):
+    """line: the list, how GT7 gets it at the last start, and the file as it is now."""
+    out = [f"Car dealers: {line}."]
+    if "no /data" in line:
+        out.append("GT7 cannot read or write the file: ShadowMountPlus was not loaded before GT7, is older than 1.7 beta 4, or its mount failed.")
+    file = re.search(r", (no folder|no file|file (\d+) bytes)$", line)
+    if not file:
+        return out
+    if file[1] == "no folder":
+        out.append("No /data/gt7offline: GT7 never reached /data, or it has not asked for the list yet, which it does when the career has loaded.")
+    elif file[1] == "no file":
+        out.append("The folder is there and no file in it: GT7 may not write there, the disk is full, the file was deleted, or GT7 has not asked for the list yet.")
+    elif int(file[2]) == len(dealers.unpack(dealers.read_patch(dealers.PATCH.read_text(encoding="ascii")))) and "changed by the player" not in line:
+        out.append("The file has the size of the one GT7 writes itself, so at some start GT7 had the list. If a dealer was empty then, the fault is behind the list.")
+    else:
+        out.append("The file is not the usual one: changed by the player or from elsewhere. If a dealer is empty, delete it.")
     return out
 
 
@@ -118,6 +142,8 @@ def judge(text, program):
         out.append("This firmware is in the tables but was not tested by us.")
     stage = next((line[12:] for line in lines if line.startswith("Last start: ")), "")
     out.append("Last start: " + stage + (f" Reason: {value('Reason')}." if value("Reason") else ""))
+    if value("Dealers"):
+        out += judge_dealers(value("Dealers"))
     places = re.match(r"(\d+) checked, (\d+) fit, (\d+) do not fit(.*)", value("Places"))
     if places and places[1] == "0":
         out.append("GT7 was not started, or it was refused before its places were compared.")
@@ -130,7 +156,7 @@ def judge(text, program):
         out.append(f"{places[3]} of {places[1]} places do not fit, in: {', '.join(names)}{places[4]}")
     files = False
     for i, line in enumerate(lines):
-        named = re.fullmatch(r"(\S+): (clean|known, can be cleaned|known, not supported|not known), (\d+) bytes, SHA-256 ([0-9a-f]{64})", line)
+        named = re.fullmatch(r"(\S+): (clean|original copy|known, can be cleaned|known, not supported|not known), (\d+) bytes, SHA-256 ([0-9a-f]{64})", line)
         if named:
             files = True
             out.append(f"File {named[1]}: {named[2]}, {named[3]} bytes, {named[4]}")

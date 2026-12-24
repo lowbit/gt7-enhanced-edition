@@ -47,7 +47,7 @@ static ReportFacts facts(void)
     career_start_report(career, sizeof(career));
     return (ReportFacts){.version = "1.0.0", .firmware = 0x1300, .firmware_known = 1, .stage = "patch write failed", .launches = 2,
                          .failed = "Offline Mode does not fit: the game files were changed before. Use the file cleaner on the web page",
-                         .check = &check, .config = &config, .balance = "Balance: pay rates on\n", .career = career, .root = dir};
+                         .check = &check, .config = &config, .balance = "Balance: pay rates on\n", .career = career, .dealers = "usual list, GT7 reaches /data, file 183983 bytes", .root = dir};
 }
 static void write_report(ReportFacts f)
 {
@@ -62,7 +62,7 @@ static void test_content(void)
     assert(has("Version: 1.0.0\n") && has("Firmware: 13.00\n") && has("Game: PPSA01317 01.710.000\n") && has("Reason: Offline Mode does not fit"));
     assert(has("Places: 705 checked, 695 fit, 10 do not fit\n"));
     assert(has("- Offline Mode: 690 of 700 fit, not: 0x8ce14c 0x8ce18d 0x3 0x4 0x5 0x6 0x7 0x8 ...\n") && has("- Display units: 5 of 5 fit\n"));
-    assert(has("Turned on: offline_mode ") && has(" clock_fix") && has(" career_check\n"));
+    assert(has("Turned on: offline_mode ") && has(" clock_fix") && has(" career_check\n") && has("\nDealers: usual list, GT7 reaches /data, file 183983 bytes\n"));
     ReportFacts f = facts();
     f.firmware = 0x1422;
     f.firmware_known = 0;

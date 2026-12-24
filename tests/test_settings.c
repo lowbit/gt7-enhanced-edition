@@ -164,12 +164,12 @@ static void test_second_attempt(void)
     assert(overwritten > 0); /* Quick Store Rotation over Offline Mode */
 }
 
-/* The game from the disc differs at two places, and only these bytes count there. */
-static void test_retail(void)
+/* An original copy holds other bytes at two places, and only these bytes count there. */
+static void test_original(void)
 {
     static PatchPlan plan;
     static const unsigned char code[] = {0xc1, 0xe1, 0x05}, sdk[] = {0x59, 0x13, 0x35, 0x00, 0x00, 0x13};
-    unsigned char at[8192] = {0};
+    unsigned char at[8192];
     int found = 0;
     Config c = defaults();
     assert(!build_patch_plan(&c, &plan));
@@ -178,22 +178,25 @@ static void test_retail(void)
         const PatchOperation *op = &plan.operations[i];
         if (op->type != PATCH_OPERATION_BYTES)
             continue;
-        const unsigned char *own = op->address == 0x00c34048 ? code : op->address == 0x059e4c8a ? sdk : NULL;
+        const int is_code = op->address == 0x00c34048, is_sdk = op->address == 0x059e4c8a;
+        /* Nowhere else, and not the one's bytes at the other. */
         memset(at, 0, sizeof(at));
-        assert(!patch_site_retail(&plan, i, at) && !patch_site_retail(&plan, i, op->replacement));
-        if (!own)
+        memcpy(at, is_code ? sdk : code, 3);
+        assert(!patch_site_ready(&plan, i, at) && !patch_site_stays(&plan, i, at) && !patch_site_stays(&plan, i, op->replacement));
+        if (!is_code && !is_sdk)
             continue;
-        memcpy(at, own, op->length);
-        assert(patch_site_retail(&plan, i, at) && !patch_site_ready(&plan, i, at));
+        memcpy(at, is_code ? code : sdk, op->length);
+        assert(patch_site_ready(&plan, i, at) && patch_site_stays(&plan, i, at) == is_sdk);
         for (size_t k = 0; k < op->length; k++)
-        {
-            at[k] ^= 1;
-            assert(!patch_site_retail(&plan, i, at));
-            at[k] ^= 1;
-        }
-        found++;
+            for (int bit = 0; bit < 8; bit++)
+            {
+                at[k] ^= (unsigned char)(1 << bit);
+                assert(!patch_site_ready(&plan, i, at) && !patch_site_stays(&plan, i, at));
+                at[k] ^= (unsigned char)(1 << bit);
+            }
+        found += is_code ? 1 : 10;
     }
-    assert(found == 2);
+    assert(found == 11);
 }
 
 static void test_takeover(void)
@@ -289,7 +292,7 @@ int main(void)
     test_file();
     test_plan();
     test_second_attempt();
-    test_retail();
+    test_original();
     test_takeover();
     char command[256];
     snprintf(command, sizeof(command), "rm -rf %s", base);

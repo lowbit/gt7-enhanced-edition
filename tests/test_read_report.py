@@ -45,6 +45,9 @@ assert "not in the payload's tables" in say(START.format(firmware="14.22, not in
 bad = say(START.format(firmware="13.00", stage="patch write failed", places=MISFIT))
 assert "8 of 760 places do not fit, in: Offline Mode\n" in bad and "after eboot.bin was chosen" in bad and "not tested" not in bad
 assert "only packed or signed in another way" in say(with_program(set()))
+original = with_program(program.original).replace("eboot.bin: not known", "eboot.bin: original copy")
+assert "eboot.bin: original copy" in say(original) and "An original copy" in say(original) and "unknown patch" not in say(original)
+assert "An original copy" not in say(with_program(program.original | {700})) and "An original copy" not in say(with_program(program.original - {0}))
 assert "same blocks as the known offline-patched copy" in say(with_program(old))
 assert "with more on top: 2 more" in say(with_program(old | {700, 701})) and "0x2bc0000 new" in say(with_program(old | {700, 701}))
 assert "unknown patch: 2 blocks, 1 of them" in say(with_program({min(old), 700}))
@@ -58,5 +61,16 @@ different = with_program(set()).replace("program: 1491 blocks, 0 differ from the
 assert "another version of GT7" in say(different)
 quoted = "Hi, here it is\r\n```\r\n" + "\r\n".join("> " + line for line in with_program(old).split("\n")) + "\r\n```\r\nthanks"
 assert "same blocks as the known" in say(quoted)
+report = START.format(firmware="9.60", stage="saved patches applied", places=FITS)
+# The dealers' list: how GT7 gets it, and what the file says.
+FILE_SAYS = {"no folder": "never reached /data", "no file": "may not write there", "file 183983 bytes": "the fault is behind the list", "file 183925 bytes": "not the usual one", "file 2 bytes": "not the usual one"}
+for how in ("usual list, GT7 reaches /data", "usual list, GT7 has no /data, from memory", "Offline Mode was off at the last start", "not looked at yet"):
+    for file, means in FILE_SAYS.items():
+        text = say(report + f"Dealers: {how}, {file}\n")
+        assert f"Car dealers: {how}, {file}.\n" in text and ("older than 1.7 beta 4" in text) == ("no /data" in how), text
+        assert [other for other in set(FILE_SAYS.values()) if other in text] == [means], text
+text = say(report + "Dealers: list changed by the player, GT7 reaches /data, file 183983 bytes\n")
+assert "not the usual one" in text and "behind" not in text
+assert "Car dealers" not in say(report) and "older than 1.7 beta 4" in say(report + "Dealers: usual list, GT7 has no /data, from memory")
 assert say("hello") == "This is not a report." and "newer form" in say("GT7 Enhanced Edition report 2\n")
 print("read report: ok")

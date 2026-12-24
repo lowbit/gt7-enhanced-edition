@@ -6,7 +6,12 @@
  * when rights are left behind, when another lock is taken or somebody waits
  * under the lock, and when a launch differs from an undisturbed one.
  */
+#include <netinet/in.h>
 #define sin_len sin_port /* the console's field; the port is set after it */
+/* A free port instead of the payload's, so that two copies of this test can run side by side. */
+static in_port_t own_port;
+#undef htons
+#define htons(port) own_port
 #include "../src/engine.c"
 #undef sin_len
 #include "fake_sdk.h"
@@ -46,11 +51,12 @@ int sceKernelGetAppInfo(pid_t pid, AppInfo *info)
     info->app_id = 1;
     return 0;
 }
+static const char *fake_version = "01.710.000";
 int sceShellCoreUtilGetAppLaunchedParamString(uint32_t app, const char *name, char *out, size_t size)
 {
     (void)app;
     (void)name;
-    snprintf(out, size, "01.710.000");
+    snprintf(out, size, "%s", fake_version);
     return 0;
 }
 static int kill_refused;
@@ -95,12 +101,17 @@ static void test_foreground(void)
     CHECK(!gt7_foreground_user(&user) && !user && gt7_launch_game() == -1 && !launched_for);
 }
 
-/* There are no game bytes here: every place counts as clean, or each 50th as changed. */
-static atomic_int changed_places;
+/* There are no game bytes here: every place counts as clean, or each 50th as changed.
+ * The two places where an original copy differs can be looked at for real. */
+#define ORIGINAL_CODE 0x834048u
+#define ORIGINAL_SDK 0x55e4c8au
+static atomic_int changed_places, original_places;
+int __real_patch_site_ready(const PatchPlan *plan, size_t index, const unsigned char *current);
 int __wrap_patch_site_ready(const PatchPlan *plan, size_t index, const unsigned char *current)
 {
-    (void)plan;
-    (void)current;
+    uintptr_t rva = plan->operations[index].address - LIVE_IMAGE_BASE;
+    if (atomic_load(&original_places) && (rva == ORIGINAL_CODE || rva == ORIGINAL_SDK))
+        return __real_patch_site_ready(plan, index, current);
     return !atomic_load(&changed_places) || index % 50 != 7;
 }
 
@@ -354,24 +365,59 @@ static int logged(const char *text)
     return count;
 }
 
-/* A copy of the game that was changed: nothing goes in, and every place is counted. */
-/* The game from the disc: everything goes in, and its own bytes stay at two places. */
-static void test_disc(void)
+/* An original copy, from disc or store: everything goes in, only its SDK version stays. With
+ * any other byte at one of the two places nothing goes in. */
+static void test_original(void)
 {
-    static const unsigned char code[] = {0xc1, 0xe1, 0x05}, sdk[] = {0x59, 0x13, 0x35, 0x00, 0x00, 0x13};
-    int pid = start_game();
-    unsigned char *a = fake_memory(pid, GAME_BASE + 0x834048), *b = fake_memory(pid, GAME_BASE + 0x55e4c8a);
-    unsigned char *other = fake_memory(pid, GAME_BASE + 0x834cca), was[2][9];
-    memcpy(was[0], a, 3);
-    memcpy(was[1], b, 6);
-    memcpy(a, code, 3);
-    memcpy(b, sdk, 6);
-    CHECK(apply_gt7(pid, 1) && !memcmp(a, code, 3) && !memcmp(b, sdk, 6));
-    CHECK(!memcmp(other, "\x90\x90\x90\x90\x90", 5)); /* a place of Offline Mode beside them */
-    memcpy(a, was[0], 3);
-    memcpy(b, was[1], 6);
-    puts("disc copy: ok");
+    static const unsigned char code[] = {0xc1, 0xe1, 0x05}, ours[] = {0x31, 0xc9, 0x90}, sdk[] = {0x59, 0x13, 0x35, 0x00, 0x00, 0x13};
+    static const char stays[] = "an original copy, its SDK version stays";
+    LaunchCheck check;
+    int said = logged(stays);
+    atomic_store(&original_places, 1);
+    for (size_t wrong = 0; wrong <= sizeof(code) + sizeof(sdk); wrong++) /* the last time none */
+    {
+        int pid = start_game();
+        unsigned char *a = fake_memory(pid, GAME_BASE + ORIGINAL_CODE), *b = fake_memory(pid, GAME_BASE + ORIGINAL_SDK);
+        memcpy(a, code, sizeof(code));
+        memcpy(b, sdk, sizeof(sdk));
+        if (wrong < sizeof(code))
+            a[wrong] ^= 1;
+        else if (wrong < sizeof(code) + sizeof(sdk))
+            b[wrong - sizeof(code)] ^= 1;
+        uint64_t before = image_hash();
+        int whole = wrong == sizeof(code) + sizeof(sdk);
+        CHECK(apply_gt7(pid, 1) == whole && (image_hash() == before) == !whole);
+        gt7_engine_launch_check(&check);
+        unsigned misfits = 0;
+        for (unsigned i = 0; i < check.count; i++)
+            misfits += check.features[i].wrong;
+        CHECK(misfits == !whole);
+        if (!whole)
+            continue;
+        CHECK(!memcmp(a, ours, sizeof(ours)) && !memcmp(b, sdk, sizeof(sdk)));
+        /* The rest is what every other copy gets. */
+        unsigned char was[sizeof(sdk)];
+        memcpy(was, b, sizeof(sdk));
+        memcpy(b, "\x09\x12\x40\x00\x00\x10", sizeof(sdk));
+        CHECK(image_hash() == clean_launch);
+        memcpy(b, was, sizeof(sdk));
+        /* Looked at later: its own old bytes, and nothing at the place that stays. */
+        unsigned seen = 0;
+        for (unsigned i = 0; i < places.count; i++)
+        {
+            CHECK(places.place[i].address != ORIGINAL_SDK);
+            seen += places.place[i].address == ORIGINAL_CODE && !memcmp(places.place[i].old, code, sizeof(code));
+        }
+        CHECK(seen == 1);
+        /* A second attempt in the same game. */
+        CHECK(apply_gt7(pid, 1) && !memcmp(a, ours, sizeof(ours)) && !memcmp(b, sdk, sizeof(sdk)));
+    }
+    /* Three wrong bytes in the code, then the good start twice. */
+    CHECK(logged(stays) == said + 5);
+    atomic_store(&original_places, 0);
 }
+
+/* A copy of the game that was changed: nothing goes in, and every place is counted. */
 static void test_misfit(void)
 {
     LaunchCheck check;
@@ -414,10 +460,19 @@ static void test_rights_stuck(void)
     CHECK(logged("Rights: could not be given back") == said + 1);
 }
 
-/* The dealers' list is looked at only when GT7 got Offline Mode (what is done with it: test_dealers.py). */
+static void wait_logged(const char *text, int count)
+{
+    for (int i = 0; logged(text) < count; i++)
+    {
+        CHECK(i < 1000);
+        __real_usleep(10000);
+    }
+}
+/* The dealers' list is looked at only when GT7 got Offline Mode, before and after (what is done with it: test_dealers.py). */
 static void test_dealers(void)
 {
     Config was, c;
+    char report[192];
     CHECK(!load_config(state_root, &was));
     for (int way = 0; way < 3; way++)
     {
@@ -431,9 +486,35 @@ static void test_dealers(void)
         CHECK(apply_gt7(start_game(), 1) == fits);
         atomic_store(&changed_places, 0);
         CHECK(!access(DEALERS_FILE, F_OK) == (way != 0) && !access(DEALERS_FILE ".invalid", F_OK) == !way);
+        dealers_report(report, sizeof(report));
+        CHECK(!strstr(report, "Offline Mode was off") == !way);
         unlink(DEALERS_FILE);
         unlink(DEALERS_FILE ".invalid");
     }
+    /* The watch looks after the start, and a list that does not get there is told once. */
+    c = was;
+    c.mask |= FEATURE_BIT(FEATURE_OFFLINE_MODE);
+    CHECK(!save_config(state_root, &c) && !mkdir(DEALERS_SANDBOX, 0777));
+    CHECK(!mkdir(DEALERS_SANDBOX "/PPSA01317_000", 0777) && !mkdir(DEALERS_SANDBOX "/PPSA01317_000/" DATA_DIR, 0777));
+    int before = logged("Dealers: GT7 reaches /data");
+    CHECK(apply_gt7(start_game(), 1));
+    wait_logged("Dealers: GT7 reaches /data", before + 1);
+    CHECK(!rmdir(DEALERS_SANDBOX "/PPSA01317_000/" DATA_DIR));
+    FILE *f = fopen(DEALERS_FILE, "w");
+    CHECK(f && fputs("{}", f) >= 0 && !fclose(f));
+    atomic_store(&hurry, 1);
+    CHECK(apply_gt7(start_game(), 1));
+    wait_logged("could not be given to it", 1);
+    __real_usleep(300000);
+    atomic_store(&hurry, 0);
+    CHECK(strstr(notified, "cannot reach GT7") && logged("could not be given to it") == 1);
+    CHECK(!rmdir(DEALERS_SANDBOX "/PPSA01317_000") && !rmdir(DEALERS_SANDBOX) && !unlink(DEALERS_FILE));
+    /* A start that ends early says nothing about the list of the one before. */
+    fake_version = "01.720.000";
+    CHECK(!apply_gt7(start_game(), 1));
+    fake_version = "01.710.000";
+    dealers_report(report, sizeof(report));
+    CHECK(!strncmp(report, "not looked at yet, ", 19));
     CHECK(!save_config(state_root, &was));
 }
 
@@ -893,6 +974,16 @@ static void test_balance_hook(void)
     CHECK(!atomic_load(&fake_overlaps) && !atomic_load(&fake_bad_rights));
 }
 
+static void find_port(void)
+{
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    unsigned port = 20000 + (unsigned)getpid() % 10000; /* below those the system gives to connections */
+    do
+        own_port = to.sin_port = (in_port_t)(port << 8 | port >> 8);
+    while (bind(fd, (void *)&to, sizeof(to)) && ++port < 32000);
+    CHECK(port < 32000 && !close(fd));
+}
 int main(void)
 {
     static char root[] = "/tmp/gt7ee-access-XXXXXX";
@@ -900,8 +991,10 @@ int main(void)
     fake_start();
     fake_module(0, "libSceRtc.sprx", 0x2002, RTC_BASE, 0x10000);
     fake_module(1, "eboot.bin", 0, GAME_BASE, 0x7158000);
+    find_port();
     CHECK(mkdtemp(root));
     state_root = root;
+    unlink(DATA_DIR "/startup.log"); /* of an earlier run */
     CHECK(initialize_config(root, &config) >= 0);
     test_stand_in();
     test_foreground();
@@ -912,7 +1005,7 @@ int main(void)
     test_threads(25);
     test_half_patched();
     test_misfit();
-    test_disc();
+    test_original();
     test_dealers();
     test_service();
     test_hook();

@@ -214,6 +214,7 @@ size_t report_write(const ReportFacts *f, char out[REPORT_SIZE + 1])
         add(&r, "Reason: %s\n", f->failed);
     add_places(&r, f->check);
     add(&r, "Career: %s\n", f->career);
+    add(&r, "Dealers: %s\n", f->dealers);
     add(&r, "%s", f->balance);
     add(&r, "Turned on:");
     for (unsigned i = 0; i < PATCH_COUNT; i++)

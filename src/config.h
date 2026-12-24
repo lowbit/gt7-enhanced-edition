@@ -84,12 +84,12 @@ int read_config_json(const char *json, Config *c, char *unknown, size_t unknown_
 int json_number(const char *json, const char *key, long *value);
 int build_patch_plan(const Config *c, PatchPlan *plan);
 uint64_t site_checksum(const unsigned char *bytes, size_t length);
-/* Whether the bytes at an operation's address are the clean game's, or what
- * this whole plan leaves there (from an attempt a moment earlier). */
+/* Whether the bytes at an operation's address are the clean game's, those of an
+ * original copy (disc or store), or what this whole plan leaves there (from an
+ * attempt a moment earlier). */
 int patch_site_ready(const PatchPlan *plan, size_t index, const unsigned char *current);
-/* Is this one of the two places where the game from the disc differs from the copy
- * the checksums were made from? It keeps its own bytes there. */
-int patch_site_retail(const PatchPlan *plan, size_t index, const unsigned char *current);
+/* An original copy keeps its own bytes at this place. */
+int patch_site_stays(const PatchPlan *plan, size_t index, const unsigned char *current);
 int save_config(const char *root, const Config *c);
 int load_config(const char *root, Config *c);
 /* Loads config.json, or creates it with the defaults. An unreadable file is

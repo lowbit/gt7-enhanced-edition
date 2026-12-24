@@ -22,6 +22,8 @@ sys.path.insert(0, str(ROOT / "tools"))
 from clean_sites import ELF_SHA256  # noqa: E402
 
 BLOCK = 0x10000
+# The clean copy was made to run on older firmware. An original one (disc or store) differs in exactly these blocks.
+ORIGINAL = 0x0, 0x830000, 0x870000, 0x880000, 0x3f00000, 0x55d8000
 
 
 def segments(elf):
@@ -37,11 +39,13 @@ def segments(elf):
 def main():
     elf = Path(sys.argv[1]).read_bytes()
     assert hashlib.sha256(elf).hexdigest() == ELF_SHA256, "not the clean 01.710.000 eboot"
-    out = []
+    out, original, first = [], [], 0
     for address, data in segments(elf):
         crc = b"".join(struct.pack("<I", zlib.crc32(data[at:at + BLOCK])) for at in range(0, len(data), BLOCK))
         out.append({"address": address, "size": len(data), "crc": base64.b64encode(crc).decode()})
-    (ROOT / "data/clean_blocks.json").write_bytes((json.dumps({"block": BLOCK, "segments": out}, indent=1) + "\n").encode())
+        original += [first + (block - address) // BLOCK for block in ORIGINAL if address <= block < address + len(data)]
+        first += len(crc) // 4
+    (ROOT / "data/clean_blocks.json").write_bytes((json.dumps({"block": BLOCK, "original": original, "segments": out}, indent=1) + "\n").encode())
     print(sum(-(-s["size"] // BLOCK) for s in out), "blocks")
 
 

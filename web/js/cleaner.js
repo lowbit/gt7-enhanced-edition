@@ -47,7 +47,7 @@ function cleaner(specs) {
         if (d.type === 'progress') state(d.text);
         else if (d.type === 'row') {
             if (d.row.present) D.files[d.row.path] = d.row; else delete D.files[d.row.path];
-            show(d.row.path, d.row.present ? d.row.label : '', d.row.kind === 'clean' || d.row.kind === 'old' ? 'found' : d.row.present ? 'missing' : '');
+            show(d.row.path, d.row.present ? d.row.label : '', ['clean', 'original', 'old'].includes(d.row.kind) ? 'found' : d.row.present ? 'missing' : '');
         }
         else if (d.type === 'scanned') {
             working = false;

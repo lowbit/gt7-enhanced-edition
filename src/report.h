@@ -20,6 +20,7 @@ typedef struct
     const Config *config;
     const char *balance; /* mods_report */
     const char *career;  /* career_start_report */
+    const char *dealers; /* dealers_report */
     const char *root;    /* folder of the logs */
 } ReportFacts;
 /* Returns the length of the text, at most REPORT_SIZE. */

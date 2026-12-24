@@ -9,6 +9,7 @@ Offline Mode brings its own list for the used and the legend car dealer, because
 - 14 of 226 cars cost less than in the old list, all others the same or more.
 - Brand Central has the game's own prices, and needs no invitations.
 - A `/data/gt7offline/shop_catalog_1710.json` with the old prices is replaced at the next start of GT7. One that you changed yourself is kept. Delete it to get this list.
+- GT7 can write and read that file only with ShadowMountPlus 1.7 beta 4 or newer, loaded before GT7. Without it the dealers have the same list, from memory, and a list you changed is copied to GT7's own folder at each start.
 
 | Dealer | Cars | All together, old list | All together, now |
 |---|---|---|---|

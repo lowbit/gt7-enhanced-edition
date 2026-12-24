@@ -199,10 +199,33 @@ static int plan_add(PatchPlan *plan, uintptr_t address, const unsigned char *rep
         }
     return -1; /* tools/clean_sites.py does not know this site */
 }
+/* data/clean_sites.json comes from a copy that was made to run on older firmware. The game as it was
+ * sold, on disc or from the store, holds other bytes at these places of ours, and only these count. */
+typedef struct
+{
+    uint32_t address, length;
+    unsigned char bytes[6];
+    int stays; /* nothing is written there */
+} OriginalBytes;
+static const OriginalBytes original_copy[] = {
+    /* How the game mounts its driver and livery file when it sets them up: a missing one is made.
+     * Offline Mode wants none made, and the other copy holds its bytes already. */
+    {0x00c34048, 3, {0xc1, 0xe1, 0x05}, 0},
+    /* The SDK version, 13.00. The system has read it before the patches go in. */
+    {0x059e4c8a, 6, {0x59, 0x13, 0x35, 0x00, 0x00, 0x13}, 1},
+};
+static const OriginalBytes *original_bytes(const PatchOperation *op, const unsigned char *current)
+{
+    for (size_t i = 0; i < sizeof(original_copy) / sizeof(original_copy[0]); i++)
+        if (op->address == original_copy[i].address && op->length == original_copy[i].length &&
+            !memcmp(current, original_copy[i].bytes, op->length))
+            return &original_copy[i];
+    return NULL;
+}
 int patch_site_ready(const PatchPlan *plan, size_t index, const unsigned char *current)
 {
     const PatchOperation *op = &plan->operations[index];
-    if (site_checksum(current, op->length) == op->clean)
+    if (site_checksum(current, op->length) == op->clean || original_bytes(op, current))
         return 1;
     for (size_t i = 0; i < op->length; i++)
     {
@@ -218,22 +241,10 @@ int patch_site_ready(const PatchPlan *plan, size_t index, const unsigned char *c
     }
     return 1;
 }
-/* data/clean_sites.json was made from a copy that was backported to older firmware.
- * The disc's own game differs from it at two of the places: the backport put
- * other code at the first one (Offline Mode writes the same bytes there), and the
- * second one is the SDK version. A disc copy needs neither, so it keeps its own. */
-int patch_site_retail(const PatchPlan *plan, size_t index, const unsigned char *current)
+int patch_site_stays(const PatchPlan *plan, size_t index, const unsigned char *current)
 {
-    static const struct
-    {
-        uint32_t address, length;
-        unsigned char bytes[6];
-    } retail[] = {{0x00c34048, 3, {0xc1, 0xe1, 0x05}}, {0x059e4c8a, 6, {0x59, 0x13, 0x35, 0x00, 0x00, 0x13}}};
-    const PatchOperation *op = &plan->operations[index];
-    for (size_t i = 0; i < sizeof(retail) / sizeof(retail[0]); i++)
-        if (op->address == retail[i].address && op->length == retail[i].length)
-            return !memcmp(current, retail[i].bytes, op->length);
-    return 0;
+    const OriginalBytes *original = original_bytes(&plan->operations[index], current);
+    return original && original->stays;
 }
 static unsigned char *plan_bytes(PatchPlan *plan, size_t length)
 {

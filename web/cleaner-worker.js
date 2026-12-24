@@ -73,7 +73,7 @@ async function compareProgram(file, clean) {
             if(head.getUint32(at,true)!==1||!head.getUint32(at+4,true)||!size)continue;
             const place=packed?packed.get(i):{at:u64(at+8),flags:0};
             if(!place||place.at+size>file.size)return {error:'a part is missing'};
-            if(place.flags&0xa)return {error:'encrypted or compressed'};
+            if(place.flags&0xa)return {error:place.flags&2?'encrypted':'compressed'};
             parts.push({address:u64(at+16),size,at:place.at});
         }
     }catch(error){return {error:'cut off'}}
@@ -126,8 +126,11 @@ async function handle(message, send) {
                     result=classify(spec,file.size,details.sha256);
                     if(result.kind==='unsupported'&&spec.path==='eboot.bin'&&message.manifest.program){
                         details.program=await compareProgram(file,message.manifest.program);
+                        const {differ,error}=details.program;
                         // The same program in another wrapping: nothing to clean.
-                        if(details.program.differ&&!details.program.differ.length)result={kind:'clean',label:'Already clean, packed differently'};
+                        if(differ&&!differ.length)result={kind:'clean',label:'Already clean, packed differently'};
+                        // As it was sold: other than the clean copy only where that one was made for older firmware. A changed file is not encrypted.
+                        else if(error==='encrypted'||(differ&&differ.map(d=>d[0]).join()===message.manifest.program.original.join()))result={kind:'original',label:'Original copy: nothing to clean'};
                     }
                     if(result.kind==='old')selected={file,spec,recipe:result.recipe};
                 }

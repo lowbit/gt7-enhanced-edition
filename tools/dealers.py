@@ -10,9 +10,10 @@ last one players paid online, from the day by day list of ddm999/gt7info.
     python3 tools/dealers.py --check             changes nothing, checks all of it (part of make test)
     python3 tools/dealers.py --renew <gt7info>   first takes newer prices from a clone of ddm999/gt7info
 
-GT7 writes the list to /data/gt7offline/shop_catalog_1710.json once and then reads that file. After
-a change of the list, add the checksum of the one before (printed here) to src/dealers.c, or
-players keep it. Run tools/clean_sites.py after a change, too.
+GT7 writes the list to /data/gt7offline/shop_catalog_1710.json once and then reads that file; where it
+cannot reach /data it unpacks the list in memory. After a change of the list, add the checksum of the one
+before (printed here) to the earlier ones in src/dealers.c, or players keep it, and put in the new one as
+the present one. Run tools/clean_sites.py after a change, too.
 """
 import csv
 import hashlib
@@ -27,7 +28,7 @@ PATCH, DATA, DOC = ROOT / "patches/offline_mode.S", ROOT / "data/dealers.json", 
 LIST, LIST_END = 0x59e4ce0, 0x59e7b40  # after it comes the event hook (src/event_hook.h)
 SECTION = 0x400
 # The code that unpacks and writes the list has its sizes in it: address of the number, what is added to the size.
-UNPACKED = {0x430e73f: 0, 0x430e7b0: -1, 0x430e7bc: 0, 0x430e7f6: 0, 0x430ee62: 0, 0x430eeba: 0}
+UNPACKED = {0x430e767: 1, 0x430e790: 0, 0x430e7d0: 0, 0x430ee62: 0, 0x430eeba: 0}
 PACKED = 0x430ee57
 # Everything but the prices, as it was in GT7Patcher 0.41.
 CARS_SHA256 = "aa93e8d3a8b1fb796d90cc958d4175af22df5c5eccad328b21699ddc76e8d32c"
@@ -138,7 +139,9 @@ def document(data):
         f"- {lower} of {len(data)} cars cost less than in the old list, all others the same or more.",
         "- Brand Central has the game's own prices, and needs no invitations.",
         "- A `/data/gt7offline/shop_catalog_1710.json` with the old prices is replaced at the next start of GT7. One that "
-        "you changed yourself is kept. Delete it to get this list.", "",
+        "you changed yourself is kept. Delete it to get this list.",
+        "- GT7 can write and read that file only with ShadowMountPlus 1.7 beta 4 or newer, loaded before GT7. Without it the "
+        "dealers have the same list, from memory, and a list you changed is copied to GT7's own folder at each start.", "",
         "| Dealer | Cars | All together, old list | All together, now |", "|---|---|---|---|",
         f'| Legend cars | {count("legend")} | {total("legend", "was")} | {total("legend", "price")} |',
         f'| Used cars | {count("used")} | {total("used", "was")} | {total("used", "price")} |', "",

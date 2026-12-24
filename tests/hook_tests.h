@@ -161,12 +161,12 @@ static void test_hook_lost(void)
         hook_is_in();
         launch_is_patched();
     }
-    CHECK(logged(dropped) == lines + 3);
+    SOON(logged(dropped) == lines + 3); /* the line comes after the number */
     /* The page of the pointer: GT7 would start unchanged, nothing breaks. */
     drop(SHELL_SLOT, 1);
     SOON(hook_now().repairs == 4);
     hook_is_in();
-    CHECK(logged("pointer was back at the callback") == 1);
+    SOON(logged("pointer was back at the callback") == 1);
     /* An empty page. */
     CHECK(!sdk_lock());
     memset(shell_bytes(SHELL_FRAME & ~0x3fffu), 0, 0x4000);
@@ -446,7 +446,8 @@ static void test_hook_shell(void)
     for (double start = now(); !gt7_engine_ready() || hook_now().address != 0x5000000 + SHELL_FRAME; __real_usleep(1000))
         CHECK(now() - start < 5);
     hook_is_in();
-    CHECK(hook_now().repairs == repairs + 1 && logged("ShellCore was started anew"));
+    CHECK(hook_now().repairs == repairs + 1);
+    SOON(logged("ShellCore was started anew"));
     launch_is_patched();
     /* And while stop looks. */
     shell_new(SHELL_PID + 2, 0x6000000);

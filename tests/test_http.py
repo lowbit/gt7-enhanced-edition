@@ -4,13 +4,16 @@
 The save routes are not in this build."""
 import json
 import pathlib
+import socket
 import subprocess
 import tempfile
 import time
 import urllib.error
 import urllib.request
 
-PORT = 7219
+with socket.socket() as free:  # so that two copies of this test can run side by side
+    free.bind(("127.0.0.1", 0))
+    PORT = free.getsockname()[1]
 root = pathlib.Path(__file__).resolve().parent.parent
 program = root / "build" / "gt7-ee-host"
 

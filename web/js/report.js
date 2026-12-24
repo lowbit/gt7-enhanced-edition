@@ -31,7 +31,7 @@ function programReport(p) {
     }
     return out;
 }
-const FILE_WORDS = {clean: 'clean', old: 'known, can be cleaned', unsupported: 'not known'};
+const FILE_WORDS = {clean: 'clean', original: 'original copy', old: 'known, can be cleaned', unsupported: 'not known'};
 function filesReport() {
     const out = [];
     for (const path in D.files) {

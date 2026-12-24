@@ -114,8 +114,8 @@ test-settings: build/assets.h build/balance.h build/career_hook_blob.h
 # The prices in the patch, and what becomes of the list a console already has
 test-dealers: build/assets.h build/career_hook_blob.h
 	python3 tools/dealers.py --check
-	gcc $(TEST_CFLAGS) -DDEALERS_FILE='"build/dealers/shop_catalog_1710.json"' tests/dealers_once.c src/dealers.c src/config.c \
-		-Wl,--wrap=unlink,--wrap=rename -lpthread -o build/test_dealers
+	gcc $(TEST_CFLAGS) -DDEALERS_FILE='"build/dealers/shop_catalog_1710.json"' -DDEALERS_SANDBOX='"build/dealers/sandbox"' \
+		tests/dealers_once.c src/dealers.c src/config.c -Wl,--wrap=unlink,--wrap=rename,--wrap=write,--wrap=stat -lpthread -o build/test_dealers
 	python3 tests/test_dealers.py
 test-report: build/assets.h build/log_lines.h build/career_hook_blob.h
 	gcc $(TEST_CFLAGS) tests/test_report.c src/report.c src/config.c src/career_start.c -lpthread -o build/test_report
@@ -142,7 +142,7 @@ test-kernel-access: $(TEST_BLOBS) tests/hook_tests.h
 	rm -rf build/kernel_access.objects && mkdir -p build/kernel_access.objects
 	for source in tests/test_kernel_access.c tests/fake_sdk.c src/kernel_access.c src/career_start.c src/dealers.c src/config.c src/mods.c; do \
 		object=build/kernel_access.objects/$$(basename $$source .c).o; \
-		gcc $(TEST_CFLAGS) -Wno-unused-function -Itests/ps5 -Ivendor/notify -DPS5 -DDATA_DIR='"build"' -DDEALERS_FILE='"build/shop_catalog.json"' -c $$source -o $$object || exit 1; \
+		gcc $(TEST_CFLAGS) -Wno-unused-function -Itests/ps5 -Ivendor/notify -DPS5 -DDATA_DIR='"build"' -DDEALERS_FILE='"build/shop_catalog.json"' -DDEALERS_SANDBOX='"build/sandbox"' -c $$source -o $$object || exit 1; \
 		case $$source in */kernel_access.c|*/fake_sdk.c) ;; *) $(LOCK_CALLS) $$object || exit 1;; esac; done
 	gcc $(TEST_CFLAGS) build/kernel_access.objects/*.o \
 		$(foreach f,ptrace waitpid patch_site_ready pthread_mutex_lock usleep sleep select,-Wl,--wrap=$(f)) -lpthread -o build/test_kernel_access

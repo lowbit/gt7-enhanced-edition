@@ -24,6 +24,7 @@ with events, cars and 5,000,000 Cr. Both say so before you switch them on.
 - Gran Turismo 7 **`PPSA01317`, version `01.710.000`**. Do not update the game: 1.720 is not supported. Press Options on
   the game, then **Information**: it has to say 1.710.000. The PS5 does not show the title ID there. Look at the name of
   the package or game folder you installed: `PPSA01317` is usually in it.
+- An original copy, from disc or from the PlayStation Store, works as it is.
 - If your copy already has an offline patch in its files, [clean it](docs/help.md#clean-older-game-files) first. The clean
   files must be in the game itself, not in an overlay mounted over it.
 
@@ -181,7 +182,10 @@ invitations. [docs/dealers.md](docs/dealers.md) has examples.
 
 The list in the offline patch this is based on, also used by GT7Patcher, was cheaper. If you have it on your console, it
 is replaced when you start GT7 with Offline Mode on. The list is `/data/gt7offline/shop_catalog_1710.json`. One that you
-changed yourself is kept. Dealers empty? Delete the file, GT7 then writes the new one.
+changed yourself is kept, and one that GT7 cannot read is passed over: the dealers then have the usual cars.
+
+Used car dealer empty, "Failed to get sales list"? That is version 1.0.0 without ShadowMountPlus 1.7 beta 4 or newer.
+Take 1.0.1 or newer, it does not need ShadowMountPlus.
 
 Offline, GT7 does not let you sell cars, only discard them.
 
@@ -222,7 +226,8 @@ after that. Instead, races and tickets pay what they are worth, so collecting ca
 - **Fixes and finds:** huntyh (the save crash, [issue 15](https://github.com/jimnastic89/gt7patcher/issues/15)), neonoxd
   (shorter network waits, [issue 14](https://github.com/jimnastic89/gt7patcher/issues/14)), strongt1me (a second kind of
   patched `eboot.bin` for the file cleaner, [issue 8](https://github.com/jimnastic89/gt7patcher/issues/8)), PopperTop
-  (screen shape and the free camera).
+  (screen shape and the free camera), WonderWerks and dougheater (original copies from disc and store,
+  [issue 3](https://github.com/lowbit/gt7-enhanced-edition/issues/3)).
 - **Methods and tools:** illusionyy (ps-patch-system), drakmor (ShadowMountPlus), John Törnblom (elfldr), earthonion
   (Garlic SaveMgr).
 - **Race times and difficulty:** [gtplus.app](https://gtplus.app/gt7/events) and the

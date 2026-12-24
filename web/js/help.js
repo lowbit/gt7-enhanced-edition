@@ -33,7 +33,7 @@ function stopPayload(title, text, after, body) {
 const texts = (title, sub, parts) => () => { const s = el(); s.appendChild(head(title, sub)); s.appendChild(list(parts.map(p => para(p[0], p[1])), 'wide')); return s; };
 SCREENS.guide = texts('How it works', 'From the first start to what helps when something is off.', [
     ['Start', 'Load the payload after every restart of the PS5, wait for the message that it is ready, then start GT7 from here or from the home screen. The game files are never changed.'],
-    ['The game', 'It works with PPSA01317, version 01.710.000, with clean files. If the files were changed before, nothing goes in and the message names the reason. The file cleaner makes them clean again.'],
+    ['The game', 'It works with PPSA01317, version 01.710.000: an original copy from disc or store, or one with clean files. If the files were changed before, nothing goes in and the message names the reason. The file cleaner makes them clean again.'],
     ['Your online career', 'It is in a save on this PS5. Offline play uses another save, and the career in the online save stays as it is. GT7 Enhanced Edition also keeps a copy of it from before the first offline start, so wait for the message that it is ready. Some other offline patches empty the online career at their first start: copy your saves before you use one.'],
     ['Import your online career', 'Without an offline career, GT7 asks at its start: import, or a new career. You can also choose before that in Save Data. With an offline career, close the game, open Save Data and choose Import online career. You can undo that there.'],
     ['What is imported', 'Your cars, credits, progress and settings. Two parts that only the online game uses are left out. Liveries are saves of their own and stay as they are. The import only reads the online save. Playing offline writes your driver and styles into it, so a copy from before is kept.'],
@@ -47,7 +47,7 @@ SCREENS.about = texts('Credits and licence', 'GT7 Enhanced Edition is free softw
     ['GT7Patcher', 'jimnastic89. This project is built on it.'],
     ['Offline patches', 'High-Speed007 and PSVIETHOA, tested by Dr.Yenyen.'],
     ['Online to offline import', 'Found by this project and also given to GT7Patcher. The direction here is another one: collecting cars by driving, not by adding credits, which spoils the game in the long run.'],
-    ['Fixes', 'huntyh, neonoxd, strongt1me and PopperTop.'],
+    ['Fixes', 'huntyh, neonoxd, strongt1me, PopperTop, WonderWerks and dougheater.'],
     ['Methods and tools', 'illusionyy (ps-patch-system), drakmor (ShadowMountPlus), John Törnblom (elfldr), earthonion (Garlic SaveMgr).'],
     ['Race times and difficulty', 'gtplus.app and the Gran Turismo Wiki on Fandom.'],
     ['Dealer prices', 'The day by day list of gt7info by ddm999.'],

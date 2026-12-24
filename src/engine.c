@@ -3135,6 +3135,15 @@ static void hook_tell(void)
         notify("GT7 EE: The launch hook is in now.");
 }
 static void places_check(void);
+static void dealers_tell(void)
+{
+    int lost;
+    const char *done = dealers_look(&lost);
+    if (done)
+        engine_log(done);
+    if (lost)
+        notify("GT7 EE: The car list you changed cannot reach GT7, so the dealers have the usual one. Load ShadowMountPlus 1.7 beta 4 or newer before GT7.");
+}
 static void *hook_watch(void *unused)
 {
     for (unsigned n = 1; !atomic_load(&ending); n++)
@@ -3146,6 +3155,7 @@ static void *hook_watch(void *unused)
             (void)hook_step();
         pthread_mutex_unlock(&hook_lock);
         hook_tell();
+        dealers_tell();
         if (n % 300 == 0)
             places_check();
     }
@@ -3352,19 +3362,17 @@ static int apply_locked(pid_t pid, const Module *game, const PatchPlan *plan, ui
         count++;
         if (op->type != PATCH_OPERATION_BYTES)
             continue;
-        if (patch_site_retail(plan, i, records[count - 1].original))
-        {
-            count_place(check, op->name, op->address - LIVE_IMAGE_BASE, 1);
-            free(records[--count].original);
-            records[count].original = NULL;
-            engine_log("Disc copy: a place of the game that only a backport changes stays as it is");
-            continue;
-        }
         int ready = patch_site_ready(plan, i, records[count - 1].original);
         count_place(check, op->name, op->address - LIVE_IMAGE_BASE, ready);
         if (!ready && fits)
             patch_failed(failed, failed_size, op->name, changed, address);
         fits &= ready;
+        if (patch_site_stays(plan, i, records[count - 1].original))
+        {
+            free(records[--count].original);
+            records[count].original = NULL;
+            engine_log("GT7: an original copy, its SDK version stays");
+        }
     }
     if (!fits)
         goto done;
@@ -3460,6 +3468,7 @@ static int apply_gt7(pid_t pid, int final_attempt)
     Module game;
     LaunchCheck check = {0};
     set_launch_check(&check);
+    dealers_forget();
     if (sceKernelGetAppInfo(pid, &app) || strcmp(app.title_id, "PPSA01317"))
     {
         atomic_store(&launch_stage, LAUNCH_NOT_GT7);
@@ -3515,12 +3524,9 @@ static int apply_gt7(pid_t pid, int final_attempt)
     if (!failed && plan->skipped)
         strcpy(failure, "Race Display, More wheel offsets and Flag are left out while Car DLC is on");
     int skipped = !failed && plan->skipped;
-    if (!failed && config.mask & FEATURE_BIT(FEATURE_OFFLINE_MODE))
-    {
-        const char *done = dealers_prepare();
-        if (done)
-            engine_log(done);
-    }
+    const char *dealers = dealers_prepare(!failed && config.mask & FEATURE_BIT(FEATURE_OFFLINE_MODE));
+    if (dealers)
+        engine_log(dealers);
     set_launch_failure(failure);
     atomic_store(&race_lost, 0);
     if (!failed && (plan->live_bridge || plan->wheel_runtime) && live_install(pid, game.mapbase))

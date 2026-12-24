@@ -28,6 +28,7 @@
 #include <ps5/kernel.h>
 #include <stdatomic.h>
 #include "career_jobs.h"
+#include "dealers.h"
 #include "engine.h"
 #include "form.h"
 #include "notify.h"
@@ -44,7 +45,7 @@ typedef struct
 } AppInfo;
 extern int sceKernelGetAppInfo(pid_t, AppInfo *);
 #endif
-#define VERSION "1.0.0"
+#define VERSION "1.0.1"
 #ifndef PORT
 #define PORT 7210
 #endif
@@ -1186,16 +1187,17 @@ static void start_check_reply(int fd)
 static void report_reply(int fd)
 {
     static char text[REPORT_SIZE + 1];
-    char balance[600] = "", career[160];
+    char balance[600] = "", career[160], dealers[192] = "not looked at yet";
     LaunchCheck check = {0};
     const char *stage = "";
     char failed[PATCH_FAILURE_SIZE] = "";
     unsigned launches = 0;
-    ReportFacts facts = {.version = VERSION, .check = &check, .config = &config, .balance = balance, .career = career, .failed = failed, .root = root};
+    ReportFacts facts = {.version = VERSION, .check = &check, .config = &config, .balance = balance, .career = career, .dealers = dealers, .failed = failed, .root = root};
     mods_report(balance, sizeof(balance));
     career_start_report(career, sizeof(career));
 #ifdef PS5
     gt7_engine_launch_check(&check);
+    dealers_report(dealers, sizeof(dealers));
     int game = process_of_gt7();
     gt7_engine_launch_status(game, &launches, NULL, &stage, failed);
     facts.firmware = kernel_get_fw_version() >> 16;
