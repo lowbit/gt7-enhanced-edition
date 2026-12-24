@@ -118,10 +118,16 @@ Not in this edition: the credit editor, Debug Settings and Debug Environment.
 | Language, units, flag | Off | Set them apart from the console's region |
 | Screen shape | Off | Experimental, for screens that are not 16:9 |
 
-| | |
-|---|---|
-| ![High Speed Ring in GT7: GT Cup Gr.4 pays up to 68,000 Cr](docs/images/high-speed-ring.jpg)<br>World Circuits prizes in GT7 | ![The circuits of Europe on the page, with the prizes of the Nürburgring](docs/images/world-circuits.jpg)<br>Every circuit and its prizes on the page |
-| ![A used Lamborghini Murciélago for 345,300 Cr](docs/images/dealer.jpg)<br>A used car at its online price | ![Race Display on the page, with a picture of where each part is](docs/images/race-display.jpg)<br>Race Display, part by part |
+<table>
+  <tr>
+    <td><img src="docs/images/high-speed-ring.jpg" alt="High Speed Ring in GT7: GT Cup Gr.4 pays up to 68,000 Cr"><br>World Circuits prizes in GT7</td>
+    <td><img src="docs/images/world-circuits.jpg" alt="The circuits of Europe on the page, with the prizes of the Nürburgring"><br>Every circuit and its prizes on the page</td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/dealer.jpg" alt="A used Lamborghini Murciélago for 345,300 Cr"><br>A used car at its online price</td>
+    <td><img src="docs/images/race-display.jpg" alt="Race Display on the page, with a picture of where each part is"><br>Race Display, part by part</td>
+  </tr>
+</table>
 
 ## Save Data
 
