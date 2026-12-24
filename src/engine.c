@@ -3352,6 +3352,14 @@ static int apply_locked(pid_t pid, const Module *game, const PatchPlan *plan, ui
         count++;
         if (op->type != PATCH_OPERATION_BYTES)
             continue;
+        if (patch_site_retail(plan, i, records[count - 1].original))
+        {
+            count_place(check, op->name, op->address - LIVE_IMAGE_BASE, 1);
+            free(records[--count].original);
+            records[count].original = NULL;
+            engine_log("Disc copy: a place of the game that only a backport changes stays as it is");
+            continue;
+        }
         int ready = patch_site_ready(plan, i, records[count - 1].original);
         count_place(check, op->name, op->address - LIVE_IMAGE_BASE, ready);
         if (!ready && fits)

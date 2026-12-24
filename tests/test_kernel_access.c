@@ -355,6 +355,23 @@ static int logged(const char *text)
 }
 
 /* A copy of the game that was changed: nothing goes in, and every place is counted. */
+/* The game from the disc: everything goes in, and its own bytes stay at two places. */
+static void test_disc(void)
+{
+    static const unsigned char code[] = {0xc1, 0xe1, 0x05}, sdk[] = {0x59, 0x13, 0x35, 0x00, 0x00, 0x13};
+    int pid = start_game();
+    unsigned char *a = fake_memory(pid, GAME_BASE + 0x834048), *b = fake_memory(pid, GAME_BASE + 0x55e4c8a);
+    unsigned char *other = fake_memory(pid, GAME_BASE + 0x834cca), was[2][9];
+    memcpy(was[0], a, 3);
+    memcpy(was[1], b, 6);
+    memcpy(a, code, 3);
+    memcpy(b, sdk, 6);
+    CHECK(apply_gt7(pid, 1) && !memcmp(a, code, 3) && !memcmp(b, sdk, 6));
+    CHECK(!memcmp(other, "\x90\x90\x90\x90\x90", 5)); /* a place of Offline Mode beside them */
+    memcpy(a, was[0], 3);
+    memcpy(b, was[1], 6);
+    puts("disc copy: ok");
+}
 static void test_misfit(void)
 {
     LaunchCheck check;
@@ -895,6 +912,7 @@ int main(void)
     test_threads(25);
     test_half_patched();
     test_misfit();
+    test_disc();
     test_dealers();
     test_service();
     test_hook();

@@ -218,6 +218,23 @@ int patch_site_ready(const PatchPlan *plan, size_t index, const unsigned char *c
     }
     return 1;
 }
+/* data/clean_sites.json was made from a copy that was backported to older firmware.
+ * The disc's own game differs from it at two of the places: the backport put
+ * other code at the first one (Offline Mode writes the same bytes there), and the
+ * second one is the SDK version. A disc copy needs neither, so it keeps its own. */
+int patch_site_retail(const PatchPlan *plan, size_t index, const unsigned char *current)
+{
+    static const struct
+    {
+        uint32_t address, length;
+        unsigned char bytes[6];
+    } retail[] = {{0x00c34048, 3, {0xc1, 0xe1, 0x05}}, {0x059e4c8a, 6, {0x59, 0x13, 0x35, 0x00, 0x00, 0x13}}};
+    const PatchOperation *op = &plan->operations[index];
+    for (size_t i = 0; i < sizeof(retail) / sizeof(retail[0]); i++)
+        if (op->address == retail[i].address && op->length == retail[i].length)
+            return !memcmp(current, retail[i].bytes, op->length);
+    return 0;
+}
 static unsigned char *plan_bytes(PatchPlan *plan, size_t length)
 {
     unsigned char *result;
