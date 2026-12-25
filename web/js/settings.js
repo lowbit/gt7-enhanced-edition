@@ -7,7 +7,8 @@ const SHAPES = ['16:10', '21:9 wide', '32:9 very wide', '3:2', '4:3', '5:4', '2:
 const REGIONS = [[0, 'My own'], [1, 'Australia'], [2, 'Europe'], [3, 'United States'], [4, 'Japan'], [5, 'United Kingdom']];
 const REGION_UNITS = {1: [2, 0, 0, 2, 2, 1], 2: [2, 0, 0, 1, 2, 1], 3: [1, 1, 1, 1, 1, 2], 4: [0, 0, 0, 0, 0, 1], 5: [2, 1, 0, 1, 2, 1]};
 const REGION_KEYS = ['language', 'speed', 'mass', 'power', 'torque', 'temperature'];
-const configSig = () => JSON.stringify([D.status.config, running()]);
+// The payload lists the options in its own order: that alone is no change.
+const configSig = () => { const c = D.status.config; return JSON.stringify([Object.assign({}, c, {patches: c.patches.slice().sort()}), running()]); };
 const nextStart = () => running() ? 'GT7 is running: changes take effect after you close it and start it again.' : 'Changes take effect the next time GT7 starts.';
 const byName = l => l.map((n, i) => [i, n]).sort((a, b) => a[1] < b[1] ? -1 : 1);
 
@@ -116,6 +117,7 @@ const EXTRAS = [
     {id: 'free_photo_camera', name: 'Free camera in replays', sub: 'In photo mode of a replay the camera can go anywhere, not only close to the track'},
     {id: 'music_jingle_filter', name: 'No short jingles', sub: 'Mutes the short tunes at the race start, at the finish and when you buy a car. All other music stays'},
     {id: 'wheel_offset_custom', name: 'More wheel offsets', sub: 'GT Auto lets you move the wheels further in or out, front and rear on their own'},
+    {id: 'downshift_any_speed', name: 'Downshift at any speed', sub: 'With manual gears. The car rolls without engine braking until it is slow enough for that gear'},
     {id: 'quick_store_rotation', name: 'Quick dealer rotation', sub: 'Used Cars and Legend Cars offer other cars every minute, so the one you want comes sooner. Needs Offline Mode'},
     {id: DLC, name: 'Car DLC', sub: 'Puts the cars that are add-ons of the PlayStation Store into your garage. GT7 saves them there'},
     {id: 'unlock_power_pack', name: 'Power Pack', sub: "Sony's paid add-on: about 50 more events with qualifying and 24 hour races, 6 cars and 5,000,000 Cr. In the game it opens after Menu Book 9"},

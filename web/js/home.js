@@ -50,9 +50,11 @@ const INTRO = {
     start() {
         const s = D.status;
         if (hookProblem() && (!running() || hookStuck())) return [running() ? 'GT7 is running' : 'Not ready', hookProblem()];
+        if (cleans()) return cleanStep().slice(0, 2);
         if (running() && starting()) return ['GT7 is starting', 'One moment.'];
         if (running() && unreportedAt) return unreported().slice(2);
-        if (launchProblem()) return [s.launch.stage === HALF_IN ? running() ? 'Close GT7' : 'GT7 had to be closed' : nothingIn() ? 'GT7 started without your settings' : 'Not everything went in', launchProblem()];
+        if (cleaned() && !running()) return ['Start GT7 again', 'The clean files are in.'];
+        if (launchProblem()) return [startAgain() || s.launch.stage === CHANGED ? running() ? 'Close GT7' : 'GT7 had to be closed' : nothingIn() ? 'GT7 started without your settings' : 'Not everything went in', launchProblem()];
         if (careerProblem()) return ['Your career was not loaded', lastStart()];
         if (running() && s.launch.stage === ALL_OFF) return ['GT7 is running unchanged', 'Everything is turned off here.'];
         if (running()) return ['GT7 is running', leftOut() ? s.launch.failed + '.' : 'Have a good drive.'];
@@ -169,15 +171,18 @@ function overTheGame(title, text) {
     queued = null; // a press from before was not meant for this
     hints();
 }
+// Three things look the same from outside, so the player goes through them in this order.
+const MISFIT_WHY = '<br>1. Was another GT7 payload loaded since the PS5 was started? Restart the PS5 and load only this one.<br>2. Were the files changed for offline play? <b>Clean the files</b> makes them clean again.<br>3. Neither? Then this copy is new here: send the report.';
+const AS_BEFORE = '<br>To play it as before: copy your saves, take GT7 EE out of the autoload and restart the PS5.';
 function startGame(sure) {
     if (D.lost || jobRuns() || D.starting) {
         refuse(D.lost ? 'There is no connection to GT7 Enhanced Edition.' : jobRuns() ? 'The saves are being worked on. GT7 can start when that is done.' : 'GT7 is starting already.');
         return;
     }
     if (misfit() && sure !== true) {
-        const other = D.status.launch.stage === 'unsupported game version';
-        dialog('This copy of GT7 does not fit', esc(launchProblem()) + (running() ? ' GT7 is running unchanged.' : ' Until the files are clean, GT7 starts unchanged.'), [
-            ['Report', () => closeDialog(openReport), 'main'], !other && ['File cleaner', () => closeDialog(() => openScreen('cleaner'))],
+        const other = otherVersion(), folder = !other && inFolder(launchProblem());
+        dialog('This copy of GT7 does not fit', esc(launchProblem()) + (folder ? ' Take that file out of the folder or put the clean eboot.bin there, then start GT7 again.' + AS_BEFORE : other ? running() ? ' GT7 is running unchanged.' : ' GT7 starts unchanged.' : MISFIT_WHY + AS_BEFORE), [
+            !other && !folder && ['Clean the files', () => closeDialog(() => { openScreen('cleaner'); if (cleansHere()) cleanHere(); }), 'main'], ['Report', () => closeDialog(openReport), other || folder ? 'main' : ''],
             !running() && ['Start GT7', () => closeDialog(() => startGame(true))], ['Close', closeDialog]].filter(Boolean));
         return;
     }

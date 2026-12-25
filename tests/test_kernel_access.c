@@ -17,6 +17,9 @@ static in_port_t own_port;
 #include "fake_sdk.h"
 #include "../src/event_hook.h"
 #include "../src/mods.h"
+#include "made_program.h"
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <stdarg.h>
 
 #define CHECK(c)                                                        \
@@ -42,16 +45,16 @@ void notify(const char *format, ...)
     if (strstr(notified, "launch hook") || strstr(notified, "start no game") || strstr(notified, "Something else"))
         atomic_fetch_add(&hook_notices, 1);
 }
+static const char *fake_title = "PPSA01317", *fake_version = "01.710.000", *launched_title;
 int sceKernelGetAppInfo(pid_t pid, AppInfo *info)
 {
     memset(info, 0, sizeof(*info));
     if (!pid || pid != atomic_load(&fake_game_pid))
         return -1;
-    strcpy(info->title_id, "PPSA01317");
+    strcpy(info->title_id, fake_title);
     info->app_id = 1;
     return 0;
 }
-static const char *fake_version = "01.710.000";
 int sceShellCoreUtilGetAppLaunchedParamString(uint32_t app, const char *name, char *out, size_t size)
 {
     (void)app;
@@ -59,22 +62,32 @@ int sceShellCoreUtilGetAppLaunchedParamString(uint32_t app, const char *name, ch
     snprintf(out, size, "%s", fake_version);
     return 0;
 }
-static int kill_refused;
+/* So many of the next orders are refused, or taken without anything happening. */
+static atomic_int kill_refused, kill_ignored, kills;
 int sceSystemServiceKillApp(int app, int how, int reason, int core)
 {
     (void)app;
     (void)how;
     (void)reason;
     (void)core;
-    if (kill_refused)
+    atomic_fetch_add(&kills, 1);
+    if (atomic_load(&kill_refused))
+    {
+        atomic_fetch_sub(&kill_refused, 1);
         return -1;
+    }
+    if (atomic_load(&kill_ignored))
+    {
+        atomic_fetch_sub(&kill_ignored, 1);
+        return 0;
+    }
     atomic_store(&fake_game_pid, 0);
     return 0;
 }
 static uint32_t launched_for;
 int sceSystemServiceLaunchApp(const char *id, const char **argv, Gt7LaunchContext *context)
 {
-    (void)id;
+    launched_title = id;
     (void)argv;
     launched_for = context ? context->user_id : 0;
     return -1;
@@ -101,18 +114,37 @@ static void test_foreground(void)
     CHECK(!gt7_foreground_user(&user) && !user && gt7_launch_game() == -1 && !launched_for);
 }
 
-/* There are no game bytes here: every place counts as clean, or each 50th as changed.
- * The two places where an original copy differs can be looked at for real. */
+/* There are no game bytes here: every place counts as clean, or each 50th as changed. */
 #define ORIGINAL_CODE 0x834048u
-#define ORIGINAL_SDK 0x55e4c8au
-static atomic_int changed_places, original_places;
+enum
+{
+    CHANGED_ALL = 1,
+    CHANGED_OFFLINE, /* only Offline Mode's, as with an old patch */
+    CHANGED_OTHERS,
+    CHANGED_FIRST, /* at the first look only: the game was not quite loaded */
+    AS_ORIGINAL    /* the two places where an original copy differs are looked at for real */
+};
+static atomic_int changed_places, looks, patched_place = -1; /* AS_ORIGINAL: this one holds our patch already */
 int __real_patch_site_ready(const PatchPlan *plan, size_t index, const unsigned char *current);
+int __real_patch_site_clean(const PatchPlan *plan, size_t index, const unsigned char *current);
 int __wrap_patch_site_ready(const PatchPlan *plan, size_t index, const unsigned char *current)
 {
+    int kind = atomic_load(&changed_places), offline = !strncmp(plan->operations[index].name, "Offline Mode", 12);
     uintptr_t rva = plan->operations[index].address - LIVE_IMAGE_BASE;
-    if (atomic_load(&original_places) && (rva == ORIGINAL_CODE || rva == ORIGINAL_SDK))
+    if (!index)
+        atomic_fetch_add(&looks, 1);
+    if (kind == AS_ORIGINAL && (rva == ORIGINAL_CODE || rva == ORIGINAL_SDK_RVA))
         return __real_patch_site_ready(plan, index, current);
-    return !atomic_load(&changed_places) || index % 50 != 7;
+    if (!kind || kind == AS_ORIGINAL || (kind == CHANGED_OFFLINE && !offline) || (kind == CHANGED_OTHERS && offline) || (kind == CHANGED_FIRST && atomic_load(&looks) > 1))
+        return 1;
+    return kind == CHANGED_OTHERS ? 0 : index % 50 != 7;
+}
+int __wrap_patch_site_clean(const PatchPlan *plan, size_t index, const unsigned char *current)
+{
+    uintptr_t rva = plan->operations[index].address - LIVE_IMAGE_BASE;
+    if (atomic_load(&changed_places) != AS_ORIGINAL || rva == ORIGINAL_CODE || rva == ORIGINAL_SDK_RVA)
+        return __real_patch_site_clean(plan, index, current);
+    return (int)index != atomic_load(&patched_place);
 }
 
 /* The rules of kernel_access.h. */
@@ -345,14 +377,21 @@ static void test_half_patched(void)
     CHECK(!atomic_load(&fake_game_pid) && !half_patched && strstr(notified, "GT7 was closed"));
     /* Closing is refused: say what to do. */
     pid = start_game();
-    kill_refused = 1;
+    atomic_store(&kill_refused, 1000);
     half_patched = pid;
     close_half_patched();
-    kill_refused = 0;
+    atomic_store(&kill_refused, 0);
     CHECK(strstr(notified, "Do not play") && strstr(launch_failure, "Close GT7"));
     CHECK(apply_gt7(start_game(), 0) == 1 && image_hash() == clean_launch && !launch_failure[0]);
 }
 
+static int stage_text(const char *text)
+{
+    const char *stage;
+    char failure[PATCH_FAILURE_SIZE];
+    gt7_engine_launch_status(0, NULL, NULL, &stage, failure);
+    return !strcmp(stage, text);
+}
 static int logged(const char *text)
 {
     char line[200];
@@ -365,63 +404,149 @@ static int logged(const char *text)
     return count;
 }
 
+static const unsigned char original_code[] = {0xc1, 0xe1, 0x05}, our_code[] = {0x31, 0xc9, 0x90},
+                           original_sdk[] = {0x59, 0x13, 0x35, 0x00, 0x00, 0x13}, newer_sdk[] = {0x70, 0x13, 0x36, 0x00, 0x20, 0x13};
+/* What is at the two places where an original copy differs. */
+static void set_places(int pid, const unsigned char *code, const unsigned char *sdk)
+{
+    memcpy(fake_memory(pid, GAME_BASE + ORIGINAL_CODE), code, sizeof(original_code));
+    memcpy(fake_memory(pid, GAME_BASE + ORIGINAL_SDK_RVA), sdk, SDK_BYTES);
+}
+static int start_original(const unsigned char *code, const unsigned char *sdk)
+{
+    int pid = start_game();
+    set_places(pid, code, sdk);
+    return pid;
+}
+/* One look at the start: everything goes in but the SDK version, or nothing, and GT7 is to be closed. */
+static void original_goes(int pid, int whole)
+{
+    LaunchCheck check;
+    unsigned char *sdk = fake_memory(pid, GAME_BASE + ORIGINAL_SDK_RVA), was[SDK_BYTES];
+    unsigned misfits = 0, patched = 0;
+    uint64_t before = image_hash();
+    memcpy(was, sdk, SDK_BYTES);
+    changed_copy = 0;
+    CHECK(apply_gt7(pid, 1) == 1 && changed_copy == (whole ? 0 : pid) && !memcmp(sdk, was, SDK_BYTES));
+    changed_copy = 0;
+    gt7_engine_launch_check(&check);
+    for (unsigned i = 0; i < check.count; i++)
+        misfits += check.features[i].wrong, patched += check.features[i].patched;
+    CHECK((misfits == 0) == whole && patched == (atomic_load(&patched_place) >= 0) && !memcmp(check.sdk, was, SDK_BYTES) && !check.sdk_of);
+    if (!whole)
+    {
+        CHECK(image_hash() == before && misfits <= 2);
+        return;
+    }
+    /* The rest is what every other copy gets. */
+    memcpy(sdk, "\x09\x12\x40\x00\x00\x10", SDK_BYTES);
+    CHECK(image_hash() == clean_launch && !memcmp(fake_memory(pid, GAME_BASE + ORIGINAL_CODE), our_code, sizeof(our_code)));
+    memcpy(sdk, was, SDK_BYTES);
+}
 /* An original copy, from disc or store: everything goes in, only its SDK version stays. With
  * any other byte at one of the two places nothing goes in. */
 static void test_original(void)
 {
-    static const unsigned char code[] = {0xc1, 0xe1, 0x05}, ours[] = {0x31, 0xc9, 0x90}, sdk[] = {0x59, 0x13, 0x35, 0x00, 0x00, 0x13};
     static const char stays[] = "an original copy, its SDK version stays";
-    LaunchCheck check;
-    int said = logged(stays);
-    atomic_store(&original_places, 1);
-    for (size_t wrong = 0; wrong <= sizeof(code) + sizeof(sdk); wrong++) /* the last time none */
+    unsigned char code[sizeof(original_code)], sdk[SDK_BYTES];
+    int said = logged(stays), pid;
+    atomic_store(&changed_places, AS_ORIGINAL);
+    for (size_t wrong = 0; wrong < sizeof(code) + sizeof(sdk); wrong++)
     {
-        int pid = start_game();
-        unsigned char *a = fake_memory(pid, GAME_BASE + ORIGINAL_CODE), *b = fake_memory(pid, GAME_BASE + ORIGINAL_SDK);
-        memcpy(a, code, sizeof(code));
-        memcpy(b, sdk, sizeof(sdk));
-        if (wrong < sizeof(code))
-            a[wrong] ^= 1;
-        else if (wrong < sizeof(code) + sizeof(sdk))
-            b[wrong - sizeof(code)] ^= 1;
-        uint64_t before = image_hash();
-        int whole = wrong == sizeof(code) + sizeof(sdk);
-        CHECK(apply_gt7(pid, 1) == whole && (image_hash() == before) == !whole);
-        gt7_engine_launch_check(&check);
-        unsigned misfits = 0;
-        for (unsigned i = 0; i < check.count; i++)
-            misfits += check.features[i].wrong;
-        CHECK(misfits == !whole);
-        if (!whole)
-            continue;
-        CHECK(!memcmp(a, ours, sizeof(ours)) && !memcmp(b, sdk, sizeof(sdk)));
-        /* The rest is what every other copy gets. */
-        unsigned char was[sizeof(sdk)];
-        memcpy(was, b, sizeof(sdk));
-        memcpy(b, "\x09\x12\x40\x00\x00\x10", sizeof(sdk));
-        CHECK(image_hash() == clean_launch);
-        memcpy(b, was, sizeof(sdk));
-        /* Looked at later: its own old bytes, and nothing at the place that stays. */
-        unsigned seen = 0;
-        for (unsigned i = 0; i < places.count; i++)
-        {
-            CHECK(places.place[i].address != ORIGINAL_SDK);
-            seen += places.place[i].address == ORIGINAL_CODE && !memcmp(places.place[i].old, code, sizeof(code));
-        }
-        CHECK(seen == 1);
-        /* A second attempt in the same game. */
-        CHECK(apply_gt7(pid, 1) && !memcmp(a, ours, sizeof(ours)) && !memcmp(b, sdk, sizeof(sdk)));
+        memcpy(code, original_code, sizeof(code));
+        memcpy(sdk, original_sdk, sizeof(sdk));
+        *(wrong < sizeof(code) ? &code[wrong] : &sdk[wrong - sizeof(code)]) ^= 0x80;
+        original_goes(start_original(code, sdk), wrong == sizeof(code) + 4); /* 13.80 */
+        CHECK(launch_check.features[0].wrong <= 1);
     }
-    /* Three wrong bytes in the code, then the good start twice. */
-    CHECK(logged(stays) == said + 5);
-    atomic_store(&original_places, 0);
+    CHECK(logged(stays) == said + 1);
+    original_goes(pid = start_original(original_code, original_sdk), 1);
+    /* Looked at later: its own old bytes, and nothing at the place that stays. */
+    unsigned seen = 0;
+    for (unsigned i = 0; i < places.count; i++)
+    {
+        CHECK(places.place[i].address != ORIGINAL_SDK_RVA);
+        seen += places.place[i].address == ORIGINAL_CODE && !memcmp(places.place[i].old, original_code, sizeof(original_code));
+    }
+    CHECK(seen == 1);
+    /* A second attempt in the same game. */
+    original_goes(pid, 1);
+    CHECK(logged(stays) == said + 3);
+    /* A write fails: everything is as it was, and the next attempt goes in. */
+    for (int fails = 1; fails < 500; fails += 71)
+        for (int newer = 0; newer < 2; newer++)
+        {
+            pid = start_original(original_code, newer ? newer_sdk : original_sdk);
+            uint64_t before = image_hash();
+            atomic_store(&fake_writes, 0);
+            atomic_store(&fake_write_fails, fails); /* this one only */
+            CHECK(!apply_gt7(pid, 0) && image_hash() == before && !half_patched && !changed_copy && !atomic_load(&places.pid));
+            atomic_store(&fake_write_fails, 0);
+            original_goes(pid, 1);
+        }
+    atomic_store(&changed_places, 0);
+}
+/* An original copy with an SDK version that nobody has seen: taken when it is another 13.xx and every other place is an original
+ * copy's. Never with an older one, with a patch anywhere, or with the code of a backport or of Offline Mode. */
+static void test_other_sdk(void)
+{
+    static const struct
+    {
+        unsigned char sdk[SDK_BYTES];
+        int fits;
+    } versions[] = {
+        {{0x70, 0x13, 0x36, 0x00, 0x20, 0x13}, 1}, {{0x99, 0x13, 0x01, 0x00, 0x60, 0x13}, 1},
+        {{0x09, 0x13, 0x41, 0x00, 0x00, 0x12}, 0}, {{0x59, 0x13, 0x35, 0x00, 0x00, 0x12}, 0}, {{0x59, 0x12, 0x35, 0x00, 0x00, 0x13}, 0},
+        {{0x09, 0x12, 0x41, 0x00, 0x00, 0x10}, 0}, {{0x09, 0x14, 0x35, 0x00, 0x00, 0x14}, 0}, {{0x59, 0x13, 0x35, 0x01, 0x00, 0x13}, 0},
+        {{0x5a, 0x13, 0x35, 0x00, 0x00, 0x13}, 0}, {{0x59, 0x13, 0x3f, 0x00, 0x00, 0x13}, 0}, {{0x59, 0x13, 0x35, 0x00, 0x0a, 0x13}, 0},
+        {{0xa0, 0x13, 0x35, 0x00, 0x00, 0x13}, 0}, {{0, 0, 0, 0, 0, 0}, 0}};
+    static const unsigned char no_code[] = {0xc1, 0xe1, 0x04};
+    static PatchPlan plan;
+    Config was, c;
+    int pid;
+    CHECK(!load_config(state_root, &was));
+    atomic_store(&changed_places, AS_ORIGINAL);
+    for (unsigned i = 0; i < sizeof(versions) / sizeof(versions[0]); i++)
+        original_goes(start_original(original_code, versions[i].sdk), versions[i].fits);
+    /* With Offline Mode off the look afterwards says the same. */
+    c = was;
+    c.mask = 0;
+    CHECK(!save_config(state_root, &c));
+    for (unsigned i = 0; i < sizeof(versions) / sizeof(versions[0]); i++)
+    {
+        pid = start_original(original_code, versions[i].sdk);
+        CHECK(apply_gt7(pid, 1) == 1 && (changed_copy == pid) == !versions[i].fits && !memcmp(launch_check.sdk, versions[i].sdk, SDK_BYTES));
+        changed_copy = 0;
+    }
+    CHECK(!save_config(state_root, &was));
+    /* The code of a backport, which is also Offline Mode's and an old patch's, and code of nobody. */
+    original_goes(start_original(our_code, newer_sdk), 0);
+    original_goes(start_original(no_code, newer_sdk), 0);
+    /* Half patched: a single place, wherever it is. With the version that is known such a copy fits as ever. */
+    c.mask = FEATURE_BIT(FEATURE_OFFLINE_MODE);
+    CHECK(!build_patch_plan(&c, &plan) && plan.count > 400);
+    for (int i = 0; i < 400; i += 57)
+    {
+        CHECK(plan.operations[i].address - LIVE_IMAGE_BASE != ORIGINAL_SDK_RVA && plan.operations[i].address - LIVE_IMAGE_BASE != ORIGINAL_CODE);
+        atomic_store(&patched_place, i);
+        original_goes(start_original(original_code, newer_sdk), 0);
+        original_goes(start_original(original_code, original_sdk), 1);
+    }
+    atomic_store(&patched_place, -1);
+    /* A second attempt finds our own patches, and only in the game that was looked at: not in the next one with its number. */
+    original_goes(pid = start_original(original_code, newer_sdk), 1);
+    original_goes(pid, 1);
+    next_pid--;
+    CHECK(start_original(our_code, newer_sdk) == pid && apply_gt7(pid, 0) == 1 && changed_copy == pid);
+    changed_copy = 0;
+    atomic_store(&changed_places, 0);
 }
 
-/* A copy of the game that was changed: nothing goes in, and every place is counted. */
+/* A copy of the game that was changed: nothing goes in, every place is counted, and it is to be closed. */
 static void test_misfit(void)
 {
     LaunchCheck check;
-    unsigned checked = 0, wrong = 0;
+    unsigned checked = 0, wrong = 0, seen = 0;
     int pid = start_game();
     CHECK(apply_gt7(pid, 1));
     gt7_engine_launch_check(&check);
@@ -431,18 +556,249 @@ static void test_misfit(void)
     CHECK(checked > 500 && !wrong);
     atomic_store(&changed_places, 1);
     pid = start_game();
+    memset(fake_memory(1, GAME_BASE + 0x100000), 0x5a, 0x3e00000); /* so that what is found can be told from nothing */
     uint64_t before = image_hash();
-    CHECK(!apply_gt7(pid, 1) && image_hash() == before);
+    CHECK(apply_gt7(pid, 1) == 1 && image_hash() == before && changed_copy == pid);
+    changed_copy = 0;
     atomic_store(&changed_places, 0);
     gt7_engine_launch_check(&check);
     for (unsigned i = 0; i < check.count; i++)
     {
         const PlaceCheck *p = &check.features[i];
         CHECK(*p->name && p->wrong <= p->checked && (!p->wrong || p->address[0]));
+        /* What is there goes along. */
+        for (unsigned j = 0; j < p->wrong && j < CHECK_ADDRESSES; j++)
+            seen += p->size[j] && p->found[j][0] == 0x5a;
+        for (unsigned j = 0; j < p->wrong && j < CHECK_ADDRESSES; j++)
+            CHECK(p->size[j] <= CHECK_BYTES && !memcmp(p->found[j], fake_memory(1, GAME_BASE + p->address[j]), p->size[j]) && (p->size[j] || !strcmp(p->name, "Race Display")));
         checked -= p->checked, wrong += p->wrong;
+        /* Where the made-up game is empty the caves fit as they are, everything else counts as patched already. */
+        if (!strcmp(p->name, "Offline Mode"))
+            CHECK(p->patched > 100 && p->patched + p->wrong < p->checked);
     }
-    CHECK(!checked && wrong > 10);
-    CHECK(strstr(launch_failure, "does not fit") && atomic_load(&launch_stage) == LAUNCH_PATCH);
+    CHECK(!checked && wrong > 10 && seen > 2);
+}
+/* GT7 with its other title ID: refused, with nothing written, until the payload is started for it. */
+static void clean_title(void)
+{
+    char path[300];
+    snprintf(path, sizeof(path), "%s/title.txt", state_root);
+    unlink(path);
+    title_choose(state_root);
+}
+static void test_other_copy(void)
+{
+    static const char *const ids[] = {"PPSA01317", "PPSA01316", "PPSA01317"};
+    clean_title();
+    CHECK(!strcmp(title_id(), ids[0]));
+    for (int i = 0; i < 2; i++)
+    {
+        fake_title = ids[i];
+        CHECK(apply_gt7(start_game(), 1) == 1 && image_hash() == clean_launch && !launch_failure[0]); /* the same bytes for both */
+        int pid = start_game(), now;
+        uintptr_t base;
+        CHECK(!gt7_game_pid(&now, &base) && now == pid);
+        gt7_launch_game();
+        CHECK(!strcmp(launched_title, ids[i]));
+        fake_title = ids[i + 1];
+        uint64_t before = image_hash();
+        CHECK(!apply_gt7(pid, 0) && !apply_gt7(pid, 1) && image_hash() == before);
+        CHECK(stage_text("the other copy of GT7") && strstr(launch_failure, ids[i + 1]) && strstr(launch_failure, "restart the PS5"));
+        CHECK(strstr(notified, "without patches") && !strcmp(title_id(), ids[i]));
+        CHECK(gt7_game_pid(&now, &base) == -1); /* nobody looks into it either */
+        title_choose(state_root);
+        CHECK(!strcmp(title_id(), ids[i + 1]));
+    }
+    /* Another version changes nothing about the choice. */
+    fake_title = ids[1];
+    fake_version = "01.720.000";
+    CHECK(!apply_gt7(start_game(), 1) && stage_text("unsupported game version"));
+    title_choose(state_root);
+    CHECK(!strcmp(title_id(), ids[0]));
+    fake_version = "01.710.000";
+    fake_title = "CUSA12345";
+    CHECK(!apply_gt7(start_game(), 1) && stage_text("not GT7"));
+    fake_title = ids[0];
+    clean_title();
+}
+int getfsstat(struct statfs *list, long size, int flags)
+{
+    (void)list;
+    (void)size;
+    (void)flags;
+    return 0;
+}
+/* Nothing went into this start, and nobody gets at it later, for as long as it runs. */
+static void stays_out(int pid, uint64_t before, const char *why)
+{
+    int was;
+    uintptr_t base;
+    CHECK(image_hash() == before && stage_text("a backports folder keeps the patches out") && !strcmp(launch_failure, why));
+    CHECK(strstr(notified, "without patches") && strstr(notified, why));
+    CHECK(gt7_game_pid(&was, &base) && gt7_game_write(pid, GAME_BASE, &before, 8) && gt7_game_make_executable(pid, GAME_BASE, 8) && image_hash() == before);
+}
+/* An eboot.bin in a backports folder: with a changed one nothing goes in, neither at the start nor from Balance and the others later.
+ * With a clean one all goes in as ever, but nothing below 13.00. */
+static void test_overlay(void)
+{
+    static const char put[] = "mkdir -p build/overlay/data/homebrew/backports/PPSA01317 && echo old > build/overlay/data/homebrew/backports/PPSA01317/eboot.bin";
+    int was;
+    uintptr_t base;
+    made_checksums();
+    CHECK(!system("rm -rf build/overlay && mkdir -p build/overlay/data/homebrew/backports/PPSA01317/fakelib"));
+    CHECK(apply_gt7(start_game(), 1) == 1 && image_hash() == clean_launch); /* libraries only */
+    made_program("build/overlay/data/homebrew/backports/PPSA01317/eboot.bin", MADE_FAKE, -1, 0);
+    CHECK(apply_gt7(start_game(), 1) == 1 && image_hash() == clean_launch && !launch_failure[0]);
+    made_other = 10; /* an original copy's: no changed one either */
+    made_program("build/overlay/data/homebrew/backports/PPSA01317/eboot.bin", MADE_FAKE, -1, 0);
+    CHECK(apply_gt7(start_game(), 1) == 1 && image_hash() == clean_launch && !launch_failure[0]);
+    static const struct
+    {
+        uint32_t version;
+        int in;
+    } firmwares[] = {{0x09600000, 0}, {0x10200000, 0}, {0x11600000, 0}, {0x12700000, 0}, {0, 0}, {0x13000000, 1}, {0x13600000, 1}, {0x14100000, 1}};
+    int pid;
+    uint64_t before;
+    for (unsigned i = 0; i < sizeof(firmwares) / sizeof(firmwares[0]); i++)
+    {
+        fake_firmware = firmwares[i].version;
+        CHECK((overlay_look(title_id(), OVERLAY_START) == NULL) == firmwares[i].in); /* as at the payload's start */
+        pid = start_game();
+        before = image_hash();
+        CHECK(apply_gt7(pid, 0) == firmwares[i].in);
+        if (firmwares[i].in)
+            CHECK(image_hash() == clean_launch && !launch_failure[0] && !gt7_game_pid(&was, &base) && was == pid);
+        else
+        {
+            CHECK(!apply_gt7(pid, 1));
+            stays_out(pid, before, OVERLAY_ANY("internal drive"));
+        }
+    }
+    fake_firmware = 0x13000000;
+    made_other = 0;
+    CHECK(!system(put));
+    pid = start_game();
+    before = image_hash();
+    CHECK(!apply_gt7(pid, 0) && !apply_gt7(pid, 1));
+    stays_out(pid, before, OVERLAY_CHANGED("internal drive"));
+    /* Moved while the game runs: it is still the one that was started. */
+    CHECK(!system("rm -rf build/overlay"));
+    stays_out(pid, before, OVERLAY_CHANGED("internal drive"));
+    /* The next one is looked at anew, also with the same process number. */
+    next_pid--;
+    CHECK(start_game() == pid && apply_gt7(pid, 0) == 1 && image_hash() == clean_launch && !gt7_game_pid(&was, &base) && was == pid);
+    /* GT7 ran before the payload did: no start was reported. */
+    CHECK(!system(put));
+    start_game();
+    CHECK(gt7_game_pid(&was, &base));
+    CHECK(!system("rm -rf build/overlay"));
+    CHECK(apply_gt7(start_game(), 1) == 1 && image_hash() == clean_launch);
+    /* A drive that does not answer: both questions of the launch hook together wait 5 seconds, and that start stays without
+     * patches also when the drive answers then. */
+    static const char pipe[] = "build/overlay/data/homebrew/backports/PPSA01317/eboot.bin";
+    CHECK(!system("mkdir -p build/overlay/data/homebrew/backports/PPSA01317") && !mkfifo(pipe, 0600));
+    pid = start_game();
+    before = image_hash();
+    double start = now();
+    CHECK(!apply_gt7(pid, 0) && !apply_gt7(pid, 1) && now() - start > 4.5 && now() - start < 7);
+    stays_out(pid, before, OVERLAY_SLOW);
+    int writer = open(pipe, O_WRONLY);
+    CHECK(writer >= 0 && !close(writer) && !system("rm -rf build/overlay"));
+    while (overlay_look(title_id(), OVERLAY_LAUNCH))
+        CHECK(now() - start < 10);
+    stays_out(pid, before, OVERLAY_SLOW);
+    CHECK(apply_gt7(start_game(), 1) == 1 && image_hash() == clean_launch && !launch_failure[0]);
+}
+/* The console loaded GT7 at another place, as firmware 14.x does: the same bytes go in there, but for the parts that
+ * know the usual place, and those are left out with a word about it. */
+static void test_elsewhere(void)
+{
+    static const uintptr_t bases[] = {0x119d8000, 0xc0000};
+    unsigned char *usual = malloc(0x7158000);
+    Config was, c;
+    CHECK(usual && !load_config(state_root, &was));
+    c = was;
+    c.mask = (1u << PATCH_COUNT) - 1;
+    c.mask &= ~(FEATURE_BIT(FEATURE_RACE_INFO_DISPLAY) | FEATURE_BIT(FEATURE_WHEEL_OFFSETS) | FEATURE_BIT(FEATURE_UNLOCK_VEHICLE_DLCS));
+    c.units = 1;
+    c.aspect = 3;
+    CHECK(!save_config(state_root, &c) && apply_gt7(start_game(), 1) == 1 && !launch_failure[0]);
+    memcpy(usual, fake_memory(1, GAME_BASE), 0x7158000);
+    memset(usual + LIVE_ORIGINAL_RVA, 0, 15); /* put there by start_game, at the usual place only */
+    memset(usual + LIVE_SLOT_RVA, 0, 8);
+    for (int i = 0; i < 6; i++)
+    {
+        uintptr_t base = bases[i % 2], at;
+        LaunchCheck check;
+        Gt7FreeCamera camera;
+        int pid = start_game(), now;
+        c.country = i / 2 == 1 ? 43 : -1;
+        c.mask &= ~(FEATURE_BIT(FEATURE_RACE_INFO_DISPLAY) | FEATURE_BIT(FEATURE_WHEEL_OFFSETS));
+        c.mask |= i / 2 == 2 ? FEATURE_BIT(FEATURE_RACE_INFO_DISPLAY) | FEATURE_BIT(FEATURE_WHEEL_OFFSETS) : 0;
+        CHECK(!save_config(state_root, &c));
+        CHECK(!madvise(fake_memory(1, 0), 0x1c000000, MADV_DONTNEED)); /* what start_game put at the usual place */
+        fake_module(1, "eboot.bin", 0, base, 0x7158000);
+        CHECK(apply_gt7(pid, 1) == 1 && !gt7_game_pid(&now, &at) && at == base);
+        CHECK(!memcmp(usual, fake_memory(1, base), 0x7158000));
+        CHECK(stage_text("saved patches applied") && !*launch_failure == (i < 2) && (i < 2 || strstr(launch_failure, " left out ")));
+        gt7_engine_launch_check(&check);
+        CHECK(check.base == base);
+        /* The camera's addresses are for the usual place: not one read there, it may be no memory of the game. */
+        if (base > GAME_BASE + 0x7158000)
+        {
+            fake_watched[1] = base;
+            CHECK(gt7_free_camera_read(&camera) == -1 && !atomic_load(&fake_watched_reads));
+            fake_watched[1] = 0;
+        }
+        CHECK(gt7_free_camera_read(&camera) == -1);
+        /* Nothing outside the game. */
+        for (uintptr_t p = 0; p < 0x1c000000; p += 8)
+        {
+            uint64_t v;
+            memcpy(&v, fake_memory(1, p), 8);
+            CHECK(!v || (p >= base && p < base + 0x7158000));
+        }
+    }
+    fake_module(1, "eboot.bin", 0, GAME_BASE, 0x7158000);
+    free(usual);
+    CHECK(!save_config(state_root, &was) && apply_gt7(start_game(), 1) == 1 && image_hash() == clean_launch);
+}
+/* On 14.x every page of the game that is written is locked first, once, and without that nothing is written. Below
+ * nobody is asked. */
+static void test_kept(void)
+{
+    PatchPlan *plan = malloc(sizeof(*plan));
+    Config config;
+    int calls = atomic_load(&fake_lock_calls), pid = start_game();
+    uint64_t before = image_hash();
+    CHECK(plan && !load_config(state_root, &config) && !build_patch_plan(&config, plan));
+    CHECK(apply_gt7(pid, 1) == 1 && image_hash() == clean_launch && atomic_load(&fake_lock_calls) == calls);
+    fake_firmware = 0x14230000;
+    atomic_store(&fake_locks_fail, -1);
+    pid = start_game();
+    CHECK(!apply_gt7(pid, 1) && image_hash() == before && stage_text("patch write failed") && strstr(launch_failure, "did not lock the memory"));
+    CHECK(gt7_game_write(pid, GAME_BASE + CAREER_DATA_RVA, &before, 8) && image_hash() == before);
+    atomic_store(&fake_locks_fail, 0);
+    calls = atomic_load(&fake_lock_calls);
+    CHECK(apply_gt7(pid = start_game(), 1) == 1 && image_hash() == clean_launch && !launch_failure[0]);
+    for (size_t i = 0; i < plan->count; i++)
+        if (plan->operations[i].type != PATCH_OPERATION_CLOCK_FIX)
+            CHECK(fake_locked(pid, plan->operations[i].address) && fake_locked(pid, plan->operations[i].address + plan->operations[i].length - 1));
+    CHECK(atomic_load(&fake_lock_calls) - calls == (int)kept.count && kept.count > 10 && kept.count < 1024);
+    /* A new GT7 with the same process number has none of them locked yet. */
+    next_pid--;
+    CHECK(start_game() == pid && !fake_locked(pid, plan->operations[0].address) && apply_gt7(pid, 1) == 1);
+    for (size_t i = 0; i < plan->count; i++)
+        if (plan->operations[i].type != PATCH_OPERATION_CLOCK_FIX)
+            CHECK(fake_locked(pid, plan->operations[i].address));
+    /* What is written later, by Balance, is locked, too. */
+    uintptr_t later = GAME_BASE + 0x7100000;
+    CHECK(!fake_locked(pid, later) && !gt7_game_write(pid, later, &before, 8) && fake_locked(pid, later));
+    calls = atomic_load(&fake_lock_calls);
+    CHECK(!gt7_game_write(pid, later + 8, &before, 8) && atomic_load(&fake_lock_calls) == calls);
+    fake_firmware = 0x13000000;
+    free(plan);
+    CHECK(apply_gt7(start_game(), 1) == 1 && image_hash() == clean_launch);
 }
 /* The rights cannot be given back while ShellCore is stopped: it goes on. */
 static void test_rights_stuck(void)
@@ -483,11 +839,13 @@ static void test_dealers(void)
         c.mask = offline ? c.mask | FEATURE_BIT(FEATURE_OFFLINE_MODE) : c.mask & ~FEATURE_BIT(FEATURE_OFFLINE_MODE);
         CHECK(!save_config(state_root, &c));
         atomic_store(&changed_places, !fits);
-        CHECK(apply_gt7(start_game(), 1) == fits);
+        CHECK(apply_gt7(start_game(), 1) == 1 && (changed_copy == 0) == fits);
+        changed_copy = 0;
         atomic_store(&changed_places, 0);
         CHECK(!access(DEALERS_FILE, F_OK) == (way != 0) && !access(DEALERS_FILE ".invalid", F_OK) == !way);
         dealers_report(report, sizeof(report));
-        CHECK(!strstr(report, "Offline Mode was off") == !way);
+        /* A copy that is to be closed gets no list, and its report claims nothing about one. */
+        CHECK(!strstr(report, "Offline Mode was off") == (way != 1) && !strncmp(report, "not looked at yet, ", 19) == (way == 2));
         unlink(DEALERS_FILE);
         unlink(DEALERS_FILE ".invalid");
     }
@@ -565,6 +923,326 @@ static void test_unreported(void)
     gt7_engine_launch_status(atomic_load(&fake_game_pid), &more, &pid, &stage, failure);
     CHECK(more > requests && pid == atomic_load(&fake_game_pid) && !strcmp(stage, "saved patches applied"));
 }
+static _Atomic int told, told_left, told_takes, told_own;
+/* One start through the launch hook, until the service has done with it. What the hook hears, and the time from the
+ * start until GT7 was gone, 0 when it runs on. */
+#define UNKNOWN_COPY "This GT7 is not the copy that GT7 EE knows"
+static double take_start(int pid)
+{
+    double began = now(), gone = 0;
+    atomic_store(&kills, 0);
+    atomic_store(&looks, 0);
+    *notified = 0;
+    int answer = launch(pid);
+    CHECK(answer >= 0);
+    if (!answer) /* as hook.c: asked again once GT7 goes on */
+    {
+        struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(SERVICE_PORT), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        PatchRequest request = {pid, 1};
+        unsigned char ack;
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(!connect(fd, (void *)&to, sizeof(to)) && send(fd, &request, sizeof(request), MSG_NOSIGNAL) == sizeof(request) && recv(fd, &ack, 1, 0) == 1);
+        close(fd);
+    }
+    for (double limit = began + 25; now() < limit; __real_usleep(1000))
+    {
+        if (!gone && !atomic_load(&fake_game_pid))
+            gone = now() - began;
+        if ((*notified || (gone && atomic_load(&told_own))) && atomic_load(&launch_stage) != LAUNCH_REQUESTED && now() - began > 0.6)
+            break;
+    }
+    __real_usleep(50000);
+    return gone;
+}
+/* As the file cleaner: it takes all the time that is left, or none, and says if the start was its own. */
+static int before_the_end(unsigned milliseconds)
+{
+    CHECK(atomic_load(&fake_game_pid) && !atomic_load(&kills));
+    atomic_store(&told_left, (int)milliseconds);
+    atomic_fetch_add(&told, 1);
+    __real_usleep(atomic_load(&told_takes) ? milliseconds * 1000 : 0);
+    return atomic_load(&told_own);
+}
+/* Nothing goes in, and GT7 goes on: without a byte changed, with the reason. */
+static void goes_on(const char *why)
+{
+    int pid = start_game();
+    uint64_t before = image_hash();
+    CHECK(!take_start(pid) && !atomic_load(&kills) && atomic_load(&fake_game_pid) == pid && image_hash() == before);
+    CHECK(stage_text("a backports folder keeps the patches out") && !strcmp(launch_failure, why) && strstr(notified, "GT7 runs without patches") && strstr(notified, why));
+}
+/* An unknown eboot.bin in a backports folder, and a drive that hangs: an old patch does not run on, and nothing goes in either way. */
+static void closing_with_a_folder(const char *closed, const Config *was)
+{
+    static const char folder[] = "The eboot.bin in a backports folder is not the one that GT7 EE knows", pipe[] = "build/overlay/data/homebrew/backports/PPSA01317/eboot.bin";
+    static const uint32_t from_13[] = {0x13000000, 0x13600000, 0x14100000};
+    EngineHook h;
+    Config c = *was;
+    double took;
+    CHECK(!system("mkdir -p build/overlay/data/homebrew/backports/PPSA01317 && echo old > build/overlay/data/homebrew/backports/PPSA01317/eboot.bin"));
+    CHECK(!system("mkdir -p build/overlay/data/homebrew/backports/PPSA01316 && echo old > build/overlay/data/homebrew/backports/PPSA01316/eboot.bin"));
+    /* Below 13.00 not even a look. */
+    fake_firmware = 0x12700000;
+    atomic_store(&changed_places, CHANGED_ALL);
+    goes_on(OVERLAY_ANY("internal drive"));
+    CHECK(!atomic_load(&looks));
+    for (unsigned i = 0; i < 3; i++)
+    {
+        fake_firmware = from_13[i];
+        atomic_store(&changed_places, CHANGED_OFFLINE);
+        took = take_start(start_game());
+        CHECK(took > 0 && took < 2 && stage_text(closed) && strstr(notified, folder) && strstr(notified, "GT7 was closed") && strstr(launch_failure, folder));
+        CHECK(launch_check.features[0].wrong && launch_check.base == GAME_BASE);
+        atomic_store(&changed_places, 0);
+        goes_on(OVERLAY_CHANGED("internal drive"));
+        CHECK(atomic_load(&looks) == 2 && launch_check.features[0].checked > 400 && !launch_check.features[0].wrong);
+        gt7_engine_hook(&h);
+        CHECK(!strcmp(h.state, "in") && !strcmp(h.problem, OVERLAY_CHANGED("internal drive"))); /* the page says it before a start, too */
+    }
+    fake_firmware = 0x13000000;
+    /* It fits at the second look. */
+    atomic_store(&changed_places, CHANGED_FIRST);
+    goes_on(OVERLAY_CHANGED("internal drive"));
+    /* With everything turned off, and for the other title ID. */
+    atomic_store(&changed_places, CHANGED_ALL);
+    c.mask = 0;
+    CHECK(!save_config(state_root, &c));
+    CHECK(take_start(start_game()) > 0 && stage_text(closed) && strstr(notified, folder));
+    CHECK(!save_config(state_root, was));
+    fake_title = "PPSA01316";
+    CHECK(take_start(start_game()) > 0 && stage_text(closed) && strstr(notified, folder));
+    fake_title = "PPSA01317";
+    /* Closing does nothing: said, with what to do now. */
+    atomic_store(&kill_ignored, 1000);
+    CHECK(!take_start(start_game()) && atomic_load(&kills) == 2 && strstr(notified, folder) && strstr(notified, "Close GT7 now"));
+    atomic_store(&kill_ignored, 0);
+    /* Places that cannot be read say nothing. */
+    atomic_store(&fake_game_silent, 1);
+    goes_on(OVERLAY_CHANGED("internal drive"));
+    CHECK(launch_check.stopped);
+    atomic_store(&fake_game_silent, 0);
+    /* A drive that hangs. */
+    CHECK(!unlink(pipe) && !mkfifo(pipe, 0600));
+    took = take_start(start_game());
+    printf("a drive hangs and an old patch: GT7 is gone %.2f s after its start\n", took);
+    CHECK(took > 4.5 && took < 7 && stage_text(closed) && strstr(notified, UNKNOWN_COPY) && strstr(notified, "It was closed"));
+    atomic_store(&changed_places, 0);
+    goes_on(OVERLAY_SLOW);
+    /* Below 13.00 it can hide a file with which nobody touches GT7: closed without a look, whichever title it is. */
+    fake_firmware = 0x12700000;
+    for (int i = 0; i < 2; i++)
+    {
+        fake_title = i ? "PPSA01316" : "PPSA01317";
+        took = take_start(start_game());
+        CHECK(took > 4.5 && took < 7 && !atomic_load(&looks) && stage_text("closed: a drive did not answer"));
+        CHECK(strstr(notified, "GT7 was not checked and was closed") && !strstr(notified, "page says") && !strstr(notified, "copy"));
+    }
+    fake_title = "PPSA01317";
+    int writer = open(pipe, O_WRONLY);
+    CHECK(writer >= 0 && !close(writer) && !system("rm -rf build/overlay"));
+    fake_firmware = 0x13000000;
+    while (overlay_look(title_id(), OVERLAY_LAUNCH))
+        __real_usleep(10000);
+    gt7_engine_hook(&h);
+    CHECK(!*h.problem);
+}
+/* An original copy goes on, whatever is turned on, whichever title it is and also over a folder, and has its patches but for the
+ * folder. With any other byte at its two places it is closed. */
+static void closing_original(const char *closed, const Config *was)
+{
+    static const unsigned char no_code[] = {0xc1, 0xe1, 0x06};
+    static const struct
+    {
+        const unsigned char *code, *sdk;
+        int goes;
+    } copies[] = {{original_code, original_sdk, 1}, {original_code, newer_sdk, 1}, {no_code, original_sdk, 0}, {our_code, newer_sdk, 0}};
+    Config c = *was;
+    CHECK(!system("rm -rf build/overlay"));
+    for (int way = 0; way < 16; way++)
+    {
+        int goes = copies[way / 4].goes, folder = way % 4 == 2, pid;
+        c.mask = way % 4 == 1 ? 0 : was->mask;
+        CHECK(!save_config(state_root, &c));
+        fake_title = way % 4 == 3 ? "PPSA01316" : "PPSA01317";
+        clean_title();
+        if (way % 4 == 3)
+            CHECK(!title_next(state_root, fake_title) && (title_choose(state_root), !strcmp(title_id(), fake_title)));
+        if (folder)
+            CHECK(!system("mkdir -p build/overlay/data/homebrew/backports/PPSA01317 && echo sold > build/overlay/data/homebrew/backports/PPSA01317/eboot.bin"));
+        atomic_store(&changed_places, AS_ORIGINAL);
+        double took = take_start(pid = start_original(copies[way / 4].code, copies[way / 4].sdk));
+        CHECK(goes ? !took && !atomic_load(&kills) && atomic_load(&fake_game_pid) == pid : took > 0 && stage_text(closed));
+        CHECK((launch_check.features[0].wrong == 0) == goes);
+        if (goes && c.mask)
+            CHECK(stage_text(folder ? "a backports folder keeps the patches out" : "saved patches applied"));
+        CHECK(!system("rm -rf build/overlay"));
+    }
+    fake_title = "PPSA01317";
+    clean_title();
+    atomic_store(&changed_places, CHANGED_ALL);
+    CHECK(!save_config(state_root, was));
+}
+/* Which starts are closed, and which go on. */
+static void test_closing(void)
+{
+    static const char closed[] = "closed: places of GT7 do not fit";
+    Config was, c;
+    CHECK(!load_config(state_root, &was));
+    double took;
+    int pid;
+    /* The right version with an old patch, twice in a row: closed, with the reason. */
+    for (int i = 0; i < 2; i++)
+    {
+        atomic_store(&changed_places, CHANGED_ALL);
+        took = take_start(pid = start_game());
+        printf("an old patch: GT7 is gone %.2f s after its start\n", took);
+        CHECK(took > 0 && took < 2 && atomic_load(&kills) == 1 && stage_text(closed));
+        CHECK(strstr(notified, UNKNOWN_COPY) && strstr(notified, "It was closed") && strstr(launch_failure, "It was closed"));
+        CHECK(gt7_engine_ready());
+    }
+    /* The clean one right after it goes on as ever. */
+    atomic_store(&changed_places, 0);
+    CHECK(!take_start(pid = start_game()) && atomic_load(&fake_game_pid) == pid && !atomic_load(&kills));
+    CHECK(image_hash() == clean_launch && stage_text("saved patches applied") && !launch_failure[0]);
+    /* A place that fits at the second look: not quite loaded, and the patches go in then. */
+    atomic_store(&changed_places, CHANGED_FIRST);
+    CHECK(!take_start(pid = start_game()) && atomic_load(&fake_game_pid) == pid && !atomic_load(&kills));
+    CHECK(image_hash() == clean_launch && stage_text("saved patches applied"));
+    /* Somebody wants to see its files before it goes: told once, only for that one, and never for longer than 5 s after the start. */
+    gt7_engine_before_close(before_the_end);
+    CHECK(gt7_engine_launch_fits(pid) && !gt7_engine_launch_fits(pid + 1) && !gt7_engine_launch_fits(0));
+    CHECK(!take_start(pid = start_game()) && !atomic_load(&told));
+    for (int takes = 0; takes < 2; takes++)
+    {
+        atomic_store(&told_takes, takes);
+        atomic_store(&changed_places, CHANGED_ALL);
+        took = take_start(pid = start_game());
+        CHECK(atomic_load(&told) == takes + 1 && atomic_load(&told_left) > 3500 && atomic_load(&told_left) < 4850 && stage_text(closed) && !gt7_engine_launch_fits(pid));
+        CHECK(takes ? took > 4.9 && took < 5.6 : took > 0 && took < 2);
+        CHECK(strstr(notified, "It was closed"));
+        printf("asked for its files%s: GT7 is gone %.2f s after its start\n", takes ? ", which takes too long" : "", took);
+    }
+    /* That start was its own: it tells the player, no message comes from here. Only when GT7 stays open. */
+    atomic_store(&told_takes, 0);
+    atomic_store(&told_own, 1);
+    CHECK(take_start(start_game()) > 0 && !*notified && stage_text(closed) && strstr(launch_failure, "It was closed"));
+    atomic_store(&kill_ignored, 1000);
+    CHECK(!take_start(start_game()) && stage_text(closed) && strstr(notified, "Close it now"));
+    atomic_store(&kill_ignored, 0);
+    atomic_store(&told_own, 0);
+    gt7_engine_before_close(NULL);
+    atomic_store(&changed_places, 0);
+    /* Whatever is turned on here, the old patch works: with Offline Mode off, with nothing on, and with settings
+     * that cannot be read. */
+    for (int way = 0; way < 3; way++)
+    {
+        char path[300], kept_path[310];
+        snprintf(path, sizeof(path), "%s/config.json", state_root);
+        snprintf(kept_path, sizeof(kept_path), "%s.kept", path);
+        c = was;
+        c.mask = way ? 0 : c.mask & ~FEATURE_BIT(FEATURE_OFFLINE_MODE);
+        CHECK(!save_config(state_root, &c));
+        if (way == 2)
+            CHECK(!rename(path, kept_path) && !mkdir(path, 0700));
+        atomic_store(&changed_places, CHANGED_OFFLINE);
+        CHECK(take_start(start_game()) > 0 && stage_text(closed) && strstr(notified, UNKNOWN_COPY));
+        atomic_store(&changed_places, 0);
+        CHECK(!take_start(pid = start_game()) && atomic_load(&fake_game_pid) == pid && !stage_text(closed));
+        if (way == 2)
+            CHECK(!rmdir(path));
+    }
+    CHECK(!save_config(state_root, &was));
+    /* Another change than the old patch, at a place that is to be patched: the same. */
+    atomic_store(&changed_places, CHANGED_OTHERS);
+    CHECK(take_start(start_game()) > 0 && stage_text(closed));
+    atomic_store(&changed_places, CHANGED_ALL);
+    /* The other title ID is closed as well, by the same look. A clean one goes on. */
+    fake_title = "PPSA01316";
+    CHECK(take_start(start_game()) > 0 && stage_text(closed) && strstr(notified, UNKNOWN_COPY));
+    atomic_store(&changed_places, 0);
+    pid = start_game();
+    uint64_t before = image_hash();
+    CHECK(!take_start(pid) && stage_text("the other copy of GT7") && image_hash() == before);
+    clean_title();
+    atomic_store(&changed_places, CHANGED_ALL);
+    /* Not closed: an unknown title, another version. */
+    fake_title = "CUSA12345";
+    int answer = launch(pid = start_game());
+    CHECK(!answer && stage_text("not GT7") && atomic_load(&fake_game_pid) == pid);
+    fake_title = "PPSA01317";
+    fake_version = "01.720.000";
+    CHECK(!take_start(pid = start_game()) && !atomic_load(&kills) && atomic_load(&fake_game_pid) == pid && stage_text("unsupported game version"));
+    fake_version = "01.710.000";
+    closing_with_a_folder(closed, &was);
+    closing_original(closed, &was);
+    /* Places that cannot be read say nothing. */
+    atomic_store(&changed_places, 0);
+    atomic_store(&fake_game_silent, 5);
+    CHECK(!take_start(pid = start_game()) && !atomic_load(&kills) && atomic_load(&fake_game_pid) == pid && !stage_text(closed));
+    CHECK(strstr(notified, "without patches") || strstr(notified, "could not"));
+    for (int way = 0; way < 2; way++)
+    {
+        c = was;
+        c.mask = way ? FEATURE_BIT(FEATURE_OFFLINE_MODE) | FEATURE_BIT(FEATURE_RACE_INFO_DISPLAY) : 0;
+        CHECK(!save_config(state_root, &c));
+        atomic_store(&fake_game_silent, way ? 1 : 5); /* 1: Race Display's place already */
+        CHECK(!take_start(pid = start_game()) && !atomic_load(&kills) && atomic_load(&fake_game_pid) == pid && !stage_text(closed));
+        atomic_store(&fake_game_silent, 0);
+    }
+    /* One place that cannot be read says nothing about the others: an old patch is found all the same. */
+    static PatchPlan plan;
+    c.mask = FEATURE_BIT(FEATURE_OFFLINE_MODE);
+    CHECK(!build_patch_plan(&c, &plan));
+    uintptr_t first = GAME_BASE + plan.operations[0].address - LIVE_IMAGE_BASE;
+    for (int way = 0; way < 4; way++)
+    {
+        fake_unreadable = way / 2 ? GAME_BASE + LIVE_BOOT_RVA : first; /* Race Display's place, and the first of Offline Mode */
+        atomic_store(&changed_places, way % 2 ? CHANGED_ALL : 0);
+        took = take_start(pid = start_game());
+        CHECK(way % 2 ? took > 0 && took < 2 && stage_text(closed) : !took && !atomic_load(&kills) && atomic_load(&fake_game_pid) == pid && stage_text("patch write failed"));
+    }
+    fake_unreadable = 0;
+    CHECK(!save_config(state_root, &was));
+    /* GT7 ran before the payload did: no start was reported, and it is left alone. */
+    atomic_store(&changed_places, CHANGED_ALL);
+    atomic_store(&kills, 0);
+    pid = start_game();
+    __real_usleep(700000);
+    CHECK(atomic_load(&fake_game_pid) == pid && !atomic_load(&kills));
+    /* Closing: the system does not know the game yet, then it does. */
+    atomic_store(&kill_refused, 3);
+    took = take_start(start_game());
+    CHECK(took > 1 && took < 4 && atomic_load(&kills) == 4 && strstr(notified, "It was closed"));
+    /* The first order does nothing: one more. */
+    atomic_store(&kill_ignored, 1);
+    took = take_start(start_game());
+    printf("the first order does nothing: gone after %.2f s\n", took);
+    CHECK(took > 4 && took < 8 && atomic_load(&kills) == 2 && strstr(notified, "It was closed"));
+    /* Neither does the second: said, and that was all. */
+    atomic_store(&kill_ignored, 1000);
+    CHECK(!take_start(pid = start_game()) && atomic_load(&kills) == 2 && atomic_load(&fake_game_pid) == pid);
+    CHECK(stage_text(closed) && strstr(notified, "Close it now") && strstr(launch_failure, "could not be closed"));
+    __real_usleep(700000);
+    CHECK(atomic_load(&kills) == 2);
+    atomic_store(&kill_ignored, 0);
+    /* Refused for good. */
+    atomic_store(&kill_refused, 1000);
+    CHECK(!take_start(pid = start_game()) && atomic_load(&kills) == 10 && atomic_load(&fake_game_pid) == pid && strstr(notified, "Close it now"));
+    atomic_store(&kill_refused, 0);
+    /* The player was quicker. */
+    atomic_store(&kill_ignored, 1000);
+    atomic_store(&kills, 0);
+    CHECK(launch(start_game()) == 1);
+    for (double limit = now() + 5; !atomic_load(&kills); __real_usleep(1000))
+        CHECK(now() < limit);
+    __real_usleep(500000);
+    atomic_store(&fake_game_pid, 0);
+    for (double limit = now() + 5; !strstr(notified, "It was closed"); __real_usleep(1000))
+        CHECK(now() < limit);
+    atomic_store(&kill_ignored, 0);
+    atomic_store(&changed_places, 0);
+    launch_is_patched();
+}
 static int hooked(void)
 {
     uintptr_t value;
@@ -604,6 +1282,7 @@ static void test_service(void)
     CHECK(!gt7_engine_stop() && !hooked());
     CHECK(!gt7_engine_ready() && !gt7_engine_start() && gt7_engine_ready() && hooked());
     test_unreported();
+    test_closing();
     launch_is_patched();
     for (int i = 0; i < 3; i++)
     {
@@ -988,6 +1667,7 @@ int main(void)
 {
     static char root[] = "/tmp/gt7ee-access-XXXXXX";
     Config config;
+    CHECK(!system("rm -rf build/overlay")); /* left by a run that failed */
     fake_start();
     fake_module(0, "libSceRtc.sprx", 0x2002, RTC_BASE, 0x10000);
     fake_module(1, "eboot.bin", 0, GAME_BASE, 0x7158000);
@@ -1006,6 +1686,11 @@ int main(void)
     test_half_patched();
     test_misfit();
     test_original();
+    test_other_sdk();
+    test_other_copy();
+    test_overlay();
+    test_elsewhere();
+    test_kept();
     test_dealers();
     test_service();
     test_hook();
@@ -1013,7 +1698,9 @@ int main(void)
     test_rights_stuck();
     test_hang();
     test_balance_hook();
-    CHECK(fake_rights_ok());
+    /* Under the lock: the Balance thread goes on reading the game, with other rights for a moment. */
+    CHECK(!sdk_lock() && fake_rights_ok());
+    sdk_unlock();
     puts("kernel access: ok");
     return 0;
 }

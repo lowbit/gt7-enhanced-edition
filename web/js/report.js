@@ -12,7 +12,9 @@ function readReport() {
 function openReport() { D.report = ''; openScreen('report'); readReport(); }
 
 // The last start refused this copy of the game.
-const misfit = () => { const l = D.status.launch; return l.stage === 'unsupported game version' || / does not fit/.test(l.failed); };
+const otherVersion = () => D.status.launch.stage === 'unsupported game version', refused = () => otherVersion() || D.status.launch.stage === CHANGED;
+// Until the clean files are in.
+const misfit = () => refused() && !(cleaned() && !running());
 const hex = (n, digits) => n.toString(16).padStart(digits, '0');
 
 function programReport(p) {
@@ -36,10 +38,10 @@ function filesReport() {
     const out = [];
     for (const path in D.files) {
         const f = D.files[path];
-        out.push(`${path}: ${f.known ? 'known, not supported' : FILE_WORDS[f.kind]}, ${f.size} bytes, SHA-256 ${f.sha256}`);
+        out.push(`${path}: ${FILE_WORDS[f.kind]}, ${f.size} bytes, SHA-256 ${f.sha256}`);
         if (f.program) out.push(...programReport(f.program));
     }
-    return out.length ? '\n\nGame files, read in the browser:\n' + out.join('\n') : '';
+    return out.length ? '\n\nGame files:\n' + out.join('\n') : '';
 }
 const reportText = () => (D.report + filesReport()).slice(0, REPORT_MOST);
 

@@ -20,7 +20,8 @@
 #define BACKUP_DIR CAREER_DIR "/backups"
 /* Online saves from a phone or PC: <uid>/<file> for the player they were added
  * for. A file that lies here itself was put there by hand or by an older build
- * and counts for everybody. */
+ * and counts for everybody. What belongs to a player of the other copy of GT7
+ * has title_mark (title.h) before <uid>, here and in KEPT_DIR. */
 #define ADDED_DIR CAREER_DIR "/online-saves"
 #define KEPT_DIR CAREER_DIR "/online-original"
 #define TRASH_DIR CAREER_DIR "/trash"

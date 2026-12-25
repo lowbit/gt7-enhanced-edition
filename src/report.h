@@ -11,12 +11,16 @@
 typedef struct
 {
     const char *version;
+    const char *title; /* title_id() */
     unsigned firmware; /* 0x1300 is 13.00; 0: not a PS5 */
     int firmware_known;
     int running; /* GT7: 1 yes, 0 no, -1 not known */
     unsigned launches;
     const char *stage, *failed;
     const LaunchCheck *check;
+    const EngineHook *hook;
+    const char *overlay; /* overlay_report */
+    const char *payloads; /* payloads_report in main.c */
     const Config *config;
     const char *balance; /* mods_report */
     const char *career;  /* career_start_report */

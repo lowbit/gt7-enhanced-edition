@@ -2,6 +2,7 @@
 #include "dealers.h"
 #include "config.h"
 #include "paths.h"
+#include "title.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -131,13 +132,12 @@ const char *dealers_prepare(int offline_mode)
 /* The running GT7's own root folder, <SANDBOX>/PPSA01317_000. */
 static int find_root(char *out, size_t size)
 {
-    static const char title[] = "PPSA01317";
     DIR *all = opendir(DEALERS_SANDBOX);
     int best = -1, number, end;
     for (struct dirent *one; all && (one = readdir(all));)
     {
-        size_t n = strlen(title);
-        if (strncmp(one->d_name, title, n) || sscanf(one->d_name + n, "_%d%n", &number, &end) != 1 || one->d_name[n + (size_t)end] || number <= best)
+        size_t n = strlen(title_id());
+        if (strncmp(one->d_name, title_id(), n) || sscanf(one->d_name + n, "_%d%n", &number, &end) != 1 || one->d_name[n + (size_t)end] || number <= best)
             continue;
         best = number;
         snprintf(out, size, DEALERS_SANDBOX "/%.32s", one->d_name);

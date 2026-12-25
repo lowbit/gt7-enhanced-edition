@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-only
- * Every patch site against the clean game's ELF: test_sites <eboot.elf>. The
- * clean bytes must fit, one changed byte at any place must not, and the
+ * Every patch site against the ELF of the clean game or of an original copy:
+ * test_sites <eboot.elf>. The bytes there must fit, one changed byte at any place must not, and the
  * patched game must fit again for a second attempt. */
 #include "config.h"
+#include "program.h"
 #include "career_hook.h"
 #include "event_hook.h"
 #include "live_bridge.h"
@@ -142,10 +143,21 @@ static void career_check_off(void)
     assert(!build_patch_plan(&c, &plan) && !plan.career_data && !plan.count);
 }
 
+/* The table for an eboot.bin in a backports folder fits the clean game, and an original copy differs in its blocks only. */
+static void clean_table(const char *path)
+{
+    ProgramResult r;
+    unsigned blocks = 0;
+    for (unsigned i = 0; i < clean_program.count; i++)
+        blocks += (unsigned)((clean_program.parts[i].size + PROGRAM_BLOCK - 1) / PROGRAM_BLOCK);
+    assert(!program_compare(path, &r) && (!r.differ || r.original) && r.blocks == blocks && blocks == 1491);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
     load(argv[1]);
+    clean_table(argv[1]);
     Config c = defaults();
     c.mask = FEATURE_BIT(PATCH_COUNT) - 1;
     c.units = 1;

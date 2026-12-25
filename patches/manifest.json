@@ -50,5 +50,10 @@
     "name": "Free camera in replays",
     "note": "No borders in photo mode",
     "source": "free_photo_camera"
+  },
+  {
+    "name": "Downshift at any speed",
+    "note": "With manual gears. The car rolls without engine braking until it is slow enough for that gear",
+    "source": "downshift_any_speed"
   }
 ]

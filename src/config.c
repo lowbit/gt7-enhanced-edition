@@ -212,7 +212,7 @@ static const OriginalBytes original_copy[] = {
      * Offline Mode wants none made, and the other copy holds its bytes already. */
     {0x00c34048, 3, {0xc1, 0xe1, 0x05}, 0},
     /* The SDK version, 13.00. The system has read it before the patches go in. */
-    {0x059e4c8a, 6, {0x59, 0x13, 0x35, 0x00, 0x00, 0x13}, 1},
+    {ORIGINAL_SDK_RVA + LIVE_IMAGE_BASE, SDK_BYTES, {0x59, 0x13, 0x35, 0x00, 0x00, 0x13}, 1},
 };
 static const OriginalBytes *original_bytes(const PatchOperation *op, const unsigned char *current)
 {
@@ -222,10 +222,14 @@ static const OriginalBytes *original_bytes(const PatchOperation *op, const unsig
             return &original_copy[i];
     return NULL;
 }
+int patch_site_clean(const PatchPlan *plan, size_t index, const unsigned char *current)
+{
+    return site_checksum(current, plan->operations[index].length) == plan->operations[index].clean;
+}
 int patch_site_ready(const PatchPlan *plan, size_t index, const unsigned char *current)
 {
     const PatchOperation *op = &plan->operations[index];
-    if (site_checksum(current, op->length) == op->clean || original_bytes(op, current))
+    if (patch_site_clean(plan, index, current) || original_bytes(op, current))
         return 1;
     for (size_t i = 0; i < op->length; i++)
     {
@@ -241,10 +245,21 @@ int patch_site_ready(const PatchPlan *plan, size_t index, const unsigned char *c
     }
     return 1;
 }
+int patch_site_original(const PatchPlan *plan, size_t index, const unsigned char *current)
+{
+    return original_bytes(&plan->operations[index], current) != NULL;
+}
+static int two_digits(unsigned char value) { return value < 0xa0 && (value & 15) < 10; }
+int patch_site_other_sdk(const PatchPlan *plan, size_t index, const unsigned char *current)
+{
+    /* The upper half of the PS4's number, then the PS5's: 59 13, 35 00 00 13 is 13.59 and 13.00.0035. */
+    return plan->operations[index].address == ORIGINAL_SDK_RVA + LIVE_IMAGE_BASE && plan->operations[index].length == SDK_BYTES &&
+           two_digits(current[0]) && current[1] == 0x13 && two_digits(current[2]) && !current[3] && two_digits(current[4]) && current[5] == 0x13;
+}
 int patch_site_stays(const PatchPlan *plan, size_t index, const unsigned char *current)
 {
     const OriginalBytes *original = original_bytes(&plan->operations[index], current);
-    return original && original->stays;
+    return (original && original->stays) || patch_site_other_sdk(plan, index, current);
 }
 static unsigned char *plan_bytes(PatchPlan *plan, size_t length)
 {
@@ -264,6 +279,7 @@ static int add_generated(PatchPlan *plan, uintptr_t address, const unsigned char
     memcpy(copy, bytes, length);
     return plan_add(plan, address, copy, length, name);
 }
+/* Only for a game loaded at LIVE_IMAGE_BASE: the stub compares a return address. */
 static int add_country(PatchPlan *plan, int country)
 {
     const uint32_t site = 0x3b97047;
@@ -282,7 +298,6 @@ static int add_country(PatchPlan *plan, int country)
     put32(stub + sizeof(stub) - 4,
           (int32_t)(site + sizeof(jump) - (COUNTRY_CAVE + sizeof(stub))));
     put32(jump + 1, (int32_t)(COUNTRY_CAVE - (site + 5)));
-    plan->fixed_base = 1; /* the stub compares a return address */
     return add_generated(plan, COUNTRY_CAVE, stub, sizeof(stub), "Player country") ||
            add_generated(plan, site, jump, sizeof(jump), "Player country");
 }

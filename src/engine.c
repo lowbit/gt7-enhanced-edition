@@ -15,7 +15,9 @@
 #include "live_bridge.h"
 #include "hud_tree.h"
 #include "live_blob.h"
+#include "overlay.h"
 #include "paths.h"
+#include "title.h"
 #include "wheel_patch.h"
 #include <ps5/kernel.h>
 #include <ps5/mdbg.h>
@@ -38,9 +40,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
-#include <string.h>
 #include <signal.h>
-#include <unistd.h>
+#include <time.h>
 #include <errno.h>
 #include <dlfcn.h>
 typedef struct
@@ -111,7 +112,11 @@ enum
     LAUNCH_RUNTIME,
     LAUNCH_APPLIED,
     LAUNCH_UNCHANGED,
-    LAUNCH_CLOSED
+    LAUNCH_CLOSED,
+    LAUNCH_OTHER_COPY,
+    LAUNCH_OVERLAID,
+    LAUNCH_CHANGED,
+    LAUNCH_UNSEEN
 };
 /* What did not go in at the last launch, "" when everything did. */
 static pthread_mutex_t launch_failure_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -141,12 +146,14 @@ static const char *const launch_stages[] = {
     "unsupported game version", "game module unavailable", "saved configuration unavailable",
     "patch generation failed", "patch write failed", "runtime loader install failed",
     "installing split wheel offsets",
-    "saved patches applied", "all patches disabled", "closed: patches only in part"};
+    "saved patches applied", "all patches disabled", "closed: patches only in part",
+    "the other copy of GT7", "a backports folder keeps the patches out",
+    STAGE_CHANGED, "closed: a drive did not answer"};
 static unsigned firmware_version(void);
 /* The public TitleDir registration entry point is available before firmware
  * 12.  On 12+ AppInstallAll must be bridged to ShellCore's internal TitleDir
  * handler.  These verified RVAs are from ShadowMountPlus's generated
- * per-firmware table through 13.60. Keep the firmware exact: similar
+ * per-firmware table. Keep the firmware exact: similar
  * ShellCore revisions can move the cave or dispatcher by a few hundred bytes. */
 typedef struct
 {
@@ -165,6 +172,13 @@ static const IconProfile icon_profiles[] = {
     {0x1340, 0x3200a0, 0x31d150, 0x1961b70}, /* 13.40 */
     {0x1342, 0x3200a0, 0x31d150, 0x1961b70}, /* 13.42 */
     {0x1360, 0x320c40, 0x31dcf0, 0x1962700}, /* 13.60 */
+    {0x1400, 0x31cf30, 0x31a1a0, 0x19844b0}, /* 14.00 */
+    {0x1410, 0x31cf30, 0x31a1a0, 0x19844b0}, /* 14.10 */
+    {0x1420, 0x31cd30, 0x319fa0, 0x19864f0}, /* 14.20 */
+    {0x1422, 0x31cd30, 0x319fa0, 0x19864f0}, /* 14.22 */
+    {0x1423, 0x31cd30, 0x319fa0, 0x19864f0}, /* 14.23 */
+    {0x1440, 0x31cdc0, 0x31a030, 0x1986560}, /* 14.40 */
+    {0x1442, 0x31cdc0, 0x31a030, 0x1986560}, /* 14.42 */
 };
 static const IconProfile *icon_profile(void)
 {
@@ -174,24 +188,29 @@ static const IconProfile *icon_profile(void)
             return &icon_profiles[i];
     return NULL;
 }
-int gt7_firmware_known(void) { return icon_profile() != NULL; }
-static void engine_log(const char *stage)
+/* Below 12.00 the icon needs no place in ShellCore. */
+int gt7_firmware_known(void) { return firmware_version() < 0x1200 || icon_profile(); }
+/* Nobody has seen GT7 EE change ShellCore for its icon there. */
+int gt7_icon_on_request(void) { return firmware_version() >= 0x1400; }
+/* On the disk before anything else happens: when the PS5 switches itself off,
+ * the last line says how far it came (startup-before.log at the next start). */
+static void log_line(const char *line)
 {
     FILE *f = fopen(DATA_DIR "/startup.log", "a");
     if (f)
     {
-        fprintf(f, "%s\n", stage);
+        fprintf(f, "%s\n", line);
+        fflush(f);
+        fsync(fileno(f));
         fclose(f);
     }
 }
+static void engine_log(const char *stage) { log_line(stage); }
 static void engine_log_result(const char *stage, long result)
 {
-    FILE *f = fopen(DATA_DIR "/startup.log", "a");
-    if (f)
-    {
-        fprintf(f, "%s: %ld (0x%lx)\n", stage, result, (unsigned long)result);
-        fclose(f);
-    }
+    char line[256];
+    snprintf(line, sizeof(line), "%s: %ld (0x%lx)", stage, result, (unsigned long)result);
+    log_line(line);
 }
 static int verified_write(pid_t pid, uintptr_t address, const void *data, size_t size);
 static unsigned firmware_version(void) { return kernel_get_fw_version() >> 16; }
@@ -228,6 +247,45 @@ static int stopped_swap(uintptr_t address, const void *expected, const void *dat
     return r;
 }
 static int read_mem(pid_t pid, uintptr_t address, void *data, size_t size) { return mdbg_copyout(pid, address, data, size); }
+/* Up to 13.60 kstuff has the console keep all of GT7's memory from its start on
+ * (fix_app_wire_flag in kstuff-ng). Its builds for 14.x cannot, so there each
+ * page is locked before it is written: one that is dropped comes back with the
+ * game's own bytes, and Offline Mode in parts could spoil a save. Asked once a
+ * page: the call goes through a thread of the game. With the lock held. 0, or -1. */
+static struct
+{
+    pid_t pid;
+    unsigned count;
+    uint32_t page[1024];
+} kept;
+static int keep_pages(pid_t pid, uintptr_t address, size_t size)
+{
+    static int said;
+    if (firmware_version() < 0x1400 || pid == shell)
+        return 0;
+    if (kept.pid != pid)
+    {
+        kept.pid = pid;
+        kept.count = 0;
+    }
+    for (uintptr_t page = address >> 14; page <= (address + size - 1) >> 14; page++)
+    {
+        unsigned i = 0;
+        while (i < kept.count && kept.page[i] != page)
+            i++;
+        if (i < kept.count)
+            continue;
+        int result = sdk_lock_memory(pid, page << 14, 1);
+        if (result && result != said)
+            engine_log_result("GT7: memory not locked, error", result);
+        said = result;
+        if (result)
+            return -1;
+        if (kept.count < sizeof(kept.page) / sizeof(kept.page[0]))
+            kept.page[kept.count++] = (uint32_t)page;
+    }
+    return 0;
+}
 /* Fault target pages in, then copy through the direct map; mdbg_copyin cannot
  * write executable pages on this firmware. Handle large pages and boundaries. */
 static int write_locked(pid_t pid, uintptr_t address, const void *data, size_t size)
@@ -237,7 +295,7 @@ static int write_locked(pid_t pid, uintptr_t address, const void *data, size_t s
         return -1;
     int r = read_mem(pid, address, probe, size);
     free(probe);
-    if (r)
+    if (r || keep_pages(pid, address, size))
         return -1;
     uintptr_t proc = kernel_get_proc(pid);
     if (!proc)
@@ -409,6 +467,40 @@ static int find_module(pid_t pid, const char *needle, Module *out)
     }
     return -1;
 }
+/* Why nothing goes into this GT7 (overlay.h), or NULL. Settled once for each
+ * start of the game: moving the files while it runs changes nothing about it.
+ * The launch hook asks twice for a start. A no from the first time stays, so
+ * that the start waits for a slow drive only once. */
+enum
+{
+    ASKED_LATER,
+    ASKED_FIRST,
+    ASKED_AGAIN
+};
+static const char *process_overlaid(pid_t pid, const char *title, int when)
+{
+    static pthread_mutex_t settled = PTHREAD_MUTEX_INITIALIZER;
+    static pid_t settled_pid;
+    static const char *settled_reason;
+    pthread_mutex_lock(&settled);
+    int known = pid == settled_pid && when != ASKED_FIRST;
+    const char *reason = known ? settled_reason : NULL;
+    pthread_mutex_unlock(&settled);
+    if (reason || (known && when == ASKED_LATER))
+        return reason;
+    /* The thread that looks keeps the name, longer than a caller's own text may last. */
+    reason = overlay_look(strcmp(title, TITLE_EUROPE) ? TITLE_USUAL : TITLE_EUROPE, OVERLAY_LAUNCH);
+    pthread_mutex_lock(&settled);
+    /* Another thread may have asked meanwhile: a no stays. */
+    if (pid != settled_pid || when == ASKED_FIRST || !settled_reason)
+    {
+        settled_pid = pid;
+        settled_reason = reason;
+    }
+    reason = settled_reason;
+    pthread_mutex_unlock(&settled);
+    return reason;
+}
 /* The running, supported GT7 (01.710.000) and the base of its executable. */
 static int game_process(pid_t *pid, uintptr_t *base)
 {
@@ -438,9 +530,9 @@ static int game_process(pid_t *pid, uintptr_t *base)
             char version[32] = {0};
             int gai = sceKernelGetAppInfo(k->ki_pid, &app);
             /* Another game's modules are never looked at. */
-            int other = gai || strcmp(app.title_id, "PPSA01317");
+            int other = gai || strcmp(app.title_id, title_id());
             int pvs = other ? 1 : sceShellCoreUtilGetAppLaunchedParamString(app.app_id, "CONTENT_VERSION", version, sizeof(version));
-            int mm = pvs || strcmp(version, "01.710.000") ? 1 : main_module(k->ki_pid, &game);
+            int mm = pvs || strcmp(version, "01.710.000") || process_overlaid(k->ki_pid, app.title_id, ASKED_LATER) ? 1 : main_module(k->ki_pid, &game);
             snprintf(diag, sizeof(diag), "pid=%d gai=%d title=%.9s pvs=%d ver=%.9s mm=%d base=%#lx size=%#lx",
                      (int)k->ki_pid, gai, gai ? "?" : app.title_id, pvs, pvs ? "?" : version, mm,
                      mm ? 0UL : (unsigned long)game.mapbase, mm ? 0UL : (unsigned long)game.mapsize);
@@ -506,6 +598,7 @@ static int live_publish(pid_t pid, uintptr_t control, uintptr_t entry)
 }
 /* Whether the code the live bridge relies on is GT7's own and its place is
  * empty or already ours. Checked before any patch is written. */
+/* 0, -1 when other bytes are there than the game's, 1 when that cannot be read. */
 static int live_check(pid_t pid, uintptr_t base)
 {
     static const unsigned char expected[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x10};
@@ -515,7 +608,7 @@ static int live_check(pid_t pid, uintptr_t base)
         read_mem(pid, base + LIVE_BOOT_RVA, padding, sizeof(padding)))
     {
         engine_log("Live: read failed");
-        return -1;
+        return 1;
     }
     if (memcmp(code, expected, sizeof(expected)))
     {
@@ -2639,7 +2732,8 @@ int gt7_free_camera_read(Gt7FreeCamera *out)
     float normal, fast, vertical;
     int32_t displacements[2], horizontal_disp;
     uint32_t horizontal_slot;
-    if (!out || game_process(&pid, &base) ||
+    /* The addresses above are for this place; anywhere else may be no memory of GT7 at all. */
+    if (!out || game_process(&pid, &base) || base != LIVE_IMAGE_BASE ||
         camera_horizontal_read(pid, 0, &horizontal_disp, &horizontal_slot, &normal) ||
         camera_horizontal_read(pid, 1, &horizontal_disp, &horizontal_slot, &fast) ||
         camera_vertical_read(pid, displacements, &vertical))
@@ -2795,6 +2889,7 @@ enum
     HOOK_STUCK    /* it leads to our place, the code is gone and it cannot be taken back */
 };
 static atomic_int hook_state, hook_locked;
+static atomic_int hook_matches = -1, hook_pointers = -1; /* what the last search found, -1 before the first */
 static atomic_uint hook_repairs, hook_failures; /* failures: looks in a row that did not find it in */
 static int hook_was_in; /* in this ShellCore or the one before */
 static _Atomic(const char *) hook_problem = "";
@@ -2863,6 +2958,57 @@ enum
     FOUND_OTHER = 1,
     FOUND_STUCK = 2
 };
+/* The callback was not found by its bytes. The report then gets what looks like
+ * it, so that the next version can know it: a function that keeps its second and
+ * third argument, asks for 0x18 bytes at once and is pointed to from ShellCore's
+ * data. The place, the number of pointers and the first 48 bytes. Once is enough. */
+static void hook_describe(const unsigned char *image)
+{
+    static const unsigned char start[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53}, asks[] = {0xbf, 0x18, 0, 0, 0};
+    enum
+    {
+        BYTES = 48
+    };
+    static int done;
+    if (done)
+        return;
+    done = 1;
+    char line[200];
+    snprintf(line, sizeof(line), "Hook: ShellCore size=%#lx table=%#lx size=%#lx", (unsigned long)module.mapsize, (unsigned long)(module.eh_frame - module.mapbase), (unsigned long)module.eh_frame_size);
+    log_line(line);
+    unsigned looked = 0, listed = 0;
+    for (size_t i = 0; i + BYTES <= module.mapsize && looked < 32 && listed < 6; i++)
+    {
+        const unsigned char *at = image + i;
+        if (at[0] != start[0] || memcmp(at, start, sizeof(start)))
+            continue;
+        int size = 0, second = 0, third = 0;
+        for (unsigned j = sizeof(start); j + sizeof(asks) <= BYTES; j++)
+        {
+            size |= !memcmp(at + j, asks, sizeof(asks));
+            second |= at[j] == 0x49 && at[j + 1] == 0x89 && (at[j + 2] & 0xf8) == 0xf0;
+            third |= at[j] == 0x49 && at[j + 1] == 0x89 && (at[j + 2] & 0xf8) == 0xd0;
+        }
+        if (!size || !second || !third)
+            continue;
+        looked++;
+        unsigned pointers = 0;
+        for (size_t j = 0; j + 8 <= module.mapsize; j += 8)
+        {
+            uintptr_t value;
+            memcpy(&value, image + j, 8);
+            pointers += value == module.mapbase + i;
+        }
+        if (!pointers)
+            continue;
+        listed++;
+        int n = snprintf(line, sizeof(line), "Hook: candidate %#lx pointers=%u bytes", (unsigned long)i, pointers);
+        for (unsigned j = 0; j < BYTES; j++)
+            n += snprintf(line + n, sizeof(line) - (size_t)n, j % 8 ? "%02x" : " %02x", at[j]);
+        log_line(line);
+    }
+    engine_log_result("Hook: candidates looked at", looked);
+}
 /* Finds the callback and the pointer to it, and leaves the pointer at the
  * callback. A payload that is gone may have left it at its hook. That is taken
  * back when it is certain: the code there is ours (GT7Patcher 0.41 has the same)
@@ -2946,8 +3092,12 @@ static int hook_find(int only_lost)
                 leading++;
             }
         }
+    atomic_store(&hook_matches, (int)matches);
+    atomic_store(&hook_pointers, (int)(pointers + leading));
     unsigned char code[sizeof(hook_blob)];
     memcpy(code, image + (module.eh_frame - module.mapbase), sizeof(code));
+    if (matches != 1 || pointers > 1)
+        hook_describe(image);
     free(image);
     if (matches != 1 || pointers > 1)
         return NOT_FOUND;
@@ -2955,7 +3105,10 @@ static int hook_find(int only_lost)
     uintptr_t imports[9] = {callback};
     for (unsigned i = 0; i < 7; i++)
         if (!(imports[i + 1] = kernel_dynlib_dlsym(shell, 0x2001, names[i])))
+        {
+            engine_log_result("Hook: a function that it calls is not in ShellCore, number", i);
             return NOT_FOUND;
+        }
     /* The launch hook never calls this import, but the icon hook in the same
      * bridge does.  Select it by exact firmware when the profile is known. */
     const IconProfile *profile = icon_profile();
@@ -3248,8 +3401,8 @@ static void patch_failed(char *failed, size_t size, const char *name, const char
     snprintf(line, sizeof(line), "Patch failed: %s at %#lx", failed, (unsigned long)address);
     engine_log(line);
 }
-/* One more place of the game that was compared with the clean one. */
-static void count_place(LaunchCheck *check, const char *name, uintptr_t address, int fits)
+/* One more place of the game that was compared with the clean one; what is there, when that is known. */
+static void count_place(LaunchCheck *check, const char *name, uintptr_t address, int fits, const unsigned char *found, size_t length)
 {
     PlaceCheck *p = check->features;
     while (p < check->features + check->count && strcmp(p->name, name))
@@ -3265,12 +3418,64 @@ static void count_place(LaunchCheck *check, const char *name, uintptr_t address,
     if (fits)
         return;
     if (p->wrong < CHECK_ADDRESSES)
+    {
         p->address[p->wrong] = (uint32_t)address;
+        p->size[p->wrong] = (unsigned char)(length < CHECK_BYTES ? length : CHECK_BYTES);
+        memcpy(p->found[p->wrong], found, p->size[p->wrong]);
+    }
     p->wrong++;
+}
+/* A place of the plan with the bytes that are there. 1 when it fits. A patch that is in it already came with the
+ * game's files or from another payload: that is counted, for the report. An SDK version that nobody has seen is
+ * left to check_sdk. */
+static int check_place(LaunchCheck *check, const PatchPlan *plan, size_t index, const unsigned char *found)
+{
+    const PatchOperation *op = &plan->operations[index];
+    int fits = patch_site_ready(plan, index, found), original = patch_site_original(plan, index, found);
+    if (op->address - LIVE_IMAGE_BASE == ORIGINAL_SDK_RVA && op->length == SDK_BYTES)
+        memcpy(check->sdk, found, SDK_BYTES);
+    else
+        check->original |= original;
+    if (!fits && patch_site_other_sdk(plan, index, found))
+    {
+        check->sdk_of = op->name;
+        return 1;
+    }
+    count_place(check, op->name, op->address - LIVE_IMAGE_BASE, fits, found, op->length);
+    if (fits && !original && !patch_site_clean(plan, index, found))
+        for (unsigned i = 0; i < check->count; i++)
+            check->features[i].patched += !strcmp(check->features[i].name, op->name);
+    return fits;
+}
+/* Once every place was looked at: does the SDK version that nobody has seen fit? Only in an original copy, where no
+ * other place was changed and none holds a patch. When one could not be read, it is no reason to close GT7. */
+static struct
+{
+    pid_t pid; /* the game it was said for: its places hold our own patches at a second attempt */
+    unsigned char sdk[SDK_BYTES];
+} sdk_fits;
+_Static_assert(sizeof(((LaunchCheck *)0)->sdk) == SDK_BYTES, "room for the SDK version");
+static int check_sdk(pid_t pid, LaunchCheck *check)
+{
+    if (!check->sdk_of)
+        return 1;
+    int fits = check->original || check->stopped;
+    for (unsigned i = 0; i < check->count; i++)
+        fits &= !check->features[i].wrong && !check->features[i].patched;
+    fits |= sdk_fits.pid == pid && !memcmp(sdk_fits.sdk, check->sdk, SDK_BYTES);
+    count_place(check, check->sdk_of, ORIGINAL_SDK_RVA, fits, check->sdk, SDK_BYTES);
+    check->sdk_of = NULL;
+    if (fits && !check->stopped)
+    {
+        sdk_fits.pid = pid;
+        memcpy(sdk_fits.sdk, check->sdk, SDK_BYTES);
+    }
+    return fits;
 }
 enum
 {
-    HALF_PATCHED = -2
+    HALF_PATCHED = -2,
+    CHANGED_COPY = -3
 };
 /* What went into the code of the running GT7, for places_check. pid is 0 while
  * this is being written: who reads looks at it before and after. */
@@ -3305,7 +3510,8 @@ static void places_remember(uintptr_t base, const PatchRecord *records, size_t c
         memcpy(places.place[places.count++].old, p->original + at, size);
     }
 }
-/* 0, -1 with the game as it was, or HALF_PATCHED: writing failed and so did
+/* 0, -1 with the game as it was, CHANGED_COPY: the same, because a place holds
+ * other bytes than it should, or HALF_PATCHED: writing failed and so did
  * putting the old bytes back. check: every place is counted, also after the
  * first one that does not fit.
  * The clock's place is `clock`, 0 when it was not found. Everything under one
@@ -3314,10 +3520,10 @@ static int apply_locked(pid_t pid, const Module *game, const PatchPlan *plan, ui
                         char *failed, size_t failed_size, int *patched, LaunchCheck *check)
 {
     static const unsigned char clock_bytes[] = {0xbf, 0, 0, 0, 0};
-    static const char changed[] = "does not fit: the game files were changed before. Use the file cleaner on the web page";
+    static const char changed[] = "does not fit: other bytes are there than in the clean game", unread[] = "could not be checked";
     PatchRecord *records = calloc(PATCH_PLAN_MAX_OPERATIONS, sizeof(*records));
     size_t count = 0, applied = 0;
-    int result = -1, fits = 1;
+    int result = -1, fits = 1, stays = 0;
     atomic_store(&places.pid, 0);
     if (!records)
     {
@@ -3325,16 +3531,18 @@ static int apply_locked(pid_t pid, const Module *game, const PatchPlan *plan, ui
         return -1;
     }
     /* Every site is checked before anything is written. */
-    if (plan->fixed_base && game->mapbase != LIVE_IMAGE_BASE)
-    {
-        patch_failed(failed, failed_size, "Player country", "does not fit: GT7 was loaded at another address", game->mapbase);
-        goto done;
-    }
     if (plan->live_bridge || plan->wheel_runtime)
     {
         const char *name = plan->live_bridge ? "Race Display" : "More wheel offsets";
-        fits = !live_check(pid, game->mapbase);
-        count_place(check, name, LIVE_BOOT_RVA, fits);
+        int found = live_check(pid, game->mapbase);
+        if (found > 0)
+        {
+            patch_failed(failed, failed_size, name, unread, game->mapbase + LIVE_BOOT_RVA);
+            check->stopped = 1;
+            goto done;
+        }
+        fits = !found;
+        count_place(check, name, LIVE_BOOT_RVA, fits, (const unsigned char *)"", 0);
         if (!fits)
             patch_failed(failed, failed_size, name, changed, game->mapbase + LIVE_BOOT_RVA);
     }
@@ -3355,15 +3563,14 @@ static int apply_locked(pid_t pid, const Module *game, const PatchPlan *plan, ui
         if (transaction_record(pid, &records[count], address, replacement, length, op->name))
         {
             if (fits)
-                patch_failed(failed, failed_size, op->name, "could not be checked", address);
+                patch_failed(failed, failed_size, op->name, unread, address);
             check->stopped = 1;
             goto done;
         }
         count++;
         if (op->type != PATCH_OPERATION_BYTES)
             continue;
-        int ready = patch_site_ready(plan, i, records[count - 1].original);
-        count_place(check, op->name, op->address - LIVE_IMAGE_BASE, ready);
+        int ready = check_place(check, plan, i, records[count - 1].original);
         if (!ready && fits)
             patch_failed(failed, failed_size, op->name, changed, address);
         fits &= ready;
@@ -3371,11 +3578,28 @@ static int apply_locked(pid_t pid, const Module *game, const PatchPlan *plan, ui
         {
             free(records[--count].original);
             records[count].original = NULL;
-            engine_log("GT7: an original copy, its SDK version stays");
+            stays = 1;
         }
+    }
+    if (!check_sdk(pid, check))
+    {
+        if (fits)
+            patch_failed(failed, failed_size, "Offline Mode", changed, game->mapbase + ORIGINAL_SDK_RVA);
+        fits = 0;
     }
     if (!fits)
         goto done;
+    if (stays)
+        engine_log("GT7: an original copy, its SDK version stays");
+    kept.pid = 0; /* another game, also with the number of the one before */
+    for (size_t i = 0; i < count; i++)
+        if (keep_pages(pid, records[i].address, records[i].length))
+        {
+            snprintf(failed, failed_size, "The PS5 did not lock the memory of GT7, so nothing went in");
+            goto done;
+        }
+    if (kept.pid == pid)
+        engine_log_result("Launch: pages of GT7 locked", kept.count);
     for (applied = 0; applied < count; applied++)
         if (verified_write(pid, records[applied].address, records[applied].replacement,
                            records[applied].length))
@@ -3395,7 +3619,7 @@ static int apply_locked(pid_t pid, const Module *game, const PatchPlan *plan, ui
 done:
     transaction_free(records, count);
     free(records);
-    return result;
+    return fits ? result : CHANGED_COPY;
 }
 /* Can GT7's own pages come back with their old bytes, as ShellCore's did? A few
  * places every half minute, only read, said once for each game. */
@@ -3405,7 +3629,7 @@ static void places_check(void)
     static int said;
     AppInfo app;
     int pid = atomic_load(&places.pid);
-    if (!pid || pid == said || sceKernelGetAppInfo(pid, &app) || strcmp(app.title_id, "PPSA01317"))
+    if (!pid || pid == said || sceKernelGetAppInfo(pid, &app) || strcmp(app.title_id, title_id()))
         return;
     for (unsigned i = 0; i < 32 && places.count; i++, next++)
     {
@@ -3441,35 +3665,154 @@ static int apply_patch_plan(pid_t pid, const Module *game, const PatchPlan *plan
     sdk_unlock();
     return result;
 }
+/* 0 when this GT7 is gone, -1 when the system did not take the order, 1 when it
+ * did and GT7 is still there after that many quarters of a second. */
+static int close_game(int pid, unsigned quarters)
+{
+    AppInfo app;
+    for (unsigned i = 0; !sceKernelGetAppInfo(pid, &app) && title_is_gt7(app.title_id); i++)
+    {
+        if (!i && sceSystemServiceKillApp((int)app.app_id, -1, 0, 0))
+            return -1;
+        if (i == quarters)
+            return 1;
+        usleep(250000);
+    }
+    return 0;
+}
+int gt7_close_game(int pid) { return close_game(pid, 40) ? -1 : 0; }
+/* Closes a GT7 that has only just started. The system may not know it yet, so it
+ * is asked for 5 seconds. When GT7 is still there 5 seconds after the order, it
+ * gets one more, and that was all. */
+static int close_started(pid_t pid)
+{
+    int result = -1;
+    for (int refused = 0, orders = 0; result && refused < 10 && orders < 2;)
+    {
+        result = close_game(pid, 20);
+        orders += result > 0;
+        if (result < 0)
+        {
+            refused++;
+            usleep(500000);
+        }
+    }
+    return result;
+}
 /* A GT7 with a part of its patches must not go on: Offline Mode could save
  * without its checks. */
 static pid_t half_patched;
 static void close_half_patched(void)
 {
-    pid_t pid = half_patched;
-    int closed = 0;
+    int closed = !close_started(half_patched);
     half_patched = 0;
-    /* The system may not know a game yet that is just starting. */
-    for (int i = 0; i < 10 && !closed; i++)
-    {
-        closed = !gt7_close_game(pid);
-        if (!closed)
-            usleep(500000);
-    }
     if (!closed)
         set_launch_failure("The patches went in only in part. Close GT7 and start it again");
     notify(closed ? "GT7 EE: GT7 was closed because its patches went in only in part. Start it again."
                   : "GT7 EE: The patches went in only in part. Do not play: close GT7 and start it again.");
 }
+/* A GT7 with other bytes than the clean game's must not go on either. It can be
+ * an old offline patch in the files, which works by itself and can empty the
+ * online save; GT7 opens that 8 to 9 seconds after its process begins. It can be
+ * another payload, too, that changed the game in memory, or a copy nobody here has
+ * seen: from here they look the same. Every start that finds one comes here. */
+static pid_t changed_copy;
+static const struct
+{
+    const char *closed, *open; /* why, once it is gone, and when it could not be closed */
+    int stage;
+} closings[] = {
+    {"This GT7 is not the copy that GT7 EE knows. It was closed to protect your online career",
+     "This GT7 is not the copy that GT7 EE knows and could not be closed. Close it now to protect your online career", LAUNCH_CHANGED},
+    {"The eboot.bin in a backports folder is not the one that GT7 EE knows. GT7 was closed to protect your online career",
+     "The eboot.bin in a backports folder is not the one that GT7 EE knows. Close GT7 now to protect your online career", LAUNCH_CHANGED},
+    {"A drive took too long to answer, so GT7 was not checked and was closed to protect your online career. Wait a moment, then start it again",
+     "A drive took too long to answer, so GT7 was not checked. Close it now to protect your online career. Wait a moment, then start it again", LAUNCH_UNSEEN}};
+enum
+{
+    IN_THE_GAME,
+    IN_A_FOLDER,
+    NOT_LOOKED
+};
+static int closing; /* why changed_copy is to be closed */
+#define OPEN_MOST 5000 /* ms from the report of the start to the order to close */
+static double reported;   /* when it came */
+static _Atomic(uintptr_t) before_close;
+void gt7_engine_before_close(int (*call)(unsigned milliseconds)) { atomic_store(&before_close, (uintptr_t)call); }
+static double milliseconds_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
+}
+static int apply_gt7(pid_t pid, int final_attempt);
+static void close_changed_copy(void)
+{
+    pid_t pid = changed_copy;
+    changed_copy = 0;
+    /* Looked at twice: a game that was not quite loaded yet is no changed one. */
+    usleep(200000);
+    (void)apply_gt7(pid, 1);
+    if (!changed_copy)
+        return;
+    changed_copy = 0;
+    if (closing == NOT_LOOKED)
+        engine_log("Launch: a drive does not answer, GT7 was not checked and is to be closed");
+    else
+        engine_log("Launch: this GT7 is not the known copy, it is to be closed");
+    int (*call)(unsigned) = (int (*)(unsigned))atomic_load(&before_close);
+    double left = reported + OPEN_MOST - milliseconds_now();
+    int expected = call && call(left > 0 ? (unsigned)left : 0);
+    int closed = !close_started(pid);
+    if (!closed)
+        engine_log("Launch: GT7 could not be closed");
+    const char *why = closed ? closings[closing].closed : closings[closing].open;
+    set_launch_failure(why);
+    atomic_store(&launch_stage, closings[closing].stage);
+    if (!closed || !expected)
+        notify("GT7 EE: %s.%s", why, closed && closing != NOT_LOOKED ? " The GT7 EE page says what to do." : "");
+}
+/* For a start whose patches are without Offline Mode, or that gets none: an old
+ * patch works whatever is turned on here, and it is in Offline Mode's places that
+ * it shows. Nothing is written. 1 when one of them holds bytes that no known game
+ * has there; one that cannot be read says nothing about the others. */
+static int offline_changed(pid_t pid, uintptr_t base, LaunchCheck *check)
+{
+    Config only = defaults();
+    only.mask = FEATURE_BIT(FEATURE_OFFLINE_MODE);
+    PatchPlan *plan = malloc(sizeof(*plan));
+    int changed = 0;
+    if (plan && !build_patch_plan(&only, plan))
+        for (size_t i = 0; i < plan->count; i++)
+        {
+            const PatchOperation *op = &plan->operations[i];
+            static unsigned char now[8192]; /* only the launch service comes here */
+            if (op->length > sizeof(now) || read_mem(pid, base + op->address - LIVE_IMAGE_BASE, now, op->length))
+            {
+                check->stopped = 1;
+                continue;
+            }
+            changed |= !check_place(check, plan, i, now);
+        }
+    changed |= !check_sdk(pid, check);
+    free(plan);
+    set_launch_check(check);
+    if (!changed)
+        return 0;
+    changed_copy = pid;
+    return 1;
+}
 static int apply_gt7(pid_t pid, int final_attempt)
 {
     AppInfo app = {0};
-    char version[32] = {0};
+    char version[32] = {0}, failure[PATCH_FAILURE_SIZE] = "";
     Module game;
     LaunchCheck check = {0};
     set_launch_check(&check);
     dealers_forget();
-    if (sceKernelGetAppInfo(pid, &app) || strcmp(app.title_id, "PPSA01317"))
+    if (!final_attempt)
+        sdk_fits.pid = 0; /* another game, also with the number of the one before */
+    if (sceKernelGetAppInfo(pid, &app) || !title_is_gt7(app.title_id))
     {
         atomic_store(&launch_stage, LAUNCH_NOT_GT7);
         return 0;
@@ -3484,6 +3827,46 @@ static int apply_gt7(pid_t pid, int final_attempt)
             notify("GT7 EE: patches skipped. This payload requires version 01.710.000.");
         return 0;
     }
+    int other = strcmp(app.title_id, title_id()) != 0;
+    const char *overlaid = process_overlaid(pid, app.title_id, final_attempt ? ASKED_AGAIN : ASKED_FIRST);
+    /* Nothing goes in then, but GT7 must not go on with an old patch either. Below
+     * OVERLAY_FIRMWARE its memory is not even read with a file in such a folder,
+     * which a drive that does not answer can hide. */
+    int slow = overlaid && !strcmp(overlaid, OVERLAY_SLOW), touch = !overlaid || !overlay_any_counts();
+    closing = !touch ? NOT_LOOKED : overlaid && !slow ? IN_A_FOLDER : IN_THE_GAME;
+    if (slow && !touch)
+    {
+        changed_copy = pid;
+        return 1;
+    }
+    if ((other || overlaid) && touch && !main_module(pid, &game) && game.mapbase)
+    {
+        check.base = game.mapbase;
+        if (offline_changed(pid, game.mapbase, &check))
+            return 1;
+    }
+    if (other)
+    {
+        /* Its saves were not copied, and what the payload remembers is about the one it was started for. */
+        atomic_store(&launch_stage, LAUNCH_OTHER_COPY);
+        int kept = !title_next(state_root, app.title_id);
+        snprintf(failure, sizeof(failure), "GT7 EE is set to %s, this is %s. %s", title_id(), app.title_id,
+                 kept ? "Close GT7 and restart the PS5: then it takes this one" : "It could not be changed");
+        set_launch_failure(failure);
+        if (final_attempt)
+            notify("GT7 EE: GT7 runs without patches. %s.", failure);
+        return 0;
+    }
+    if (overlaid)
+    {
+        engine_log("Launch: a backports folder keeps the patches out");
+        atomic_store(&launch_stage, LAUNCH_OVERLAID);
+        set_launch_failure(overlaid);
+        if (final_attempt)
+            notify("GT7 EE: GT7 runs without patches. %s.", overlaid);
+        return 0;
+    }
+    engine_log("Launch: GT7 is starting");
     if (main_module(pid, &game) || !game.mapbase)
     {
         atomic_store(&launch_stage, LAUNCH_MODULE);
@@ -3494,18 +3877,33 @@ static int apply_gt7(pid_t pid, int final_attempt)
                                : "GT7 EE: could not locate the game executable. Close GT7 and retry.");
         return 0;
     }
+    engine_log_result("Launch: GT7 is at", (long)game.mapbase);
+    check.base = game.mapbase;
+    set_launch_check(&check);
     Config config;
     if (load_config(state_root, &config))
     {
+        if (offline_changed(pid, game.mapbase, &check))
+            return 1;
         atomic_store(&launch_stage, LAUNCH_CONFIG);
         if (final_attempt)
             notify("GT7 EE: could not read saved patch choices. Close GT7 and save again.");
         return 0;
     }
+    /* Firmware 14.x loads GT7 somewhere else at each start. These hold addresses for the usual place. */
+    const unsigned fixed = FEATURE_BIT(FEATURE_RACE_INFO_DISPLAY) | FEATURE_BIT(FEATURE_WHEEL_OFFSETS);
+    int left_out = game.mapbase != LIVE_IMAGE_BASE && ((config.mask & fixed) || config.country >= 0);
+    if (left_out)
+    {
+        config.mask &= ~fixed;
+        config.country = -1;
+    }
     PatchPlan *plan = malloc(sizeof(*plan));
     if (!plan || build_patch_plan(&config, plan))
     {
         free(plan);
+        if (offline_changed(pid, game.mapbase, &check))
+            return 1;
         atomic_store(&launch_stage, LAUNCH_PREPARE);
         if (final_attempt)
             notify("GT7 EE: could not prepare patches.");
@@ -3518,12 +3916,29 @@ static int apply_gt7(pid_t pid, int final_attempt)
         memcpy(plan->career_data, &choices, sizeof(choices));
     }
     int patched = 0;
-    char failure[PATCH_FAILURE_SIZE] = "";
     int failed = apply_patch_plan(pid, &game, plan, failure, sizeof(failure), &patched, &check);
     set_launch_check(&check);
+    if (failed == CHANGED_COPY)
+        changed_copy = pid;
+    if (failed && check.stopped)
+    {
+        check.count = 0; /* counted anew */
+        check.sdk_of = NULL;
+    }
+    /* The patches are in first: nothing may hold them up. */
+    if (failed == CHANGED_COPY || ((!(config.mask & FEATURE_BIT(FEATURE_OFFLINE_MODE)) || (failed && check.stopped)) && offline_changed(pid, game.mapbase, &check)))
+    {
+        /* Closed by patch_service once ShellCore has its answer. */
+        free(plan);
+        return 1;
+    }
+    if (!failed)
+        engine_log("Launch: patches written");
     if (!failed && plan->skipped)
         strcpy(failure, "Race Display, More wheel offsets and Flag are left out while Car DLC is on");
-    int skipped = !failed && plan->skipped;
+    if (!failed && left_out)
+        strcpy(failure, "Race Display, More wheel offsets and Flag are left out on this firmware: it loads GT7 at another address");
+    int skipped = !failed && (plan->skipped || left_out);
     const char *dealers = dealers_prepare(!failed && config.mask & FEATURE_BIT(FEATURE_OFFLINE_MODE));
     if (dealers)
         engine_log(dealers);
@@ -3653,6 +4068,7 @@ static void *patch_service(void *unused)
         }
         if (n == sizeof(request) && request.pid > 0)
         {
+            reported = milliseconds_now();
             atomic_store(&launch_pid, request.pid);
             atomic_store(&launch_stage, LAUNCH_REQUESTED);
             atomic_fetch_add(&launch_requests, 1); /* last: who sees it does not see the stage before */
@@ -3660,6 +4076,8 @@ static void *patch_service(void *unused)
             send(fd, &ack, 1, 0);
         }
         close(fd);
+        if (changed_copy)
+            close_changed_copy();
         if (half_patched)
             close_half_patched();
         if (pending_wheel.pid)
@@ -3702,13 +4120,20 @@ void gt7_engine_hook(EngineHook *out)
     out->address = on && state == HOOK_IN ? bridge : 0;
     out->locked = out->address && atomic_load(&hook_locked);
     out->repairs = atomic_load(&hook_repairs);
+    out->matches = atomic_load(&hook_matches);
+    out->pointers = atomic_load(&hook_pointers);
     out->damaged = atomic_load(&damaged);
     if (sdk_hangs())
         out->problem = "The console does not answer. Restart the PS5";
     else if (out->damaged && !(on && state == HOOK_STUCK))
         out->problem = icon_left;
+    else if (on && (state == HOOK_FOREIGN || state == HOOK_STUCK || atomic_load(&hook_failures) >= 3))
+        out->problem = atomic_load(&hook_problem);
     else /* what is over in a moment is no problem */
-        out->problem = on && (state == HOOK_FOREIGN || state == HOOK_STUCK || atomic_load(&hook_failures) >= 3) ? atomic_load(&hook_problem) : "";
+    {
+        const char *overlaid = !on || state == HOOK_IN ? overlay_known(title_id()) : NULL; /* why nothing goes in */
+        out->problem = overlaid ? overlaid : "";
+    }
 }
 /* A GT7 that the launch hook did not report runs unchanged, and what is known is
  * about the start before it. A report that comes in meanwhile wins. */
@@ -3734,6 +4159,11 @@ void gt7_engine_launch_status(int running, unsigned *requests, int *pid, const c
         *pid = atomic_load(&launch_pid);
     if (stage)
         *stage = launch_stages[state];
+}
+int gt7_engine_launch_fits(int running)
+{
+    int stage = atomic_load(&launch_stage);
+    return running > 0 && atomic_load(&launch_pid) == running && (stage == LAUNCH_RUNTIME || stage == LAUNCH_APPLIED || stage == LAUNCH_UNCHANGED);
 }
 int gt7_engine_start(void)
 {
@@ -3834,23 +4264,6 @@ int gt7_engine_rescue(void)
     pthread_mutex_unlock(&hook_lock);
     return result == FOUND_STUCK ? -1 : 0;
 }
-int gt7_close_game(int pid)
-{
-    AppInfo app = {0};
-    if (sceKernelGetAppInfo(pid, &app) || strcmp(app.title_id, "PPSA01317"))
-        return -1;
-    if (sceSystemServiceKillApp((int)app.app_id, -1, 0, 0))
-        return -1;
-    for (int i = 0; i < 40; i++)
-    {
-        int now;
-        uintptr_t base;
-        if (gt7_game_pid(&now, &base) || now != pid)
-            return 0;
-        usleep(250000);
-    }
-    return -1;
-}
 int gt7_foreground_user(uint32_t *user)
 {
     *user = 0;
@@ -3877,9 +4290,9 @@ int gt7_launch_game(void)
     {
         context.structsize = sizeof(context);
         context.user_id = user;
-        return sceSystemServiceLaunchApp("PPSA01317", argv, &context);
+        return sceSystemServiceLaunchApp(title_id(), argv, &context);
     }
-    return sceSystemServiceLaunchApp("PPSA01317", argv, NULL);
+    return sceSystemServiceLaunchApp(title_id(), argv, NULL);
 }
 /* ShadowMountPlus may already own AppInstallAll. Its bridge deliberately
  * exposes one-shot title/base-directory immediates. Reuse it only after
@@ -4058,7 +4471,7 @@ static int register_icon(const IconProfile *profile, int (*install_all)(void *))
     }
     return -1;
 }
-int gt7_install_icon(void)
+int gt7_install_icon(int asked)
 {
     engine_log("Icon: checking installation");
     const char *marker = DATA_DIR "/icon-installed";
@@ -4069,6 +4482,18 @@ int gt7_install_icon(void)
             return 0;
         engine_log("Icon: stale installation marker removed");
         unlink(marker);
+    }
+    /* Before anything of an icon that is there is taken away. */
+    const IconProfile *profile = icon_profile();
+    if (!gt7_firmware_known())
+    {
+        engine_log("Icon: unsupported firmware profile");
+        return -1;
+    }
+    if (gt7_icon_on_request() && !asked)
+    {
+        engine_log("Icon: only on request on this firmware");
+        return 1;
     }
     void *install_library = app_inst_util();
     if (!install_library)
@@ -4117,19 +4542,13 @@ int gt7_install_icon(void)
             engine_log("Icon: TitleDir registration API unavailable");
             return -1;
         }
-        int result = install_title_dir("GTPS00001", "/user/app/GTPS00001", NULL);
+        int result = install_title_dir("GTPS00001", "/user/app/", NULL);
         engine_log_result("Icon: TitleDir registration result", result);
         if (result == 0 || (uint32_t)result == 0x80990002U)
         {
             mark_icon_installed();
             return 0;
         }
-        return -1;
-    }
-    const IconProfile *profile = icon_profile();
-    if (!profile)
-    {
-        engine_log("Icon: unsupported firmware profile");
         return -1;
     }
     pthread_mutex_lock(&hook_lock);

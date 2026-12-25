@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // What the payload knows (tools/mock_api.js has an example of every reply), and saving changes.
-const D = {status: null, mods: null, career: null, start: null, hud: null, lost: false, stopped: false};
+const D = {status: null, mods: null, career: null, start: null, hud: null, cleaner: null, lost: false, stopped: false};
 const DLC_TIED = ['race_info_display', 'wheel_offset_custom'];
 
 /* ---------- requests, one at a time ---------- */
@@ -151,7 +151,8 @@ function takeStatus(s) {
         if (s.gameRunning === 0 && dlg && dlg._leaves) closeDialog();
     }
     unreportedAt = s.gameRunning !== 1 || s.launch.pid ? 0 : unreportedAt || performance.now();
-    if (before && s.launch.failed && s.launch.failed !== before.launch.failed) note(s.launch.failed + '.');
+    // Not when the file cleaner had it closed: its screen says how it goes on.
+    if (before && s.launch.failed && s.launch.failed !== before.launch.failed && !(cleans() && s.gameRunning === 0)) note(s.launch.failed + '.');
     stateLine();
 }
 const running = () => D.status.gameRunning === 1;
@@ -166,6 +167,15 @@ async function getStart() {
     else lastBefore = null;
     D.start = s;
     startAt = performance.now();
+}
+// The cleaner on the PS5. Its files go into the report, too.
+const CLEANS = ['copying', 'reading', 'restoring', 'waiting', 'placing', 'undoing'];
+const cleans = () => D.cleaner && CLEANS.indexOf(D.cleaner.state) >= 0 ? D.cleaner.state : '';
+const cleaned = () => !!D.cleaner && D.cleaner.state === 'done';
+function takeCleaner(c) {
+    D.cleaner = c;
+    c.files.forEach(f => { if (f.kind !== 'missing') D.files[f.path] = {path: f.path, present: true, kind: f.kind, size: f.size, sha256: f.sha256}; });
+    stateLine();
 }
 async function getHud() { D.hud = await call('/api/live/hud/config'); hudAt = performance.now(); }
 
@@ -191,6 +201,7 @@ async function look() {
         if ((!D.mods || !modsAt || now - modsAt > (running() ? 5000 : 9000)) && modsSaver.idle()) {
             await optional(call('/api/mods').then(m => { if (modsSaver.idle()) takeMods(m); modsAt = performance.now(); }));
         }
+        if (!D.cleaner || cleans() || cleaned() || refused() || name === 'cleaner') await optional(call('/api/cleaner').then(takeCleaner));
         if (patch('race_info_display') && !hudBusy && (!D.hud || !hudAt || (name === 'hud' && now - hudAt > 4000))) await optional(getHud());
         else if (!patch('race_info_display')) D.hud = null;
     } catch (e) {
@@ -224,6 +235,8 @@ const NOT_IN = {
     'game module unavailable': 'GT7 could not be read at its start. Close it and start it again.',
     'saved configuration unavailable': 'Your settings could not be read. Change one here, then close GT7 and start it again.',
     'patch generation failed': 'The start could not be prepared. Close GT7 and start it again.',
+    'the other copy of GT7': 'This is not the copy that GT7 EE works with.',
+    'a backports folder keeps the patches out': 'The eboot.bin in a backports folder keeps your settings out.',
     'patch write failed': 'Your settings could not be put into the game. Close GT7 and start it again.',
 };
 // GT7 runs before the launch hook reports its start, a second or two as a rule. After ten it does not come any more.
@@ -233,9 +246,13 @@ const starting = () => D.starting || STARTING.indexOf(D.status.launch.stage) >= 
 const unreported = () => D.status.launch.requests
     ? ['GT7 is running unchanged', 'GT7 runs unchanged', 'GT7 is running unchanged', 'Your settings are not in. Close it and start it here.']
     : ['GT7 is running, settings not known', 'Settings not known', 'GT7 is running', 'It was started before GT7 EE, or without it. For your settings, close it and start it here.'];
-const ALL_OFF = 'all patches disabled', HALF_IN = 'closed: patches only in part', WHEELS_ONLY = 'More wheel offsets could not be installed';
+const ALL_OFF = 'all patches disabled', HALF_IN = 'closed: patches only in part', CHANGED = 'closed: places of GT7 do not fit', UNSEEN = 'closed: a drive did not answer', WHEELS_ONLY = 'More wheel offsets could not be installed';
+// Closed, and one more start can go well.
+const startAgain = () => D.status.launch.stage === HALF_IN || D.status.launch.stage === UNSEEN;
+// An eboot.bin in a backports folder, which GT7 EE does not know, or a drive that hides one: said before the start and after it.
+const inFolder = text => /backports folder/.test(text);
 // Left out as chosen, which is no problem (apply_gt7 in src/engine.c).
-const leftOut = () => / left out while Car DLC is on$/.test(D.status.launch.failed);
+const leftOut = () => / left out (while Car DLC is on$|on this firmware)/.test(D.status.launch.failed);
 // What went wrong with the settings at the last start, as a sentence, or ''.
 const launchProblem = () => { const l = D.status.launch; return leftOut() ? '' : l.failed ? l.failed + '.' : NOT_IN[l.stage] || ''; };
 // Why GT7 cannot be started with the settings now, '' when it can or will in a moment
@@ -251,11 +268,16 @@ function stateNow() {
     if (D.lost) return ['bad', 'No connection to the PS5', 'No connection'];
     if (job) return ['busy', `Working on the saves, ${job.percent} %`, `Saves, ${job.percent} %`];
     if (hookStuck()) return ['bad', 'Restart the PS5 now, start nothing before', 'Restart the PS5'];
+    if (cleans() === 'waiting' && running()) return ['warn', 'Close GT7 now, then the clean files go in', 'Close GT7 now'];
+    if (cleans() === 'copying') return ['busy', 'Copying the game files, GT7 opens and closes by itself', 'Copying the game files'];
+    if (cleans()) return ['busy', `Working on the game files, ${D.cleaner.percent} %`, `Game files, ${D.cleaner.percent} %`];
+    if (cleaned() && s.gameRunning !== 1) return ['good', 'The clean files are in, start GT7 again', 'Start GT7 again'];
     if (starting()) return ['busy', 'GT7 is starting', 'GT7 is starting'];
     const restart = /Restart the PS5/.test(l.failed);
     if (s.gameRunning === 1) {
         if (unreportedAt) return ['warn', ...unreported().slice(0, 2)];
-        if (l.stage === HALF_IN) return ['bad', 'Do not play: close GT7 and start it again', 'Close GT7 now'];
+        if (startAgain()) return ['bad', 'Do not play: close GT7 and start it again', 'Close GT7 now'];
+        if (l.stage === CHANGED) return ['bad', 'Close GT7 now, this copy is not known', 'Close GT7 now'];
         if (restart) return ['bad', 'GT7 is running unchanged, restart the PS5', 'Restart the PS5'];
         if (nothingIn()) return ['bad', 'GT7 is running without your settings', 'Settings are not in'];
         if (careerProblem()) return ['bad', 'GT7 could not load your career', 'Career not loaded'];
@@ -268,8 +290,10 @@ function stateNow() {
     if (D.career && D.career.auto.running) return ['busy', 'Making a backup', 'Making a backup'];
     if (s.gameRunning < 0) return ['warn', 'Not known if GT7 is running', 'GT7: not known'];
     if (restart || /Restart the PS5/.test(hookProblem())) return ['bad', 'Restart the PS5', 'Restart the PS5'];
-    if (hookProblem()) return ['bad', 'Not ready, the launch hook is not in', 'Not ready'];
-    if (l.stage === HALF_IN) return ['bad', 'GT7 was closed, start it again', 'GT7 was closed'];
+    if (hookProblem() && !(s.engineActive && inFolder(hookProblem()))) return ['bad', 'Not ready, the launch hook is not in', 'Not ready'];
+    if (startAgain()) return ['bad', 'GT7 was closed, start it again', 'GT7 was closed'];
+    if (l.stage === CHANGED) return ['bad', 'GT7 was closed, this copy is not known', 'GT7 was closed'];
+    if (hookProblem()) return ['bad', 'GT7 gets no settings now', 'No settings now'];
     if (launchProblem() || careerProblem()) return ['bad', 'The last start had a problem', 'Problem at the start'];
     return s.engineRunning ? ['good', 'Ready, GT7 is closed', 'Ready, GT7 is closed'] : s.engineActive ? ['warn', 'Getting ready', 'Getting ready'] : ['warn', 'Turned off, GT7 starts unchanged', 'Turned off'];
 }

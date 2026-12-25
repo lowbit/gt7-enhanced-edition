@@ -295,6 +295,13 @@ size_t gt7_parse_memory(const uint8_t *data, size_t len, const gt7_records *patt
     return out->count;
 }
 
+int gt7_broken_off(const gt7_records *r)
+{
+    static const uint8_t zeros[128];
+    const gt7_record *last = r->count ? &r->items[r->count - 1] : NULL;
+    return last && last->size >= sizeof(zeros) && !memcmp(last->body + last->size - sizeof(zeros), zeros, sizeof(zeros));
+}
+
 static void append_name(char *list, size_t cap, const char *name)
 {
     size_t n = strlen(list);

@@ -45,7 +45,7 @@ def main():
         "checksum": hashlib.sha256(elf).hexdigest(),
         "category": "Games",
         "author": REPO.split("/")[0],
-        "description": "Gran Turismo 7 offline, with your online career. For PPSA01317 01.710.000 only. "
+        "description": "Gran Turismo 7 offline, with your online career. For PPSA01317 and PPSA01316, version 01.710.000. "
                        "Load it before you start the game, never together with GT7Patcher.",
         "details_url": f"https://raw.githubusercontent.com/{REPO}/{tag}/README.md",
         "source": f"https://github.com/{REPO}",

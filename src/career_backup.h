@@ -11,7 +11,6 @@
 
 #include "career.h"
 
-#define GT7_TITLE "PPSA01317"
 #define OFFLINE_SAVE "sdimg_gt7offline"
 #define ONLINE_SAVE "sdimg_sce_sdmemory"
 #define NEW_BACKUP WORK_DIR "/backup"

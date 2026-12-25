@@ -1,7 +1,53 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// The file cleaner's list. The work happens in web/cleaner-worker.js, in a worker of the browser.
+// The file cleaner. On the PS5 the payload does the work (src/cleaner.c), with files chosen here web/cleaner-worker.js, in a worker of the browser.
+// Can the PS5 do it right now?
+const cleansHere = () => !!D.cleaner && !D.cleaner.blocked && D.cleaner.shadowmount === 1 && !running() && !cleans();
+function cleanHere() {
+    call('/api/cleaner/start', '').then(c => { takeCleaner(c); refresh(); wake(); }, e => dialog('The files cannot be cleaned now', esc(e.message), [['Close', closeDialog]]));
+}
+// What the first line of the screen says and does.
+function cleanStep() {
+    const c = D.cleaner, percent = c && c.percent + ' %';
+    if (!c) return ['Clean the files on this PS5', 'Looking', '', () => {}];
+    const busy = {copying: ['Copying the game files', 'GT7 opens for a few seconds and is closed again by itself. Leave the controller alone.'], reading: ['Checking the files', 'GT7 stays closed.'],
+        restoring: ['Making the clean files', 'GT7 stays closed.'], waiting: running() ? ['Close GT7 now', 'The clean files are ready. They go in as soon as GT7 is closed.'] : ['Putting the clean files in', 'One moment. Do not start GT7 yet.'],
+        placing: ['Putting the clean files in', 'One moment. Do not start GT7 yet.'], undoing: ['Putting everything back as before', 'One moment. Do not start GT7 yet.']}[c.state];
+    if (busy) return [busy[0], busy[1], c.state === 'reading' || c.state === 'restoring' ? percent : '', () => refuse(busy[1])];
+    if (c.state === 'done') return ['Start GT7 again', 'The clean files are in. The game itself was not changed.', '', () => startGame()];
+    const start = title => {
+        if (c.blocked) return [title, esc(c.blocked), '', () => refuse(c.blocked)];
+        if (c.shadowmount !== 1) return [title, 'This needs ShadowMountPlus 1.7, and it is not running. Load it, or clean the files on a PC.', '', () => refuse('ShadowMountPlus is not running. Load it, or clean the files on a PC.')];
+        if (running()) return [title, 'Close GT7 first. It is started for a few seconds and closed again by itself.', '', () => refuse('Close GT7 first.')];
+        return [title, 'One minute, no PC. GT7 opens for a few seconds and is closed again by itself. ShadowMountPlus then lays the clean files over the game, the game itself is not changed.', '', cleanHere];
+    };
+    if (c.state === 'failed' && c.files.some(f => f.kind === 'unsupported')) return ['A file is not known yet', esc(c.error), '', openReport];
+    if (c.state === 'failed') { const again = start('Try again'); return [again[0], esc(c.error), '', again[3]]; }
+    if (c.state === 'clean') return ['The files are clean already', 'There is no old patch in them. If GT7 is still closed at its start, send a report.', '', openReport];
+    if (c.state === 'undone') { const again = start('Clean the files on this PS5'); return [again[0], 'The clean files are out. ' + esc(c.note), '', again[3]]; }
+    return start('Clean the files on this PS5');
+}
+function cleanRows() {
+    const work = row('', ' ', ''), out = row('Take the clean files out', 'GT7 then gets the old files again', '', () => dialog('Take the clean files out?', 'Only what was put in here goes. Files that were in the folder before come back.' + (running() ? '\n\nClose GT7 first.' : ''),
+        [['Hold to take out', () => call('/api/cleaner/undo', '').then(c => { takeCleaner(c); closeDialog(); refresh(); wake(); }, e => dialog('Not now', esc(e.message), [['Close', closeDialog]])), 'hold'], ['Cancel', closeDialog]]));
+    let shown_ = '';
+    // In place: the list below keeps the files that were chosen.
+    work._look = () => {
+        const step = cleanStep(), is = step.slice(0, 3).join('|');
+        work._go = step[3];
+        if (is === shown_) return;
+        const other = shown_.split('|')[0] !== step[0];
+        shown_ = is;
+        work._name = step[0];
+        work.querySelector('.t').innerHTML = step[0] + `<small>${step[1]}</small>`;
+        work.querySelector('.val span').textContent = step[2];
+        const back = D.cleaner && D.cleaner.inPlace && !cleans();
+        if (back && !out.isConnected) work.after(out); else if (!back && out.isConnected) { if (cur === out) focusOn(work, true); out.remove(); }
+        if (other && work.isConnected && cur && cur.isConnected) placeRing(cur, true);
+    };
+    return work;
+}
 let cleanerWorker = null;
-function cleaner(specs) {
+function cleaner(specs, first) {
     const manifest = Object.assign(embedded('clean-manifest'), {files: specs, program: embedded('clean-blocks')}), byName = {}, rows = {};
     let working = false, ready = false, missing = 0, link = '';
     if (cleanerWorker) cleanerWorker.terminate();
@@ -53,11 +99,11 @@ function cleaner(specs) {
             working = false;
             ready = d.ready;
             missing = d.missingRequired || 0;
-            const refused = specs.filter(f => D.files[f.path] && D.files[f.path].kind === 'unsupported'), known = refused.filter(f => D.files[f.path].known)[0];
+            const refused = specs.filter(f => D.files[f.path] && D.files[f.path].kind === 'unsupported');
             // Beside the refusal, only while there is one that a report can help with.
-            if (refused.some(f => !D.files[f.path].known)) make.after(report); else report.remove();
+            if (refused.length) make.after(report); else report.remove();
             if (cur && cur.isConnected) placeRing(cur, true); else focusOn(make, true);
-            state(ready ? missing ? `${plural(missing, 'needed file')} missing, the others can be cleaned` : 'Ready' : known ? `This patched copy is not supported: the cleaner cannot make its ${known.path.split('/').pop()} clean` : 'Nothing to clean in these files');
+            state(ready ? missing ? `${plural(missing, 'needed file')} missing, the others can be cleaned` : 'Ready' : 'Nothing to clean in these files');
         } else if (d.type === 'complete') {
             working = false;
             link = URL.createObjectURL(d.blob);
@@ -68,7 +114,7 @@ function cleaner(specs) {
     function save() {
         const a = document.createElement('a');
         a.href = link;
-        a.download = 'GT7-clean-files-PPSA01317-01.710.000.zip';
+        a.download = 'GT7-clean-files-01.710.000.zip';
         a.click();
     }
     function convert() {
@@ -83,5 +129,5 @@ function cleaner(specs) {
         choose.classList.toggle('over', n === 'dragenter' || n === 'dragover');
         if (n === 'drop') add(e.dataTransfer.files);
     }));
-    return list([choose, make, el('group st', 'Files')].concat(specs.map(f => rows[f.path])), 'wide');
+    return list([first, el('group st', 'With files on this computer'), choose, make, el('group st', 'Files')].concat(specs.map(f => rows[f.path])), 'wide');
 }

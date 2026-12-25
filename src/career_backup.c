@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "career_files.h"
+#include "title.h"
 
 #define REPLACED_MARK "replaced"
 
@@ -87,7 +88,7 @@ static int plain_name(const char *s)
 int backup_list_read(const char *uid, backup_list *out)
 {
     char prefix[40];
-    snprintf(prefix, sizeof(prefix), "%s-" GT7_TITLE "-", uid);
+    snprintf(prefix, sizeof(prefix), "%s-%s-", uid, title_id());
     memset(out, 0, sizeof(*out));
     errno = 0;
     DIR *d = career_fault("opendir") ? NULL : opendir(BACKUP_DIR);
@@ -157,7 +158,7 @@ int backup_find(const char *id, char *uid, size_t uidlen, char *dir, size_t dirl
 {
     const char *dash = strchr(id, '-');
     if (!plain_name(id) || !dash || dash == id || (size_t)(dash - id) >= uidlen ||
-        strncmp(dash, "-" GT7_TITLE "-", sizeof(GT7_TITLE) + 1))
+        strncmp(dash + 1, title_id(), strlen(title_id())) || dash[1 + strlen(title_id())] != '-')
         return -1;
     memcpy(uid, id, (size_t)(dash - id));
     uid[dash - id] = 0;
@@ -187,7 +188,7 @@ int backup_finish(const char *uid, backup *b, const char *note)
     strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm);
     for (int n = 1; n < 100; n++)
     {
-        int len = snprintf(b->id, sizeof(b->id), "%s-" GT7_TITLE "-%s", uid, stamp);
+        int len = snprintf(b->id, sizeof(b->id), "%s-%s-%s", uid, title_id(), stamp);
         if (n > 1)
             snprintf(b->id + len, sizeof(b->id) - (size_t)len, "-%d", n);
         snprintf(path, sizeof(path), BACKUP_DIR "/%s", b->id);

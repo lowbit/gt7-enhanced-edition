@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  *
- * Gran Turismo 7 (PPSA01317, 01.710.000) keeps two kinds of career save:
+ * Gran Turismo 7 (01.710.000) keeps two kinds of career save:
  *
  * memory.dat, in the save "sce_sdmemory": the online game's local copy of
  * the career, a list of { u32 size; char name[8]; u8 body[size]; } ending at
@@ -105,6 +105,11 @@ int gt7_parse_offline(const uint8_t *data, size_t len, gt7_records *out, char *e
  * start of the file leaves the older records behind it. Sets out->salvaged
  * when the records came from that search. Returns the record count. */
 size_t gt7_parse_memory(const uint8_t *data, size_t len, const gt7_records *pattern, gt7_records *out);
+
+/* Did this save break off? A copy that did can go on with zeros where the rest
+ * should be: the list then stops inside a record, which ends in a long run of
+ * them. In whole saves no record ends in more than 71. */
+int gt7_broken_off(const gt7_records *r);
 
 /* The names of the records an online career lacks, empty when it is whole. A
  * list that was cut or searched for (above) has to hold everything the offline

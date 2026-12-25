@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  *
- * Runs the start code of a finished payload on this machine: the SDK's real
- * code from _start to main and, after main has returned, to the end of the
- * process. Same CPU, same calling convention; made up are the kernel (the pipe
+ * Runs the start code of a finished payload on this machine: ours
+ * (src/start.c) and the SDK's to main and, after main has returned, to the end
+ * of the process, as on every firmware the SDK knows. On any other number there
+ * is one message and nothing else. Same CPU, same calling convention; made up are the kernel (the pipe
  * the SDK reads and writes it with, one process, its loaded libraries), the
  * libraries and what elfldr hands over. Nothing is bound before the SDK does it
  * itself, so a call that comes too early goes to address 0, as on the console.
  *
- * run_start <payload.elf>      x86-64 Linux with AVX2, written against SDK 0.42
+ * run_start <payload.elf>      x86-64 Linux with AVX2, written against the SDK of tools/docker
  */
 #define _GNU_SOURCE
 #include <elf.h>
@@ -27,10 +28,48 @@
 #define IMAGE 0x200000000UL             /* where the console puts it */
 #define KERNEL 0xffff800000000000UL     /* kernel address = this + the address here */
 #define UNBOUND 0x7e0000000UL           /* functions nobody may call yet, 16 bytes apart */
-#define FIRMWARE 0x13000000
-#define ALLPROC 0x28C5E00               /* of that firmware, from the kernel's data */
+#define KERNEL_PLACE 0x300000000UL       /* here; the SDK looks at the upper half of a kernel address */
+#define IOMMU 0xfdd80000UL              /* by this number the SDK finds the driver */
 #define PID 77
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+/* Of the kernels the SDK knows: the list of processes, from the kernel's data,
+ * and the page tables in the memory map of a process. */
+static const struct
+{
+    unsigned first, last; /* 0x1300 is 13.00 */
+    uint32_t allproc, pmap;
+    unsigned char minor[8]; /* the ones there are, the first is the one of `first` */
+} kernels[] = {
+    {0x0100, 0x0102, 0x26D1BF8, 0x2c0, {0x00, 0x01, 0x02}},
+    {0x0105, 0x0114, 0x26D1C18, 0x2e0, {0x05, 0x10, 0x11, 0x12, 0x13, 0x14}},
+    {0x0200, 0x0270, 0x2701C28, 0x2e0, {0x00, 0x20, 0x25, 0x26, 0x30, 0x50, 0x70}},
+    {0x0300, 0x0321, 0x276DC58, 0x2e0, {0x00, 0x10, 0x20, 0x21}},
+    {0x0400, 0x0451, 0x27EDCB8, 0x2e0, {0x00, 0x02, 0x03, 0x50, 0x51}},
+    {0x0500, 0x0550, 0x291DD00, 0x2e0, {0x00, 0x02, 0x10, 0x50}},
+    {0x0600, 0x0650, 0x2869D20, 0x2e8, {0x00, 0x02, 0x50}},
+    {0x0700, 0x0761, 0x2859D50, 0x2e8, {0x00, 0x01, 0x20, 0x40, 0x60, 0x61}},
+    {0x0800, 0x0860, 0x2875D50, 0x2e8, {0x00, 0x20, 0x40, 0x60}},
+    {0x0900, 0x0960, 0x2755D50, 0x2e8, {0x00, 0x05, 0x20, 0x40, 0x60}},
+    {0x1000, 0x1060, 0x2765D70, 0x2e8, {0x00, 0x01, 0x20, 0x40, 0x60}},
+    {0x1100, 0x1160, 0x2875D70, 0x2e8, {0x00, 0x20, 0x40, 0x60}},
+    {0x1200, 0x1270, 0x2885E00, 0x2e8, {0x00, 0x02, 0x20, 0x40, 0x60, 0x70}},
+    {0x1300, 0x1320, 0x28C5E00, 0x2e8, {0x00, 0x20}},
+    {0x1340, 0x1360, 0x28C9E80, 0x2e8, {0x40, 0x42, 0x60}},
+    {0x1400, 0x1442, 0x28D9EA0, 0x2e8, {0x00, 0x10, 0x20, 0x22, 0x23, 0x40, 0x42}},
+};
+static unsigned firmware; /* the one that is made up now */
+static int kernel_of(unsigned number)
+{
+    for (unsigned i = 0; i < COUNT(kernels); i++)
+        if (number >= kernels[i].first && number <= kernels[i].last)
+            for (unsigned j = 0; j < COUNT(kernels[i].minor) && (!j || kernels[i].minor[j]); j++)
+                if (kernels[i].minor[j] == (number & 0xff))
+                    return (int)i;
+    return -1;
+}
+static int refusal; /* this firmware is not known: 1 with our start code, 2 with the SDK's alone */
+static unsigned messages, kernel_calls;
 
 static uint8_t *file;
 static const Elf64_Sym *symbols;
@@ -124,6 +163,7 @@ long system_call(long a, long b, long c, long d, long e, long f, long number);
 long system_call(long a, long b, long c, long d, long e, long f, long number)
 {
     (void)f;
+    kernel_calls += number == 3 || number == 4 || number == 105;
     switch (number)
     {
     case 3: /* read */
@@ -167,7 +207,8 @@ long system_call(long a, long b, long c, long d, long e, long f, long number)
         return 0;
     case 649: /* what libSceLibcInternal was built for */
     {
-        static uint32_t parameters[6] = {24, 0, 0, 0, 0, FIRMWARE};
+        static uint32_t parameters[6] = {24, 0, 0, 0, 0, 0};
+        parameters[5] = firmware << 16 | 0x40;
         *(uint32_t **)c = parameters;
         return 0;
     }
@@ -207,6 +248,8 @@ static int load_module(const char *path, unsigned long size, const void *p, unsi
 static int console_dlsym(int handle, const char *name, void *out);
 static void console_exit(int code)
 {
+    if (refusal == 1 && messages == 1 && !kernel_calls && code == 1)
+        _exit(0);
     if (!ended)
         fail("the payload ends before main, with %d", code);
     _exit(code);
@@ -352,6 +395,8 @@ static int console_main(int count, char **list)
 
 static void crashed(int number, siginfo_t *info, void *context)
 {
+    if (refusal == 2 && number == SIGILL && !ended) /* how the SDK ends there */
+        _exit(messages != 0);
     const greg_t *r = ((ucontext_t *)context)->uc_mcontext.gregs;
     uint64_t rip = (uint64_t)r[REG_RIP], rsp = (uint64_t)r[REG_RSP], rbp = (uint64_t)r[REG_RBP];
     fprintf(stderr, "run_start: %s, rip %#lx, address %p, %s main\n", strsignal(number), rip, info->si_addr, ended ? "after" : "before");
@@ -368,13 +413,30 @@ static void crashed(int number, siginfo_t *info, void *context)
     _exit(1);
 }
 
+static int send_message(int zero, const char *request, size_t size, int wait)
+{
+    char number[24];
+    snprintf(number, sizeof(number), " firmware %x.%02x. ", firmware >> 8, firmware & 0xff);
+    if (zero || wait || size != 45 + 3075 || memcmp(request + 45, "GT7 EE ", 7) || !strstr(request + 45, number))
+        fail("not the message it should be: %s", request + 45);
+    for (int i = 0; i < 45; i++)
+        if (request[i])
+            fail("a message with something in front");
+    messages++;
+    return 0;
+}
 static uint64_t libkernel_handle;
 static int console_dlsym(int handle, const char *name, void *out)
 {
-    if ((uint64_t)handle != libkernel_handle)
-        return -1;
-    *(void **)out = !strcmp(name, "sceKernelDlsym") ? (void *)console_dlsym : !strcmp(name, "getpid") ? (void *)console_getpid : NULL;
-    return *(void **)out ? 0 : -1;
+    static const Export known_here[] = {{"sceKernelDlsym", (void *)console_dlsym}, {"getpid", (void *)console_getpid},
+                                        {"sceKernelSendNotificationRequest", (void *)send_message}};
+    if (handle == 2 && !strcmp(name, "exit"))
+        return *(void **)out = (void *)console_exit, 0;
+    if ((uint64_t)handle == libkernel_handle)
+        for (size_t i = 0; i < COUNT(known_here); i++)
+            if (!strcmp(name, known_here[i].name))
+                return *(void **)out = known_here[i].address, 0;
+    return -1;
 }
 
 static void run(void)
@@ -387,12 +449,22 @@ static void run(void)
     sigaction(SIGILL, &action, NULL);
     sigaction(SIGTRAP, &action, NULL);
 
-    kernel = mmap(NULL, kernel_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (kernel == MAP_FAILED)
+    kernel = mmap((void *)KERNEL_PLACE, kernel_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (kernel != (void *)KERNEL_PLACE)
         fail("no memory");
     uint8_t *process = kernel_new(0x400);
     pipe_state = kernel_new(sizeof(*pipe_state));
-    *(uint64_t *)(kernel + ALLPROC) = kernel_address(process);
+    int own = kernel_of(firmware);
+    if (own >= 0)
+    {
+        uint8_t *map = kernel_new(0x400), *driver = kernel_new(0x100);
+        *(uint64_t *)(kernel + kernels[own].allproc) = kernel_address(process);
+        *(uint64_t *)(kernel + kernels[own].allproc - 0x100) = kernel_address(driver);
+        *(uint64_t *)(driver + 0x48) = IOMMU;
+        *(uint64_t *)(process + 0x200) = kernel_address(map);
+        *(uint64_t *)(map + kernels[own].pmap + 0x20) = KERNEL + 0x5000;
+        *(uint64_t *)(map + kernels[own].pmap + 0x28) = 0x5000;
+    }
     modules = kernel_new(0x200);
     *(uint64_t *)(process + 0x40) = kernel_address(kernel_new(0x200)); /* its rights */
     *(uint32_t *)(process + 0xbc) = PID;
@@ -426,7 +498,9 @@ static void run(void)
         uint64_t pipe_address, kernel_data;
         int *out;
     } handed = {(void *)console_dlsym, pipe_files, sockets, kernel_address(pipe_state), kernel_address(kernel), &out};
-    ((void (*)(void *))(IMAGE + ((Elf64_Ehdr *)file)->e_entry))(&handed);
+    ((void (*)(void *))(refusal == 2 ? symbol("_start") : IMAGE + ((Elf64_Ehdr *)file)->e_entry))(&handed);
+    if (refusal == 1 && messages == 1 && !kernel_calls && out == -1 && libkernel_handle == 0x2001)
+        _exit(0);
     /* In a process it was only put into, the SDK goes back to the caller. */
     if (!ended || libkernel_handle != 0x2001)
         fail("the payload came back instead of ending, with %d", out);
@@ -438,18 +512,29 @@ int main(int argc, char **argv)
     if (argc != 2)
         fail("run_start <payload.elf>");
     load(argv[1]);
-    /* libkernel is number 1 in a process of elfldr, 0x2001 in one of the browser; main ends well or not. */
-    for (int i = 0; i < 4; i++)
+    /* libkernel is number 1 in a process of elfldr, 0x2001 in one of the browser; main ends well or not, or is not
+     * reached: with our start code, and with the SDK's alone, which must know the same firmware. */
+    unsigned known_ones = 0, others_told = 0;
+    for (firmware = 0; firmware < 0x1700; firmware++)
     {
-        int status;
-        libkernel_handle = i & 1 ? 0x2001 : 1;
-        returned = i & 2 ? 3 : 0;
-        pid_t child = fork();
-        if (!child)
-            run();
-        if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != returned)
-            fail("%s does not get from _start to main and out again (libkernel %#lx)", argv[1], libkernel_handle);
+        if ((firmware & 15) > 9 || (firmware >> 4 & 15) > 9 || (firmware >> 8 & 15) > 9)
+            continue;
+        int is_known = kernel_of(firmware) >= 0;
+        *(is_known ? &known_ones : &others_told) += 1;
+        for (int i = 0; i < 4; i++)
+        {
+            int status;
+            libkernel_handle = i & 1 ? 0x2001 : 1;
+            returned = is_known && i & 2 ? 3 : 0;
+            refusal = is_known ? 0 : i & 2 ? 2 : 1;
+            pid_t child = fork();
+            if (!child)
+                run();
+            if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != returned)
+                fail(is_known ? "%s on %x.%02x does not get to main and out again (libkernel %#lx, %d)" : "%s on %x.%02x, which is not known, does something else than say so (libkernel %#lx, %d)",
+                     argv[1], firmware >> 8, firmware & 0xff, libkernel_handle, refusal);
+        }
     }
-    printf("%s: _start to main and out again\n", argv[1]);
+    printf("%s: to main and out again on %u firmware numbers, a message on %u others\n", argv[1], known_ones, others_told);
     return 0;
 }

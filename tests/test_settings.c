@@ -62,7 +62,8 @@ static void test_names(void)
         [FEATURE_OPENING_MOVIE_SKIP] = "opening_movie_skip",
         [FEATURE_CLOCK_FIX] = "clock_fix",
         [FEATURE_MUSIC_JINGLE_FILTER] = "music_jingle_filter",
-        [FEATURE_FREE_PHOTO_CAMERA] = "free_photo_camera"};
+        [FEATURE_FREE_PHOTO_CAMERA] = "free_photo_camera",
+        [FEATURE_DOWNSHIFT_ANY_SPEED] = "downshift_any_speed"};
     for (unsigned i = 0; i < PATCH_COUNT; i++)
         assert(!strcmp(feature_source(i), names[i]));
 }
@@ -101,6 +102,70 @@ static void test_file(void)
     assert(!initialize_config(new_dir, &c));
 }
 
+/* Every choice that a config.json of 1.0.0 can hold: the same options are on
+ * here, no other one, and saving gives the same file again. */
+static void test_file_of_1_0_0(void)
+{
+    static const char *const options[] = {
+        "offline_mode", "quick_store_rotation", "unlock_power_pack", "unlock_vehicle_dlcs", "wheel_offset_custom",
+        "race_info_display", "opening_movie_skip", "clock_fix", "music_jingle_filter", "free_photo_camera"};
+    enum { COUNT = sizeof(options) / sizeof(options[0]) };
+    fresh();
+    for (unsigned choice = 0; choice < 1u << COUNT; choice++)
+    {
+        char names[512] = "", text[1024];
+        unsigned mask = 0;
+        for (unsigned i = 0; i < COUNT; i++)
+            if (choice & (1u << i))
+            {
+                if (*names)
+                    strcat(names, ",");
+                strcat(names, options[i]);
+                for (unsigned j = 0; j < PATCH_COUNT; j++)
+                    if (!strcmp(options[i], feature_source(j)))
+                        mask |= FEATURE_BIT(j);
+            }
+        snprintf(text, sizeof(text),
+                 "{\n  \"patches\": \"%s\",\n  \"preset\": 3,\n  \"units\": 1,\n  \"language\": 1,\n  \"speed\": 1,\n  \"mass\": 1,\n"
+                 "  \"power\": 1,\n  \"torque\": 1,\n  \"temperature\": 2,\n  \"autostart\": 0,\n  \"country\": 43,\n  \"aspect\": 1,\n"
+                 "  \"important\": 1,\n  \"career_check\": 0\n}\n", names);
+        put(new_dir, "config.json", text);
+        Config c = loaded();
+        assert(c.mask == mask && !ON(c, FEATURE_DOWNSHIFT_ANY_SPEED));
+        assert(!save_config(new_dir, &c) && !strcmp(get(new_dir, "config.json"), text));
+    }
+}
+
+/* Downshift at any speed adds its one place, and changes nothing about the others. */
+static void test_downshift_plan(void)
+{
+    static PatchPlan with, without;
+    const unsigned masks[] = {0, defaults().mask, FEATURE_BIT(FEATURE_DOWNSHIFT_ANY_SPEED) - 1};
+    for (unsigned i = 0; i < sizeof(masks) / sizeof(masks[0]); i++)
+    {
+        Config c = defaults();
+        c.mask = masks[i];
+        c.units = 1;
+        c.language = c.aspect = 1;
+        assert(!build_patch_plan(&c, &without));
+        c.mask |= FEATURE_BIT(FEATURE_DOWNSHIFT_ANY_SPEED);
+        assert(!build_patch_plan(&c, &with) && with.count == without.count + 1);
+        unsigned added = 0;
+        for (size_t k = 0; k < with.count; k++)
+        {
+            const PatchOperation *a = &with.operations[k], *b = &without.operations[k - added];
+            if (!strcmp(a->name, "Downshift at any speed"))
+            {
+                assert(!added++ && a->address == 0x276ac38 && a->length == 90);
+                continue;
+            }
+            assert(a->type == b->type && a->address == b->address && a->length == b->length && a->name == b->name);
+            assert(!a->length || !memcmp(a->replacement, b->replacement, a->length));
+        }
+        assert(added == 1);
+    }
+}
+
 static void test_plan(void)
 {
     static PatchPlan plan;
@@ -123,13 +188,13 @@ static void test_plan(void)
     assert(waits == 3);
 
     /* Unlock Vehicle DLC takes the place of three others. */
-    assert(plan.skipped && !plan.live_bridge && !plan.wheel_runtime && !plan.fixed_base);
+    assert(plan.skipped && !plan.live_bridge && !plan.wheel_runtime);
     c.mask = FEATURE_BIT(FEATURE_UNLOCK_VEHICLE_DLCS);
     assert(!build_patch_plan(&c, &plan) && !plan.skipped);
     c.country = 1;
-    assert(!build_patch_plan(&c, &plan) && plan.skipped && !plan.fixed_base);
+    assert(!build_patch_plan(&c, &plan) && plan.skipped);
     c.mask = FEATURE_BIT(FEATURE_RACE_INFO_DISPLAY) | FEATURE_BIT(FEATURE_WHEEL_OFFSETS);
-    assert(!build_patch_plan(&c, &plan) && !plan.skipped && plan.live_bridge && plan.wheel_runtime && plan.fixed_base);
+    assert(!build_patch_plan(&c, &plan) && !plan.skipped && plan.live_bridge && plan.wheel_runtime);
 }
 
 /* The bytes a whole plan leaves count as ready, any other byte does not. */
@@ -170,7 +235,7 @@ static void test_original(void)
     static PatchPlan plan;
     static const unsigned char code[] = {0xc1, 0xe1, 0x05}, sdk[] = {0x59, 0x13, 0x35, 0x00, 0x00, 0x13};
     unsigned char at[8192];
-    int found = 0;
+    int found = 0, others = 0;
     Config c = defaults();
     assert(!build_patch_plan(&c, &plan));
     for (size_t i = 0; i < plan.count; i++)
@@ -186,17 +251,29 @@ static void test_original(void)
         if (!is_code && !is_sdk)
             continue;
         memcpy(at, is_code ? code : sdk, op->length);
-        assert(patch_site_ready(&plan, i, at) && patch_site_stays(&plan, i, at) == is_sdk);
+        assert(patch_site_ready(&plan, i, at) && patch_site_original(&plan, i, at) && patch_site_stays(&plan, i, at) == is_sdk);
         for (size_t k = 0; k < op->length; k++)
             for (int bit = 0; bit < 8; bit++)
             {
                 at[k] ^= (unsigned char)(1 << bit);
-                assert(!patch_site_ready(&plan, i, at) && !patch_site_stays(&plan, i, at));
+                /* Another 13.xx is for the other places to say, never for this one alone. */
+                assert(!patch_site_ready(&plan, i, at) && !patch_site_original(&plan, i, at) && patch_site_stays(&plan, i, at) == patch_site_other_sdk(&plan, i, at));
+                others += patch_site_other_sdk(&plan, i, at);
+                assert(!patch_site_other_sdk(&plan, i, at) || (is_sdk && k != 1 && k != 3 && k != 5));
                 at[k] ^= (unsigned char)(1 << bit);
             }
         found += is_code ? 1 : 10;
     }
-    assert(found == 11);
+    assert(found == 11 && others > 10);
+    /* Every number that is one: two decimal digits in each byte that may differ. */
+    for (size_t i = 0; i < plan.count; i++)
+        for (unsigned value = 0; plan.operations[i].address == 0x059e4c8a && value < 256; value++)
+            for (size_t k = 0; k < sizeof(sdk); k += 2)
+            {
+                memcpy(at, sdk, sizeof(sdk));
+                at[k] = (unsigned char)value;
+                assert(patch_site_other_sdk(&plan, i, at) == (value / 16 < 10 && value % 16 < 10));
+            }
 }
 
 static void test_takeover(void)
@@ -245,6 +322,19 @@ static void test_takeover(void)
         assert((strstr(notice, "Not in this edition") != NULL) == (here[bit] < 0 || bit == 6));
     }
 
+    /* Everything on, in 0.40 and in 0.41: what came later stays off. */
+    const char *const everything[] = {
+        "{\"mask\": 4095, " REST,
+        "{\"patches\": \"offline_mode,debug_settings,quick_store_rotation,unlock_power_pack,unlock_vehicle_dlcs,wheel_offset_custom,"
+        "live_settings,opening_movie_skip,debug_environment,clock_fix,music_jingle_filter,free_photo_camera\", " REST};
+    for (unsigned i = 0; i < 2; i++)
+    {
+        fresh();
+        put(old_dir, "config.json", everything[i]);
+        assert(takeover_run(old_dir, new_dir, notice, sizeof(notice)) == 1);
+        assert(loaded().mask == ((FEATURE_BIT(PATCH_COUNT) - 1) & ~FEATURE_BIT(FEATURE_DOWNSHIFT_ANY_SPEED)));
+    }
+
     /* Own files and own backups are kept. */
     fresh();
     put(old_dir, "config.json", "{\"patches\": \"\", " REST);
@@ -290,7 +380,9 @@ int main(void)
     test_names();
     test_form();
     test_file();
+    test_file_of_1_0_0();
     test_plan();
+    test_downshift_plan();
     test_second_attempt();
     test_original();
     test_takeover();

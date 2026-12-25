@@ -65,6 +65,7 @@ typedef struct
     uintptr_t address;   /* of the code in ShellCore, 0 when it is not in */
     int locked;          /* its memory and the pointer's cannot be dropped */
     unsigned repairs;
+    int matches, pointers; /* how often the last search found ShellCore's callback and a pointer to it, -1 before the first */
     int damaged; /* ShellCore's function for the icon could not be put back: only a restart helps */
 } EngineHook;
 void gt7_engine_hook(EngineHook *out);
@@ -73,22 +74,36 @@ void gt7_engine_hook(EngineHook *out);
  * running: the process of GT7 now, 0 without one. When the hook did not report
  * that one, the pid is 0 and nothing of the start before is said. */
 #define PATCH_FAILURE_SIZE 144
+#define STAGE_CHANGED "closed: places of GT7 do not fit" /* the page knows it, too */
 void gt7_engine_launch_status(int running, unsigned *requests, int *pid, const char **stage, char failure[PATCH_FAILURE_SIZE]);
+/* The game that runs got its patches at this launch. */
+int gt7_engine_launch_fits(int running);
+/* Called before a GT7 that is not the known copy is closed, with the milliseconds
+ * that are left for it: whoever wants to see its files has to be quick. 1 from it:
+ * that start was its own, and it tells the player itself how it goes on. */
+void gt7_engine_before_close(int (*call)(unsigned milliseconds));
 /* The places of the game that were compared with the clean one at the last
  * launch, by the name of the feature that patches them. */
 #define CHECK_FEATURES 20
-#define CHECK_ADDRESSES 8
+#define CHECK_ADDRESSES 12
+#define CHECK_BYTES 8
 typedef struct
 {
     const char *name;
     unsigned checked, wrong;
+    unsigned patched; /* fit, because they hold this very patch already */
     uint32_t address[CHECK_ADDRESSES]; /* the first that do not fit, in the game's image */
+    unsigned char found[CHECK_ADDRESSES][CHECK_BYTES], size[CHECK_ADDRESSES]; /* and what is there, the first bytes */
 } PlaceCheck;
 typedef struct
 {
     char version[32]; /* what the system says about the game, "" when it did not */
+    uintptr_t base;   /* where the console loaded it, 0 when that is not known */
     unsigned count;
     int stopped; /* a place could not be read, the rest was not checked */
+    int original;                 /* the code that differs in an original copy is as in one */
+    const char *sdk_of;           /* set while the SDK version is another one and the other places have not said yet */
+    unsigned char sdk[6];         /* what is at its place, 0 when that was not read */
     PlaceCheck features[CHECK_FEATURES];
 } LaunchCheck;
 void gt7_engine_launch_check(LaunchCheck *out);
@@ -100,7 +115,9 @@ int gt7_engine_stop(void);
  * takes back a pointer to a hook that has come apart since then, and changes nothing else.
  * -1 when there is one and it cannot be taken back. */
 int gt7_engine_rescue(void);
-int gt7_install_icon(void);
+/* 0: it is there. 1: on this firmware only when the player asked for it, nothing done. */
+int gt7_install_icon(int asked);
+int gt7_icon_on_request(void);
 int gt7_remove_icon(void);
 /* The user who is signed in at the front, 0 when there is none. Not 0 as the result: the system cannot be asked. */
 int gt7_foreground_user(uint32_t *user);

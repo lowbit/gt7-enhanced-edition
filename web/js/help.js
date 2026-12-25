@@ -9,6 +9,7 @@ SCREENS.help = () => {
     s._sig = () => JSON.stringify([D.status.engineRunning, D.status.engineActive, D.status.gameRunning, D.status.config.autostart, D.update && D.update.version, misfit()]);
     s.appendChild(head('Help', `GT7 Enhanced Edition ${esc(st.version)}`));
     const post = (path, done) => call(path, '').then(r => { takeStatus(r); done(); }, e => dialog('That did not work', esc(e.message), [['Close', closeDialog]]));
+    const icon = () => post('/api/shortcut/reinstall', () => { closeDialog(); note('The icon is on the home screen.'); });
     const report = row('Report a problem', misfit() ? 'Your copy of GT7 does not fit: the report says where' : 'A text about the last start, to copy into an issue on GitHub', '', openReport);
     s.appendChild(list([
         D.update && row(`Version ${esc(D.update.version)} is available`, 'What is new, and where to get it', '', () => openScreen('update')),
@@ -21,7 +22,9 @@ SCREENS.help = () => {
         st.engineActive
             ? row('Turn off until the next start of the payload', 'GT7 then starts unchanged', '', () => dialog('Turn it off?', 'GT7 starts without Offline Mode and everything else until you turn it on again.', [['Turn off', () => post('/api/engine/stop', () => closeDialog()), 'main'], ['Cancel', closeDialog]]))
             : row('Turn on', 'GT7 starts with your settings', '', () => post('/api/start', () => note('GT7 Enhanced Edition is on.'))),
-        row('Put the icon back', 'The GT7 Enhanced Edition icon on the PS5 home screen', '', () => post('/api/shortcut/reinstall', () => note('The icon is on the home screen.'))),
+        row('Put the icon back', 'The GT7 Enhanced Edition icon on the PS5 home screen', '', () => D.status.iconOnRequest
+            ? dialog('Put the icon on the home screen?', 'Nobody has tried this on your firmware yet. It changes the program behind the home screen for a moment. If the PS5 behaves oddly after it, restart it. The page works without the icon, too, on a phone or PC.', [['Put it there', icon, 'main'], ['Cancel', closeDialog]])
+            : icon()),
         row('Stop the payload', 'This page closes too', '', () => stopPayload('Stop GT7 Enhanced Edition?', 'This page works again when the payload is loaded again.', 'Load the payload again to use it.', {})),
     ], 'wide'));
     return s;
@@ -33,7 +36,9 @@ function stopPayload(title, text, after, body) {
 const texts = (title, sub, parts) => () => { const s = el(); s.appendChild(head(title, sub)); s.appendChild(list(parts.map(p => para(p[0], p[1])), 'wide')); return s; };
 SCREENS.guide = texts('How it works', 'From the first start to what helps when something is off.', [
     ['Start', 'Load the payload after every restart of the PS5, wait for the message that it is ready, then start GT7 from here or from the home screen. The game files are never changed.'],
-    ['The game', 'It works with PPSA01317, version 01.710.000: an original copy from disc or store, or one with clean files. If the files were changed before, nothing goes in and the message names the reason. The file cleaner makes them clean again.'],
+    ['New in version 1.1.0', 'Downshift at any speed, in Extras. The file cleaner works right on the PS5; nobody has tried that yet with a really patched copy. A GT7 with an old patch in its files is closed at its start, 1.0.1 let it run without patches. PPSA01316, firmware 9.60 to 11.60 and firmware 14 are new.'],
+    ['Your firmware', 'This version was tested on 13.00 with PPSA01317. On 13.60 players have 1.0.0 and 1.0.1 running. 12.00 to 12.70 and 13.20 to 13.42 should work, but are not tested. Nobody has tried 9.60 to 11.60 and firmware 14 yet. Does it work on yours, or not? Report a problem in Help makes a text to send. Below 13.00 the eboot.bin has to be in the game itself.'],
+    ['The game', 'It works with PPSA01317, version 01.710.000: an original copy from disc or store, or one with clean files. PPSA01316 is new here, and nobody has it running yet. Each has saves of its own. With both on one PS5 it works with one of them: start the other one once, then restart the PS5, and it is that one. If GT7 is not a copy it knows, it is closed a few seconds after its start to protect your online career: an old offline patch in the files can empty it. Start GT7 on this page then says what to do, and on firmware 13.00 to 13.60 the file cleaner in Help makes the files clean again, right on the PS5. The eboot.bin has to be in the game itself: with one in a backports folder nothing goes in. Only from firmware 13.00 on a clean or an original one may be there.'],
     ['Your online career', 'It is in a save on this PS5. Offline play uses another save, and the career in the online save stays as it is. GT7 Enhanced Edition also keeps a copy of it from before the first offline start, so wait for the message that it is ready. Some other offline patches empty the online career at their first start: copy your saves before you use one.'],
     ['Import your online career', 'Without an offline career, GT7 asks at its start: import, or a new career. You can also choose before that in Save Data. With an offline career, close the game, open Save Data and choose Import online career. You can undo that there.'],
     ['What is imported', 'Your cars, credits, progress and settings. Two parts that only the online game uses are left out. Liveries are saves of their own and stay as they are. The import only reads the online save. Playing offline writes your driver and styles into it, so a copy from before is kept.'],
@@ -57,12 +62,13 @@ SCREENS.about = texts('Credits and licence', 'GT7 Enhanced Edition is free softw
 ]);
 
 /* ---------- updates ---------- */
-const versionParts = v => { const m = /^v?(\d+(?:\.\d+)*)$/i.exec(String(v).trim()); return m && m[1].split('.').map(Number); };
+// 1.1.0-test2 comes before 1.1.0 and after 1.1.0-test1.
+const versionParts = v => { const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-test(\d+))?$/i.exec(String(v).trim()); return m && m.slice(1).map(x => x === undefined ? Infinity : +x); };
 function newer(a, b) {
     const x = versionParts(a), y = versionParts(b);
     if (!x || !y) return false;
-    for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
-    return false;
+    const i = x.findIndex((n, k) => n !== y[k]);
+    return i >= 0 && x[i] > y[i];
 }
 async function checkUpdate() {
     try {
@@ -81,12 +87,14 @@ SCREENS.update = () => texts(`Version ${esc(D.update.version)}`, `You have ${esc
 /* ---------- file cleaner ---------- */
 SCREENS.cleaner = () => {
     const s = el(), files = embedded('clean-manifest').files.filter(f => !f.unchanged).sort((a, b) => b.required - a.required);
-    s.appendChild(head('File cleaner', ON_PS5 ? 'For a game copy whose files were changed for playing offline. This needs a PC.' : 'Turns changed game files of version 01.710.000 back into the clean ones. Everything happens in this browser.'));
+    s.appendChild(head('File cleaner', 'For a copy of version 01.710.000 whose files were changed for playing offline. The clean ones are made from your own files.'));
+    const here = cleanRows();
+    s._sig = () => { here._look(); return ''; };
     if (ON_PS5) {
-        s.appendChild(list([para('On a PC', 'Open http:// and the address of this PS5 and :7210, then Help, File cleaner. Choose the files of the game folder there, and it gives you the clean ones to copy back.'),
+        s.appendChild(list([here, para('On a PC', 'For firmware below 13.00, firmware 14, PPSA01316 and without ShadowMountPlus. Open http:// and the address of this PS5 and :7210, then Help, File cleaner. Choose the files of the game folder there, and it gives you the clean ones to copy back.'),
             para('Files it looks at', files.map(f => esc(f.path)).join('\n'))], 'wide'));
         return s;
     }
-    s.appendChild(cleaner(files));
+    s.appendChild(cleaner(files, here));
     return s;
 };

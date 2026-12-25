@@ -19,6 +19,7 @@
 #include "career_start.h"
 #include "notify.h"
 #include "save_image.h"
+#include "title.h"
 
 #define LOG_PATH CAREER_DIR "/career.log"
 #define OFFLINE_FILE "gt7save.bin"
@@ -140,14 +141,15 @@ int career_file_name(const char *s)
 
 int career_source_key(const char *key)
 {
+    /* Nobody knows which copy of GT7 a file without a player comes from: they are all taken for the usual one's. */
     return !strcmp(key, "live") || !strcmp(key, "bu") || !strcmp(key, "kept") ||
-           (!strncmp(key, "add:", 4) && career_file_name(key + 4)) ||
+           (!strncmp(key, "add:", 4) && !*title_mark() && career_file_name(key + 4)) ||
            (!strncmp(key, "mine:", 5) && career_file_name(key + 5));
 }
 
 static void save_path(const char *uid, const char *name, char *out, size_t len)
 {
-    snprintf(out, len, USER_HOME "/%s/savedata_prospero/" GT7_TITLE "/%s", uid, name);
+    snprintf(out, len, USER_HOME "/%s/savedata_prospero/%s/%s", uid, title_id(), name);
 }
 
 static void source_path(const char *uid, const char *key, char *out, size_t len)
@@ -157,9 +159,9 @@ static void source_path(const char *uid, const char *key, char *out, size_t len)
     else if (!strcmp(key, "bu"))
         save_path(uid, ONLINE_COPY, out, len);
     else if (!strcmp(key, "kept"))
-        snprintf(out, len, KEPT_DIR "/%s/" ONLINE_SAVE, uid);
+        snprintf(out, len, KEPT_DIR "/%s%s/" ONLINE_SAVE, title_mark(), uid);
     else if (!strncmp(key, "mine:", 5))
-        snprintf(out, len, ADDED_DIR "/%s/%s", uid, key + 5);
+        snprintf(out, len, ADDED_DIR "/%s%s/%s", title_mark(), uid, key + 5);
     else
         snprintf(out, len, ADDED_DIR "/%s", key + 4);
 }
@@ -542,7 +544,7 @@ static int played_on(const char *uid, uint64_t now)
     file_id chosen, made;
     backup_list list;
     int found = 0;
-    snprintf(path, sizeof(path), CAREER_DIR "/restore-%08x", user_of(uid));
+    snprintf(path, sizeof(path), CAREER_DIR "/%srestore-%08x", title_mark(), user_of(uid));
     if (file_id_of(path, &chosen) || backup_list_read(uid, &list))
         return 0;
     for (size_t i = 0; i < list.count && !found; i++)
@@ -740,7 +742,7 @@ static int keep_online(const char *uid, int no_game, char *err, size_t errlen)
     time_t mtime, after;
     size_t size, after_size;
     save_path(uid, ONLINE_SAVE, save, sizeof(save));
-    snprintf(kept, sizeof(kept), KEPT_DIR "/%s", uid);
+    snprintf(kept, sizeof(kept), KEPT_DIR "/%s%s", title_mark(), uid);
     if (is_dir(kept) || !is_file(save, &mtime, &size))
         return 0;
     for (unsigned i = 0; i < USERS_MAX; i++)
@@ -765,7 +767,7 @@ static int keep_online(const char *uid, int no_game, char *err, size_t errlen)
     uint8_t *mem;
     size_t len;
     const char *why = "";
-    int rc = 0, career = 0;
+    int rc = 0, career = 0, broken = 0;
     backup b = {.kind = "online"};
     int read = look_into(save, NEW_KEPT "/" ONLINE_SAVE, NULL, ONLINE_FILE, &mem, &len, &why);
     if (!read)
@@ -783,6 +785,7 @@ static int keep_online(const char *uid, int no_game, char *err, size_t errlen)
             gt7_parse_memory(mem, len, s.usable ? &s.records : NULL, &online);
         }
         career = gt7_has_career(&online);
+        broken = gt7_broken_off(&online);
         b.readable = career;
         gt7_read_stats(&online, &b.stats);
         gt7_records_free(&online);
@@ -804,6 +807,8 @@ static int keep_online(const char *uid, int no_game, char *err, size_t errlen)
         if (!rc)
         {
             career_log("kept a copy of the online save of %s", uid);
+            if (broken) /* better than none: offline play writes into the save */
+                career_log("the kept copy of %s broke off, its end is missing", uid);
             career_scan_outdated();
         }
     }
@@ -877,10 +882,12 @@ int career_import_next(const char *uid, text *out, char *err, size_t errlen)
     if (read_from_save(online, ONLINE_FILE, &mem, &len, &why))
         return fail(err, errlen, "The online save cannot be read: %s.", why);
     gt7_parse_memory(mem, len, NULL, &records);
-    int career = gt7_has_career(&records);
+    int career = gt7_has_career(&records), broken = gt7_broken_off(&records);
     gt7_missing(&records, NULL, missing, sizeof(missing));
     gt7_records_free(&records);
     free(mem);
+    if (broken)
+        return fail(err, errlen, "This online save broke off, its end is missing.");
     if (!career)
         return fail(err, errlen, "The online save on this console holds no career.");
     if (missing[0])
@@ -1070,6 +1077,11 @@ int career_move(const char *uid, const char *source, int dry, text *out, char *e
              s.damaged ? "is damaged" : "could not be read right now", s.error);
         goto done;
     }
+    if (gt7_broken_off(&s.records))
+    {
+        fail(err, errlen, "The offline save is damaged: it broke off, its end is missing. Nothing was changed.");
+        goto done;
+    }
     job_step("Reading the online save");
     if (read_from_save(src, ONLINE_FILE, &mem, &mem_len, &reason))
     {
@@ -1077,6 +1089,11 @@ int career_move(const char *uid, const char *source, int dry, text *out, char *e
         goto done;
     }
     gt7_parse_memory(mem, mem_len, &s.records, &online);
+    if (gt7_broken_off(&online))
+    {
+        fail(err, errlen, "This online save broke off, its end is missing. Nothing was changed.");
+        goto done;
+    }
     if (!gt7_has_career(&online))
     {
         fail(err, errlen, "This online save holds no career.");
@@ -1151,11 +1168,20 @@ done:
 static int check_backup(const char *image, char *err, size_t errlen)
 {
     offline_save s;
+    char missing[512] = "";
     job_step("Checking the backup");
     offline_read(image, image, 0, &s);
-    int rc = s.usable ? 0 : s.damaged ? READ_DAMAGED : READ_NOT_NOW;
+    int rc = s.usable ? 0 : s.damaged ? READ_DAMAGED : READ_NOT_NOW, broken = gt7_broken_off(&s.records);
+    if (s.usable) /* every save that GT7 writes has them, also one of a career that has just begun */
+        gt7_missing(&s.records, NULL, missing, sizeof(missing));
     if (rc)
         fail(err, errlen, "This backup %s: %s. Nothing was changed.", s.damaged ? "is damaged" : "could not be read right now", s.error);
+    else if (broken)
+        fail(err, errlen, "This backup is damaged: the save in it broke off, its end is missing. Nothing was changed.");
+    else if (missing[0])
+        fail(err, errlen, "This backup is not complete: %.200s missing. Nothing was changed.", missing);
+    if (broken || missing[0])
+        rc = READ_DAMAGED;
     offline_free(&s);
     return rc;
 }
@@ -1206,7 +1232,7 @@ int career_restore(const char *id, text *out, char *err, size_t errlen)
     if (backup_begin(save, 0, &b, &s, err, errlen))
         return -1;
     offline_free(&s);
-    snprintf(note, sizeof(note), "Before the backup %s was restored\n", id + strlen(uid) + sizeof(GT7_TITLE) + 1);
+    snprintf(note, sizeof(note), "Before the backup %s was restored\n", id + strlen(uid) + strlen(title_id()) + 2);
     if (backup_end(uid, &b, BACKUP_RESTORE, note, err, errlen))
         return -1;
     job_step("Putting the backup in place");
@@ -1234,13 +1260,15 @@ static int read_online(const char *image, uint8_t **mem, size_t *len, char *err,
     if (read_from_save(image, ONLINE_FILE, mem, len, &why))
         return fail(err, errlen, "The online save cannot be read: %s. Nothing was changed.", why);
     gt7_parse_memory(*mem, *len, NULL, &r);
-    int career = gt7_has_career(&r);
+    int career = gt7_has_career(&r), broken = gt7_broken_off(&r);
     gt7_missing(&r, NULL, missing, sizeof(missing));
     gt7_records_free(&r);
-    if (career && !missing[0])
+    if (career && !broken && !missing[0])
         return 0;
     free(*mem);
     *mem = NULL;
+    if (broken)
+        return fail(err, errlen, "This online save broke off, its end is missing. Nothing was changed.");
     return career ? fail(err, errlen, "This online save is not complete: %.200s missing. Nothing was changed.", missing)
                   : fail(err, errlen, "This online save holds no career. Nothing was changed.");
 }
@@ -1617,9 +1645,10 @@ int career_scan(void)
         scan_source(uids[done], "kept", &s, &sources, &kept);
         scan_source(uids[done], "bu", &s, &sources, NULL);
         u->go_back = go_back(&live, &kept, u->offline_file.size != 0);
-        snprintf(path, sizeof(path), ADDED_DIR "/%s", uids[done]);
+        snprintf(path, sizeof(path), ADDED_DIR "/%s%s", title_mark(), uids[done]);
         scan_added(uids[done], path, "mine:", &s, &sources);
-        scan_added(uids[done], ADDED_DIR, "add:", &s, &sources);
+        if (!*title_mark())
+            scan_added(uids[done], ADDED_DIR, "add:", &s, &sources);
         add(&sources, "]");
         offline_free(&s);
         u->offline = offline.s;
@@ -1717,7 +1746,7 @@ static void add_backups(const backup_list *list, const scanned_user *now, text *
             snprintf(note, sizeof(note), "%.*s", (int)strcspn((char *)raw, "\n"), (char *)raw);
             free(raw);
         }
-        const char *s = strstr(b->id, GT7_TITLE) + sizeof(GT7_TITLE); /* YYYYMMDD-HHMMSS */
+        const char *s = strstr(b->id, title_id()) + strlen(title_id()) + 1; /* YYYYMMDD-HHMMSS */
         add(t, i ? ",{\"id\":" : "{\"id\":");
         add_str(t, b->id);
         if (strlen(s) >= 15)

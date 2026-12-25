@@ -11,7 +11,7 @@ const fs = require('fs'), http = require('http'), path = require('path');
 const root = path.resolve(__dirname, '..'), read = f => JSON.parse(fs.readFileSync(path.join(root, f), 'utf8'));
 const balance = read('data/balance.json'), prizes = read('data/event_names.json');
 
-const FEATURES = ['offline_mode', 'quick_store_rotation', 'unlock_power_pack', 'unlock_vehicle_dlcs', 'wheel_offset_custom', 'race_info_display', 'opening_movie_skip', 'clock_fix', 'music_jingle_filter', 'free_photo_camera'];
+const FEATURES = ['offline_mode', 'quick_store_rotation', 'unlock_power_pack', 'unlock_vehicle_dlcs', 'wheel_offset_custom', 'race_info_display', 'opening_movie_skip', 'clock_fix', 'music_jingle_filter', 'free_photo_camera', 'downshift_any_speed'];
 // valid_config in src/config.c
 const NUMBERS = {preset: [0, 5], units: [0, 1], language: [-1, 26], country: [-1, read('data/countries.json').length - 1], speed: [0, 1], mass: [0, 1], power: [0, 2], torque: [0, 2], temperature: [1, 2], autostart: [0, 1], aspect: [-1, 8], important: [0, 1], career_check: [0, 1]};
 // The game's own star tickets.
@@ -46,11 +46,13 @@ function newState() {
     const uid = '1a2b3c4d', kinds = ['auto', 'import', 'manual', 'auto', 'auto', 'auto', 'kept', 'manual', 'damaged', 'auto', 'auto', ''];
     return {
         drop: false, failJob: '', refuse: '', slow: 1, startGame: true, startStage: 'saved patches applied', hookReports: true, looksLate: false, cut: [], marks: [], made: 0, revision: 1000, lose: '', scan: null,
-        status: {version: '1.0.1', token: 'a'.repeat(32), engineRunning: true, engineActive: true, gameRunning: 0, message: 'Ready.',
+        status: {version: '1.1.0', title: 'PPSA01317', token: 'a'.repeat(32), engineRunning: true, engineActive: true, gameRunning: 0, message: 'Ready.',
             launch: {requests: 0, pid: 0, stage: 'waiting for a launch request', failed: ''},
             hook: {state: 'in', address: '0x567868c0', locked: true, repairs: 0, problem: ''},
             config: {patches: ['offline_mode', 'opening_movie_skip', 'clock_fix'], preset: 0, units: 0, language: -1, country: -1, speed: 0, mass: 0, power: 2, torque: 2, temperature: 1, autostart: 1, aspect: -1, important: 1, career_check: 1},
             features: [], freeCamera: {available: false, normalMultiplier: null, fastMultiplier: null, verticalMultiplier: null}},
+        // state, percent, error as src/cleaner.c has them. cleanEnds: how a cleaning ends when it is not done. cleanOpen: GT7 cannot be closed.
+        cleaner: {state: 'idle', percent: 0, shadowmount: 1, inPlace: false, blocked: '', error: '', note: '', files: []}, cleanEnds: null, cleanOpen: false,
         flags: {rates: true, events: true, roulette: true}, own: {rates: {}, events: {}, roulette: {}}, modsPosts: 0,
         start: {import_next: [], new_career: [], last: NOTHING, anyway: '', without: ''}, given: '', away: false, kept: '', icon: true,
         hud: read('build/race_menu.json').raceInfoDisplay,
@@ -74,6 +76,30 @@ function mods(s) {
             if (s.own.roulette[id]) t.yours = zip(s.own.roulette[id]);
             return t;
         })}, cut: s.cut};
+}
+
+// The steps of clean() in src/cleaner.c.
+function runCleaner(s) {
+    const c = s.cleaner, files = [['libSieRdNNabla.prx', 31952768, 'clean'], ['logiWheel.prx', 334481, 'old'], ['eboot.bin', 110575987, 'old']].map(f => ({path: f[0], kind: f[2], size: f[1], sha256: 'ab'.repeat(32)}));
+    Object.assign(c, {state: 'copying', percent: 0, error: '', note: '', files: []});
+    const next = () => {
+        if (c.state === 'copying') {
+            s.status.gameRunning = s.status.gameRunning && !s.cleanOpen ? 0 : 1;
+            if (!s.status.gameRunning || s.cleanOpen) c.state = 'reading';
+            return void setTimeout(next, 400 * s.slow);
+        }
+        if (c.state === 'waiting') { if (s.status.gameRunning) return void setTimeout(next, 50); Object.assign(c, {state: 'placing', inPlace: true}); return void setTimeout(next, 200 * s.slow); }
+        if (c.state === 'placing') { c.state = 'done'; return; }
+        c.percent += 20;
+        if (c.percent === 40) {
+            c.files = files;
+            if (s.cleanEnds) return void Object.assign(c, s.cleanEnds);
+            c.state = 'restoring';
+        }
+        if (c.percent === 100) c.state = 'waiting';
+        setTimeout(next, 150 * s.slow);
+    };
+    setTimeout(next, 150 * s.slow);
 }
 
 function runJob(s, kind, uid, steps, end) {
@@ -166,6 +192,8 @@ function create() {
         }
         case 'POST /api/start':
             if (s.status.gameRunning) return text(409, 'Fully close GT7 before starting the engine.');
+            // Why it does not start, as start_engine in src/main.c finds it.
+            if (s.status.hook.problem) return text(409, s.status.hook.problem);
             if (s.away) return text(409, 'The engine cannot be reached right now. Try again in a moment.');
             s.status.engineRunning = s.status.engineActive = true;
             return json(s.status);
@@ -187,8 +215,23 @@ function create() {
         case 'GET /api/report': {
             if (req.headers['x-gt7-token'] !== s.status.token) return text(403, 'Reload this page.');
             const l = s.status.launch;
-            return text(200, `GT7 Enhanced Edition report 1\nVersion: ${s.status.version}\nFirmware: 13.00\nGame: PPSA01317 01.710.000\nGT7 is running: ${s.status.gameRunning ? 'yes' : 'no'}\n\nLast start: ${l.stage} (${l.requests} since the payload was loaded)\n${l.failed ? `Reason: ${l.failed}\n` : ''}Places: 760 checked, 752 fit, 8 do not fit\n- Offline Mode: 632 of 640 fit, not: 0x8ce14c 0x8ce18d\nTurned on: ${s.status.config.patches.join(' ')}\n\nLog, last lines (3 more lines are not shown here):\n${'Resolve: boot fields invalid\nBridge: writing and verifying code\n'.repeat(15)}`);
+            return text(200, `GT7 Enhanced Edition report 1\nVersion: ${s.status.version}\nFirmware: 13.00\nGame: ${s.status.title} 01.710.000\nGT7 is running: ${s.status.gameRunning ? 'yes' : 'no'}\nHook: in, locked, callback found 1 times, pointer 1 times\neboot.bin in a backports folder: none\nOther GT7 payloads: none; other payloads: 4\n\nLast start: ${l.stage} (${l.requests} since the payload was loaded)\n${l.failed ? `Reason: ${l.failed}\n` : ''}Address: 0x400000\nPlaces: 760 checked, 752 fit, 8 do not fit\n- Offline Mode: 632 of 640 fit, not: 0x8ce14c 0x8ce18d\nTurned on: ${s.status.config.patches.join(' ')}\n\nLog, last lines (3 more lines are not shown here):\n${'Resolve: boot fields invalid\nBridge: writing and verifying code\n'.repeat(15)}`);
         }
+        case 'GET /api/cleaner':
+            if (s.status.gameRunning && /done/.test(s.cleaner.state)) s.cleaner.state = 'idle';
+            return json(s.cleaner);
+        case 'POST /api/cleaner/start':
+            if (s.cleaner.blocked) return text(409, s.cleaner.blocked);
+            if (s.status.gameRunning) return text(409, 'Close GT7 first. It is started for a moment and closed again by itself.');
+            if (s.cleaner.shadowmount !== 1) return text(409, 'ShadowMountPlus is not running. The clean files need it: load it, or clean the files on a PC.');
+            if (['copying', 'reading', 'restoring', 'waiting', 'placing', 'undoing'].indexOf(s.cleaner.state) >= 0) return text(409, 'The game files are being worked on already.');
+            runCleaner(s);
+            return json(s.cleaner);
+        case 'POST /api/cleaner/undo':
+            if (s.status.gameRunning) return text(409, 'GT7 is running. Close it first.');
+            Object.assign(s.cleaner, {state: 'undoing', percent: 0, error: '', note: ''});
+            setTimeout(() => Object.assign(s.cleaner, {state: 'undone', inPlace: false}), 300 * s.slow);
+            return json(s.cleaner);
         case 'GET /api/start-check': return json(startCheck());
         case 'POST /api/start-check/ask-again':
         case 'POST /api/start-check/new-career': {
@@ -205,7 +248,7 @@ function create() {
             json(s.status);
             s.drop = true;
             return;
-        case 'POST /api/shortcut/reinstall': return json(s.status);
+        case 'POST /api/shortcut/reinstall': s.icon = true; return json(s.status);
         case 'POST /api/live/free-camera': {
             const n = (/^normal=(\d+)&fast=(\d+)&vertical=(\d+)&expectedNormal=(\d+)&expectedFast=(\d+)&expectedVertical=(\d+)$/.exec(form) || []).slice(1).map(Number);
             if (s.status.config.patches.indexOf('free_photo_camera') < 0) return text(409, 'Turn Free camera in replays on first.');

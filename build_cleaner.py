@@ -49,9 +49,10 @@ def build(reference, old_dirs, base=None):
                     restored[offset:offset+len(hexdata)//2] = bytes.fromhex(hexdata)
                 assert restored == clean
                 recipe = dict(size=len(before), sha256=hashlib.sha256(before).hexdigest())
-                # Corrections that hold most of the file would be a copy of it: such a file is known, but refused.
+                # Corrections that hold most of the file would be a copy of it. Only right.sprx is like that: the package builders put in their own.
                 if sum(len(data)//2 for _, data in records) > len(clean)//2:
-                    recipe.update(supported=False)
+                    assert path.name == 'right.sprx', path
+                    recipe.update(packer=True)
                 else:
                     recipe.update(shift=48, records=records)
                 if not any(item['size'] == recipe['size'] and item['sha256'] == recipe['sha256'] for item in old_entries):

@@ -18,18 +18,46 @@ with events, cars and 5,000,000 Cr. Both say so before you switch them on.
 
 ## What you need
 
-- A jailbroken PS5. Tested on firmware **13.00** with kstuff-ng 1.05. kstuff-lite 1.11 and firmware 12.00, 12.02, 12.20,
-  12.40, 12.60, 12.70, 13.20, 13.40, 13.42 and 13.60 should work, but are not tested. Does it work on yours, or not? A
+- A jailbroken PS5 with one of these firmwares. Does it work on yours, or not? A
   [report](docs/help.md#report-a-problem) is welcome either way.
-- Gran Turismo 7 **`PPSA01317`, version `01.710.000`**. Do not update the game: 1.720 is not supported. Press Options on
-  the game, then **Information**: it has to say 1.710.000. The PS5 does not show the title ID there. Look at the name of
-  the package or game folder you installed: `PPSA01317` is usually in it.
-- An original copy, from disc or from the PlayStation Store, works as it is.
-- If your copy already has an offline patch in its files, [clean it](docs/help.md#clean-older-game-files) first. The clean
-  files must be in the game itself, not in an overlay mounted over it.
 
-It checks the game at every start. When a place it patches does not hold the game's own bytes, that start gets no patches at
-all, and a notification names the patch.
+  | Firmware | Version 1.1.0 |
+  |---|---|
+  | 13.00 | Tested, with `PPSA01317` and kstuff-ng 1.05 |
+  | 13.60 | Should work: players have 1.0.0 and 1.0.1 running there |
+  | 12.00 to 12.70, 13.20 to 13.42 | Should work, not tested |
+  | 9.60 to 11.60 | New, nobody has tried it yet |
+  | 14.00 to 14.23, 14.40, 14.42 | New, nobody has tried it yet. Race Display, More wheel offsets and Flag may be left out, and the file cleaner needs a PC |
+
+  Below 13.00 the `eboot.bin` has to be in the game itself, see below. kstuff-lite 1.11 should work, but is not tested.
+- Gran Turismo 7 **version `01.710.000`**, as `PPSA01317` or `PPSA01316`. Do not update the game: 1.720 is not supported.
+  Press Options on the game, then **Information**: it has to say 1.710.000. The PS5 does not show the title ID there. Look
+  at the name of the package or game folder you installed: it is usually in it. `PPSA01316` is new here, and nobody has it
+  running yet: a report helps.
+- An original copy, from disc or from the PlayStation Store, works as it is, with 1.0.1 or newer.
+- If your copy already has an offline patch in its files, [clean it](docs/help.md#clean-older-game-files) first,
+  right on the PS5 with ShadowMountPlus on firmware 13.00 to 13.60, or on a PC.
+- **The `eboot.bin` has to be in the game itself,** in the package or the game folder, not in a `backports` folder of
+  ShadowMountPlus or Kraken Mount. On firmware 10.20 a PS5 switched itself off with a clean one there and patches on top, so
+  below 13.00 GT7 then starts without patches. From 13.00 on a clean one or an original copy's may be
+  there, another one (a **backport** for older firmware) may not.
+
+It checks the game at every start. When a place it looks at does not hold the game's own bytes, GT7 is closed a few
+seconds after its start, and a notification says so. The reason can be an old offline patch in the files, and such a patch can empty your online career.
+
+## New in 1.1.0
+
+- **Downshift at any speed:** an option in Extras, off by default.
+- **An old patched copy can be cleaned right on the PS5,** without a PC: `PPSA01317` on firmware 13.00 to 13.60, with
+  ShadowMountPlus. Nobody has tried it yet with a really patched copy.
+- **A GT7 with an old patch in its files is closed** a few seconds after its start. 1.0.1 let it run without patches, and
+  such a patch can empty your online career.
+- **An `eboot.bin` in a `backports` folder** can keep the patches out now: below firmware 13.00 any, from 13.00 on one that
+  is neither clean nor an original copy's.
+- **Firmware 9.60 to 11.60, firmware 14 and `PPSA01316`** are new.
+
+GT7 was fine with 1.0.1, and now it is closed or starts without patches?
+[What the update can change](docs/help.md#after-the-update-to-110).
 
 ## Install
 
@@ -113,6 +141,7 @@ Not in this edition: the credit editor, Debug Settings and Debug Environment.
 | Car DLC | Off | Puts the cars that are add-ons of the PlayStation Store into your garage, 37 cars in a test. GT7 saves them, and turning it off again may not take them out: make a backup first, the page offers it. Leaves out Race Display, More wheel offsets and Flag, which need the same place in the game |
 | Power Pack | Off | Unlocks Sony's paid add-on: about 50 more events with qualifying and 24 hour races, 6 cars and 5,000,000 Cr. In the game it opens after Menu Book 9 |
 | More wheel offsets | Off | More wheel offsets in GT Auto, front and rear on their own |
+| Downshift at any speed | Off | With manual gears. The car rolls without engine braking until it is slow enough for that gear |
 | Quick dealer rotation | Off | The used and legend car dealers change every minute. Needs Offline Mode |
 | No short jingles | Off | No short tunes at the race start, the finish and a car purchase |
 | Free camera in replays | Off | Photo mode's camera moves freely in replays, with adjustable speed |
@@ -193,8 +222,12 @@ Offline, GT7 does not let you sell cars, only discard them.
 
 - Close GT7 and start it again. When that does not help, restart the console.
 - **"Restart the PS5 now. Until then start no game, no app and no payload":** do just that. Nothing is lost.
-- "GT7 runs without patches": the notification and the page name the patch and the reason. A copy with an old offline
-  patch can be [cleaned](docs/help.md#clean-older-game-files).
+- "GT7's eboot.bin is in a backports folder", or "A backports folder has an eboot.bin that GT7 EE does not know": see
+  [help](docs/help.md#an-ebootbin-in-a-backports-folder).
+- "This GT7 is not the copy that GT7 EE knows": it was closed to protect your online career.
+  [What to do](docs/help.md#this-gt7-is-not-the-copy-that-gt7-ee-knows). With an old offline patch in the files: **Start
+  GT7** on the page, then **Clean the files**.
+- "GT7 runs without patches": the notification and the page name the patch and the reason.
 - "Something else handles the start of games", or port 7210 is in use: another patch payload is loaded, or was. Restart the
   console and load only this one.
 
@@ -207,15 +240,15 @@ docker build -t gt7-ee-build tools/docker
 docker run --rm -v "$PWD:/src" gt7-ee-build make release     # build/gt7-ee.elf
 ```
 
-Without Docker it takes clang 22 and the PS5 payload SDK v0.42. [docs/build.md](docs/build.md) has that, the tests and the
-tools.
+Without Docker it takes clang 22 and the PS5 payload SDK v0.42 with a newer start code. [docs/build.md](docs/build.md) has
+that, the tests and the tools.
 
 ## License and credits
 
 GPL-3.0-only, see [LICENSE](LICENSE).
 
 GT7 Enhanced Edition grew out of [GT7Patcher](https://github.com/jimnastic89/gt7patcher) by jimnastic89. It is a modified
-version, made by lowbit from commit `f2df70a` between 23 November and 24 December 2026. Support jimnastic89 on
+version, made by lowbit from commit `f2df70a` between 23 November and 25 December 2026. Support jimnastic89 on
 [GitHub Sponsors](https://github.com/sponsors/jimnastic89) or [Ko-fi](https://ko-fi.com/C7F829U518). The offline patches
 build on work by High-Speed007 and PSVIETHOA, tested by Dr.Yenyen.
 

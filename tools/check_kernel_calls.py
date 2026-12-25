@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Reads the finished payload and stops the build when
 
-- the SDK's start and end code (everything around main) reaches a function of
-  ours, or one of the console's that the SDK binds only later. The payload would
-  jump to address 0 before main. So there are no constructors and destructors;
+- the payload does not begin in src/start.c;
+- that or the SDK's start and end code (everything around main) reaches another
+  function of ours, or one of the console's that the SDK binds only later. The
+  payload would jump to address 0 before main. So there are no constructors and
+  destructors;
 - our code calls an SDK function that uses the kernel access, itself or inside,
   or the SDK's loader, or ptrace, beside src/kernel_access.c.
 
@@ -15,7 +17,7 @@ import subprocess
 import sys
 from bisect import bisect_right
 
-OWNER = "kernel_access.o"
+OWNER, START = "kernel_access.o", "start.o"
 PIPE = {"kernel_copyin", "kernel_copyout"}  # everything else of kernel_* and mdbg_* goes through these
 ALONE = re.compile(r"_*dl(open|sym|close|addr|error)$|__rtld_|ptrace$")
 
@@ -31,6 +33,7 @@ class Payload:
             m = re.match(r"\s*\[ *\d+\] (\S+)\s+\S+\s+([0-9a-f]+) [0-9a-f]+ ([0-9a-f]+)", line)
             if m:
                 self.sections[m[1]] = (int(m[2], 16), int(m[2], 16) + int(m[3], 16))
+        self.entry = next(int(line.split()[-1], 16) for line in run("readelf", "-hW", elf) if "Entry point" in line)
         names = {}
         for line in run("readelf", "-sW", elf):
             m = re.match(r"\s*\d+: ([0-9a-f]+)\s+\S+ (\w+)\s+\w+\s+\w+\s+(\d+) (\S+)", line)
@@ -123,14 +126,16 @@ class Payload:
 def main():
     p = Payload(*sys.argv[1:3])
     bad = []
-    entry, payload_main = p.named("_start"), p.named("main")
+    entry, payload_main = p.named("payload_start"), p.named("main")
+    if p.entry != entry or p.object(entry) != START:
+        bad.append(f"the payload begins at {p.entry:#x}, not in {START}")
     around = p.reach([entry], {payload_main})
     # The check is blind when the SDK's start code no longer looks as expected.
     if not {p.named("__kernel_init"), p.named("__rtld_init")} <= set(around) or \
             not any(payload_main in p.edges[f] for f in around):
-        bad.append("start code: __kernel_init, __rtld_init or main not found from _start")
+        bad.append("start code: __kernel_init, __rtld_init or main not found from payload_start")
     for f in around:
-        if p.object(f):
+        if p.object(f) not in (None, START):
             bad.append(f"before main: {p.way(around, f)} is code of {p.object(f)}")
         bad += [f"before main: {p.way(around, f)} uses {name}, which is not bound yet" for name in sorted(p.used[f])]
 
@@ -139,7 +144,7 @@ def main():
     for f in p.text:
         if p.object(f) and p.object(f) != OWNER:
             bad += [f"{p.object(f)}: {p.names[f]} calls {p.names[g]} without the lock (see KERNEL_CALLS in the Makefile)"
-                    for g in sorted(p.edges[f] & alone)]
+                    for g in sorted(p.edges[f] & alone) if (f, p.names[g]) != (entry, "_start")]
     if bad:
         sys.exit("\n".join(bad))
 

@@ -113,6 +113,25 @@ async function main() {
         const out = await convertFile(file, spec, found.recipe);
         assert(Buffer.from(await out.blob.arrayBuffer()).equals(clean));
     }
+    /* Taken out of a package: the PS5's mark in front, nothing else. The corrections start with the mark, so the result is the same. */
+    const marked = Buffer.from(clean), before = Buffer.from(clean);
+    Buffer.from('4f153d1d', 'hex').copy(before);
+    const fixes = places.map(([at, n]) => [at, before.subarray(at, at + n).toString('hex')]);
+    for (const [at, n] of places) marked.fill(0xee, at, at + n);
+    Buffer.from('4f153d1d', 'hex').copy(marked);
+    const packed = { path: 'eboot.bin', size: before.length, sha256: sha(before), required: true, inputs: [{ size: marked.length, sha256: sha(marked), shift: 0, records: fixes }] };
+    for (const [bytes, kind] of [[marked, 'old'], [before, 'clean']]) {
+        const file = Buffer.from(bytes), sent = [];
+        Buffer.from('5414f5ee', 'hex').copy(file);
+        await handle({ type: 'scan', files: [Object.assign(new Blob([file]), { name: 'eboot.bin' })], manifest: { files: [packed] } }, m => sent.push(m));
+        const row = sent.find(m => m.type === 'row').row;
+        assert.equal(row.kind, kind);
+        assert.equal(row.sha256, sha(file));
+        if (kind !== 'old') continue;
+        await handle({ type: 'convert' }, m => sent.push(m));
+        const zip = Buffer.from(await sent.find(m => m.type === 'complete').blob.arrayBuffer());
+        assert(zip.subarray(30 + 'eboot.bin'.length, 30 + 'eboot.bin'.length + before.length).equals(before));
+    }
     /* One more changed byte: not known, and never converted into something else. */
     same[1000] ^= 1;
     assert.equal(classify(spec, same.length, sha(same)).kind, 'unsupported');
@@ -120,12 +139,13 @@ async function main() {
 
     for (const file of manifest.files) for (const input of file.inputs ?? []) {
         const found = classify(file, input.size, input.sha256), recipe = found.recipe;
-        if (input.supported === false) {
-            assert.deepEqual(found, { kind: 'unsupported', known: true, label: 'This patched copy is not supported' });
-            assert(!input.records, file.path);
+        if (input.packer) {
+            assert.deepEqual(found, { kind: 'clean', label: 'From the package builder, nothing to do' });
+            assert(!input.records && file.path === 'sce_sys/about/right.sprx' && input.size === 12752, file.path);
             continue;
         }
         assert(recipe.records.length && Number.isInteger(recipe.shift), file.path);
+        assert(recipe.records[0][0] === 0 && recipe.records[0][1].startsWith('4f153d1d'), file.path);
         assert(recipe.records.every(([at, hex]) => at + hex.length / 2 <= file.size), file.path);
         /* Corrections, never a copy of the game's file. */
         assert(recipe.records.reduce((n, [, hex]) => n + hex.length / 2, 0) < file.size / 10, file.path);

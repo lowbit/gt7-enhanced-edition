@@ -20,6 +20,10 @@ extern atomic_int fake_walks_silent; /* so many next changes of rights do nothin
 
 extern atomic_int fake_shell_pid;    /* 0: there is none */
 extern atomic_int fake_shell_silent; /* ShellCore's memory cannot be read */
+extern uintptr_t fake_unreadable;    /* the one address of GT7 that never can be read, 0: none */
+extern atomic_int fake_game_silent;  /* so many of the next small reads of GT7 work, then none; 0: all do */
+extern uintptr_t fake_watched[2];       /* from, to: small reads of GT7 in there are counted */
+extern atomic_uint fake_watched_reads;
 extern atomic_int fake_locks_fail;   /* so many next mlocks are refused, -1: all */
 extern atomic_int fake_no_kstuff;
 extern atomic_int fake_lock_noise;   /* so many next mlocks work, with a result that is not theirs */
@@ -27,13 +31,14 @@ extern atomic_int fake_lock_calls;
 /* After every write to ShellCore, with its address there. */
 extern void (*fake_shell_written)(uintptr_t address);
 
+extern uint32_t fake_firmware;
 void fake_start(void);
 /* ShellCore's list of modules has this one entry (a Module of engine.c). */
 void fake_shell_module(void *entry);
 /* Is this page kept in memory? A new process has none. */
 int fake_locked(int pid, uintptr_t address);
 void fake_shell_reset(void);
-/* The rights of all of GT7's pages, as at its start: read and execute. */
+/* All of GT7's pages as at its start: read and execute, not locked. */
 void fake_rights_reset(void);
 /* Of the page at an address. */
 int fake_rights(int pid, uintptr_t address);

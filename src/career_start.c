@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "career_start.h"
+#include "title.h"
 #include <dirent.h>
 #include <errno.h>
 #include <pthread.h>
@@ -77,8 +78,11 @@ static void notify(const char *format, const char *text) { snprintf(career_start
 
 static int in_folder(char path[320], const char *name) { return snprintf(path, 320, "%s/%s", folder, name) >= 320 ? -1 : 0; }
 
+/* The remembered choices, of this copy of GT7. */
+static int choices_path(char path[320]) { return snprintf(path, 320, "%s/%simport-choice.json", folder, title_mark()) >= 320 ? -1 : 0; }
+
 /* A file about one user, in the folder of the save code. */
-static int user_path(char path[320], const char *name, uint32_t user) { return snprintf(path, 320, "%s/career/%s%08x", folder, name, user) >= 320 ? -1 : 0; }
+static int user_path(char path[320], const char *name, uint32_t user) { return snprintf(path, 320, "%s/career/%s%s%08x", folder, title_mark(), name, user) >= 320 ? -1 : 0; }
 
 /* All of it or nothing. */
 static int put_file(const char *path, const char *text)
@@ -139,9 +143,10 @@ static int write_list(FILE *f, const char *name, const user_list list)
 }
 static int save_choices(void)
 {
-    char path[320], temp[320];
-    if (in_folder(path, "import-choice.json") || in_folder(temp, "import-choice.json.tmp"))
+    char path[320], temp[330];
+    if (choices_path(path))
         return -1;
+    snprintf(temp, sizeof(temp), "%s.tmp", path);
     FILE *f = fopen(temp, "wb");
     if (!f)
         return -1;
@@ -178,7 +183,7 @@ static void load_choices(void)
     char path[320], text[1024] = "";
     memset(chosen, 0, sizeof(chosen));
     memset(wanted, 0, sizeof(wanted));
-    if (in_folder(path, "import-choice.json"))
+    if (choices_path(path))
         return;
     FILE *f = fopen(path, "rb");
     if (!f)
@@ -411,11 +416,13 @@ void career_start_choices(int pid, CareerChoices *out)
     {
         char backup[80], image[420];
         struct stat st;
-        uint32_t user = strlen(e->d_name) == 16 ? user_id(e->d_name + 8, 0) : 0;
-        if (user && !strncmp(e->d_name, EXPECTED, 8) && career_start_expected(user) == 1)
+        /* The other copy's files are longer or shorter by the mark. */
+        const char *name = !strncmp(e->d_name, title_mark(), strlen(title_mark())) ? e->d_name + strlen(title_mark()) : "";
+        uint32_t user = strlen(name) == 16 ? user_id(name + 8, 0) : 0;
+        if (user && !strncmp(name, EXPECTED, 8) && career_start_expected(user) == 1)
             out->had_users |= place(out, user);
         /* Only for a backup that is still there: nothing else would fill the empty save. */
-        if (user && !strncmp(e->d_name, RESTORE, 8) && career_start_restoring(user, backup, sizeof(backup)) &&
+        if (user && !strncmp(name, RESTORE, 8) && career_start_restoring(user, backup, sizeof(backup)) &&
             snprintf(image, sizeof(image), "%s/career/backups/%s/sdimg_gt7offline", folder, backup) < (int)sizeof(image) && !stat(image, &st))
             out->restore_users |= place(out, user);
     }

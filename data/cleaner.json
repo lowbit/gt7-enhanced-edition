@@ -6525,7 +6525,7 @@
                 {
                     "size": 12752,
                     "sha256": "acb7d999f31ffc73bbfff703c7866455a89f35f8a7f4feebc152edf40f707d50",
-                    "supported": false
+                    "packer": true
                 }
             ]
         }

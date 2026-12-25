@@ -20,7 +20,8 @@
     "firmware": "12.00-13.60",
     "local_reference_sha256": "5c5c608afba9b147317cd41e051c0fe9a027e28a9cbebc319d9cbbe8fe78be2d",
     "license": "GPL-3.0",
-    "commit": "c08e20775528a309be078f600ff9e2dff3014403"
+    "commit": "c08e20775528a309be078f600ff9e2dff3014403",
+    "commit_14.00-14.42": "575794f14c99b9053d488e8f9fb6dd7a11715957"
   },
   "kstuff_call_reference": {
     "repository": "https://github.com/drakmor/ShadowMountPlus",

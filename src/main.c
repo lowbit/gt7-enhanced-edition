@@ -2,10 +2,12 @@
 #include "config.h"
 #include "live_bridge.h"
 #include "mods.h"
+#include "overlay.h"
 #include "report.h"
 #include "page.h"
 #include "career_start.h"
 #include "paths.h"
+#include "title.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -28,6 +30,7 @@
 #include <ps5/kernel.h>
 #include <stdatomic.h>
 #include "career_jobs.h"
+#include "cleaner.h"
 #include "dealers.h"
 #include "engine.h"
 #include "form.h"
@@ -45,7 +48,9 @@ typedef struct
 } AppInfo;
 extern int sceKernelGetAppInfo(pid_t, AppInfo *);
 #endif
-#define VERSION "1.0.1"
+#define VERSION "1.1.0"
+extern const char payload_version[]; /* for start.c */
+const char payload_version[] = VERSION;
 #ifndef PORT
 #define PORT 7210
 #endif
@@ -392,10 +397,10 @@ static int live_binding_feed(char *out, size_t cap, unsigned *rows, unsigned *ob
 #endif
 }
 #endif
-/* The process of GT7, 0 when it is closed, -1 when that cannot be told. */
-static int process_of_gt7(void)
-{
 #ifdef PS5
+/* The first process that fits: 1 from fits() is it, -1 ends the search. Its pid, 0 without one, -1 when that cannot be told. */
+static int find_process(int (*fits)(const struct kinfo_proc *))
+{
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
     size_t n = 0;
     if (sysctl(mib, 4, NULL, &n, NULL, 0))
@@ -403,38 +408,85 @@ static int process_of_gt7(void)
     unsigned char *b = malloc(n);
     if (!b)
         return -1;
-    if (sysctl(mib, 4, b, &n, NULL, 0))
-    {
-        free(b);
-        return -1;
-    }
-    int found = 0;
-    for (size_t at = 0; at + sizeof(struct kinfo_proc) <= n;)
+    int found = sysctl(mib, 4, b, &n, NULL, 0) ? -1 : 0;
+    for (size_t at = 0; !found && at + sizeof(struct kinfo_proc) <= n;)
     {
         struct kinfo_proc *k = (void *)(b + at);
         if (k->ki_structsize <= 0 || (size_t)k->ki_structsize < sizeof(*k) || at + (size_t)k->ki_structsize > n)
-        {
             found = -1;
-            break;
-        }
-        if (!strcmp(k->ki_comm, "eboot.bin"))
-        {
-            AppInfo a = {0};
-            if (sceKernelGetAppInfo(k->ki_pid, &a))
-            {
-                found = -1;
-                break;
-            }
-            if (!memcmp(a.title_id, "PPSA01317", 9) || !memcmp(a.title_id, "PPSA01316", 9))
-            {
-                found = k->ki_pid;
-                break;
-            }
-        }
-        at += (size_t)k->ki_structsize;
+        else if ((found = fits(k)) > 0)
+            found = k->ki_pid;
+        else
+            at += (size_t)k->ki_structsize;
     }
     free(b);
     return found;
+}
+static int is_gt7(const struct kinfo_proc *k)
+{
+    AppInfo a = {0};
+    if (strcmp(k->ki_comm, "eboot.bin"))
+        return 0;
+    if (sceKernelGetAppInfo(k->ki_pid, &a))
+        return -1;
+    return title_is_gt7(a.title_id);
+}
+/* It names its process shadowmountplus.elf. */
+static int is_shadowmount(const struct kinfo_proc *k) { return !strncmp(k->ki_comm, "shadowmountplus", 15); }
+static int running_shadowmount(void)
+{
+    int pid = find_process(is_shadowmount);
+    return pid > 0 ? 1 : pid;
+}
+#endif
+#ifdef PS5
+/* Who else is loaded, for the report. Only these two are named, everything else is
+ * counted. A name has 19 characters at most, so a longer one is not counted. */
+static const struct
+{
+    const char *begins, *name;
+} gt7_payloads[] = {{"gt7patcher", "GT7Patcher"}, {"gt7-server", "gt7-server"}};
+/* The PS5's own programs whose names end like those of payloads, as seen on 13.00. */
+static const char *const no_payloads[] = {"AgcCompositor.elf", "SceSysAvControl.elf", "SceSysCore.elf", "fs_cleaner.elf", "mini-syscore.elf", "orbis_audiod.elf"};
+static unsigned payloads_named, payloads_more;
+static int count_payload(const struct kinfo_proc *k)
+{
+    const char *end = strrchr(k->ki_comm, '.');
+    if (k->ki_pid == getpid())
+        return 0;
+    for (unsigned i = 0; i < sizeof(gt7_payloads) / sizeof(gt7_payloads[0]); i++)
+        if (!strncasecmp(k->ki_comm, gt7_payloads[i].begins, strlen(gt7_payloads[i].begins)))
+        {
+            payloads_named |= 1u << i;
+            return 0;
+        }
+    for (unsigned i = 0; i < sizeof(no_payloads) / sizeof(no_payloads[0]); i++)
+        if (!strcmp(k->ki_comm, no_payloads[i]))
+            return 0;
+    /* The end may be cut off, too. */
+    payloads_more += end && !strncmp(end, ".elf", strlen(end)) && (strlen(end) == 4 || strlen(k->ki_comm) + 1 == sizeof(k->ki_comm));
+    return 0;
+}
+static void payloads_report(char *out, size_t size)
+{
+    size_t n = 0;
+    payloads_named = payloads_more = 0;
+    if (find_process(count_payload) < 0)
+    {
+        snprintf(out, size, "not known");
+        return;
+    }
+    for (unsigned i = 0; i < sizeof(gt7_payloads) / sizeof(gt7_payloads[0]); i++)
+        if (payloads_named >> i & 1)
+            n += (size_t)snprintf(out + n, size - n, "%s%s", n ? ", " : "", gt7_payloads[i].name);
+    snprintf(out + n, size - n, "%s; other payloads: %u", n ? "" : "none", payloads_more);
+}
+#endif
+/* The process of GT7, 0 when it is closed, -1 when that cannot be told. */
+static int process_of_gt7(void)
+{
+#ifdef PS5
+    return find_process(is_gt7);
 #else
     return 0;
 #endif
@@ -1026,7 +1078,7 @@ static int wait_for_gt7_launch(void)
     return 0;
 }
 #endif
-static int start_engine_locked(void)
+static int start_engine_locked(int who)
 {
     if (engine_ready())
         return 0;
@@ -1041,6 +1093,15 @@ static int start_engine_locked(void)
     }
     if (!gt7_engine_active() && other_engine())
         return -1;
+    /* Below 13.00 without the hook, so that GT7 starts as without this payload. From
+     * there on the hook looks if GT7 has to be closed (overlay.h). */
+    const char *overlaid = gt7_engine_active() ? NULL : overlay_look(title_id(), who);
+    if (overlaid && overlay_any_counts())
+    {
+        snprintf(message, sizeof(message), "%s.", overlaid);
+        notify("GT7 EE: GT7 starts without patches. %s. Start GT7 from the page after that, or restart the PS5.", overlaid);
+        return -1;
+    }
     int result = gt7_engine_start();
     gt7_engine_hook(&hook);
     switch (result)
@@ -1064,17 +1125,18 @@ static int start_engine_locked(void)
     notify("GT7 EE: %s", message);
     return -1;
 #else
+    (void)who;
     strcpy(message, "Host preview only: the console patch engine is unavailable here.");
     return -1;
 #endif
 }
 /* The web interface and the startup thread (waiting for GT7 to close) can both
  * start the engine. */
-static int start_engine(void)
+static int start_engine_for(int who)
 {
     static pthread_mutex_t starting = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&starting);
-    int r = start_engine_locked();
+    int r = start_engine_locked(who);
     pthread_mutex_unlock(&starting);
     return r;
 }
@@ -1098,6 +1160,7 @@ static int initialize(void)
 {
     if (make_dirs(root))
         return -1;
+    title_choose(root);
 #ifdef PS5
     char notice[256];
     (void)takeover_run(GT7PATCHER_DIR, root, notice, sizeof(notice));
@@ -1132,28 +1195,80 @@ static int initialize(void)
 }
 #ifdef PS5
 static int is_stopping(void) { return stopping; }
+static int start_engine(void) { return start_engine_for(OVERLAY_START); }
+/* Why GT7 must not be started now, NULL when it may. changed: its files are not the
+ * known ones. An old patch in them can empty the online save, if GT7 is not closed
+ * in time: then a copy of it has to be there first. */
+static const char *no_start(int who, int changed)
+{
+    static _Thread_local char why[256];
+    char copy_error[320];
+    const char *overlaid = overlay_look(title_id(), who);
+    if (overlaid)
+    {
+        snprintf(why, sizeof(why), "%s.", overlaid);
+        return why;
+    }
+    /* Looked at now, not up to a second ago. */
+    if (!engine_ready() || gt7_engine_start())
+        return "Start the patch engine before launching GT7.";
+    int copied = changed ? career_online_copied(copy_error, sizeof(copy_error)) : 1;
+    if (copied < 0)
+        snprintf(why, sizeof(why), "An old patch in the game files can empty the online save, and there is no copy of it yet. %.90s", copy_error);
+    return copied < 0 ? why : copied ? NULL : "The online save is being copied first, because an old patch in the game files can empty it. Try again in a moment.";
+}
+static const char *cleaner_refused(void) { return no_start(OVERLAY_START, 1); }
+static void cleaner_game(void) { (void)gt7_launch_game(); }
+static int cleaner_fits(void) { return gt7_engine_launch_fits(process_of_gt7()); }
+static int cleaner_close(void)
+{
+    int game = process_of_gt7();
+    return game > 0 ? gt7_close_game(game) : game;
+}
+static void cleaner_reply(int fd)
+{
+    char body[2048];
+    int n = cleaner_json(body, sizeof(body));
+    response(fd, n > 0 ? 200 : 500, "application/json", n > 0 ? body : "{}");
+}
 static void start_saves(void)
 {
+    static const CleanerCalls calls = {running_gt7, running_shadowmount, is_stopping, cleaner_refused, cleaner_game, cleaner_fits, cleaner_close};
     (void)career_start(running_gt7);
+    cleaner_begin(&calls);
+    gt7_engine_before_close(cleaner_before_close);
     atomic_store(&startup_pending, 0);
 }
 static void tell_waiting(void) { strcpy(message, "Making a copy of the online save. Wait before you start GT7."); }
 static void tell_ready(int copied, const char *why)
 {
+    const char *overlaid = overlay_known(title_id());
+    if (overlaid)
+    {
+        snprintf(message, sizeof(message), "%s.", overlaid);
+        notify("GT7 EE is loaded, but GT7 starts without patches. %s.", overlaid);
+        if (copied > 0)
+            return;
+    }
     if (copied > 0)
     {
         strcpy(message, "GT7 launch hook is ready. You can launch GT7 now.");
         notify("GT7 EE is ready. You can launch GT7 now.");
         return;
     }
-    snprintf(message, sizeof(message), "GT7 launch hook is ready, but the online save is not copied yet. %.180s", why);
-    notify("GT7 EE is ready, but your online save is not copied yet. %s", why);
+    snprintf(message, sizeof(message), "%s online save is not copied yet. %.180s", overlaid ? "The" : "GT7 launch hook is ready, but the", why);
+    notify("GT7 EE%s your online save is not copied yet. %s", overlaid ? ":" : " is ready, but", why);
 }
 static void *startup(void *unused)
 {
     (void)unused;
-    int icon = gt7_install_icon();
-    if (icon)
+    int icon = gt7_install_icon(0);
+    if (icon > 0)
+    {
+        strcpy(message, "GT7 Enhanced Edition is running on port 7210.");
+        notify("GT7 EE: open http://<PS5 address>:7210 on a phone or PC. For an icon on this PS5: Help, Put the icon back.");
+    }
+    else if (icon)
     {
         strcpy(message, "GT7 Enhanced Edition is running on port 7210. Home-screen installation failed; details are in " DATA_DIR "/startup.log. You can still start the engine here.");
         notify("GT7 EE: shortcut installation failed. Open console port 7210.");
@@ -1187,16 +1302,20 @@ static void start_check_reply(int fd)
 static void report_reply(int fd)
 {
     static char text[REPORT_SIZE + 1];
-    char balance[600] = "", career[160], dealers[192] = "not looked at yet";
+    char balance[600] = "", career[160], overlay[96] = "not looked for yet", payloads[64] = "not known", dealers[192] = "not looked at yet";
     LaunchCheck check = {0};
     const char *stage = "";
     char failed[PATCH_FAILURE_SIZE] = "";
     unsigned launches = 0;
-    ReportFacts facts = {.version = VERSION, .check = &check, .config = &config, .balance = balance, .career = career, .dealers = dealers, .failed = failed, .root = root};
+    EngineHook hook = {.state = "none", .problem = "", .matches = -1};
+    ReportFacts facts = {.version = VERSION, .title = title_id(), .check = &check, .hook = &hook, .overlay = overlay, .payloads = payloads, .config = &config, .balance = balance, .career = career, .dealers = dealers, .failed = failed, .root = root};
     mods_report(balance, sizeof(balance));
     career_start_report(career, sizeof(career));
 #ifdef PS5
     gt7_engine_launch_check(&check);
+    gt7_engine_hook(&hook);
+    overlay_report(overlay, sizeof(overlay));
+    payloads_report(payloads, sizeof(payloads));
     dealers_report(dealers, sizeof(dealers));
     int game = process_of_gt7();
     gt7_engine_launch_status(game, &launches, NULL, &stage, failed);
@@ -1226,7 +1345,7 @@ static void json_status(int fd)
     if (*hook.problem)
         status_message = hook.problem;
 #endif
-    n += (size_t)snprintf(body + n, sizeof(body) - n, "{\"version\":\"%s\",\"token\":\"%s\",\"engineRunning\":%s,\"engineActive\":%s,\"gameRunning\":%d,\"message\":\"%s\"", VERSION, token, engine_ready() ? "true" : "false", engine_active() ? "true" : "false",
+    n += (size_t)snprintf(body + n, sizeof(body) - n, "{\"version\":\"%s\",\"title\":\"%s\",\"token\":\"%s\",\"engineRunning\":%s,\"engineActive\":%s,\"gameRunning\":%d,\"message\":\"%s\"", VERSION, title_id(), token, engine_ready() ? "true" : "false", engine_active() ? "true" : "false",
 #ifdef PS5
                           game_running,
 #else
@@ -1244,6 +1363,8 @@ static void json_status(int fd)
         n += (size_t)snprintf(body + n, sizeof(body) - n, ",\"hook\":{\"state\":\"%s\",\"address\":\"%#lx\",\"locked\":%s,\"repairs\":%u,\"problem\":\"%s\"}",
                               hook.state, (unsigned long)hook.address, hook.locked ? "true" : "false", hook.repairs, hook.problem);
     }
+    if (gt7_icon_on_request())
+        n += (size_t)snprintf(body + n, sizeof(body) - n, ",\"iconOnRequest\":true");
 #endif
     n += (size_t)snprintf(body + n, sizeof(body) - n, ",\"config\":{\"patches\":[");
     for (unsigned i = 0, listed = 0; i < PATCH_COUNT; i++)
@@ -1483,6 +1604,10 @@ static void serve(int fd)
             json_status(fd);
         else if (!strncmp(path, "/api/career", 11) && (!path[11] || path[11] == '?' || path[11] == '/'))
             career_get(fd, path);
+#ifdef PS5
+        else if (!strcmp(path, "/api/cleaner") && !atomic_load(&startup_pending))
+            cleaner_reply(fd);
+#endif
         else if (!strcmp(path, "/api/start-check"))
             start_check_reply(fd);
         else if (!strcmp(path, "/api/report"))
@@ -1996,7 +2121,7 @@ static void serve(int fd)
     static const char *const routes[] = {
         "/api/config", "/api/start", "/api/game/start", "/api/engine/stop", "/api/payload/stop",
         "/api/shortcut/reinstall", "/api/mods", "/api/start-check/ask-again", "/api/start-check/new-career", "/api/live/free-camera", "/api/live/hud/config",
-        "/api/live/hud/visibility"};
+        "/api/live/hud/visibility", "/api/cleaner/start", "/api/cleaner/undo"};
     int known = 0;
     for (unsigned i = 0; i < sizeof(routes) / sizeof(routes[0]); i++)
         known |= !strcmp(path, routes[i]);
@@ -2275,6 +2400,26 @@ static void serve(int fd)
             start_check_reply(fd);
         return;
     }
+    if (!strncmp(path, "/api/cleaner/", 13))
+    {
+        if (length)
+        {
+            response(fd, 400, "text/plain", "Unexpected request body");
+            return;
+        }
+#ifdef PS5
+        const char *why = atomic_load(&startup_pending) ? "Startup is still running. Please retry shortly."
+                          : !strcmp(path, "/api/cleaner/undo") ? cleaner_undo()
+                                                              : cleaner_start();
+        if (why)
+            response(fd, 409, "text/plain", why);
+        else
+            cleaner_reply(fd);
+#else
+        response(fd, 409, "text/plain", "Files can only be cleaned on a PS5.");
+#endif
+        return;
+    }
     if (!strcmp(path, "/api/payload/stop"))
     {
         int icon = !strcmp(body, "icon=remove");
@@ -2326,7 +2471,7 @@ static void serve(int fd)
         }
 #ifdef PS5
         unlink(DATA_DIR "/icon-installed");
-        if (gt7_install_icon())
+        if (gt7_install_icon(1))
         {
             EngineHook hook;
             gt7_engine_hook(&hook);
@@ -2360,10 +2505,14 @@ static void serve(int fd)
             return;
         }
 #ifdef PS5
-        /* Looked at now, not up to a second ago. */
-        if (!engine_ready() || gt7_engine_start())
+        const char *stage;
+        char failed[PATCH_FAILURE_SIZE];
+        gt7_engine_launch_status(0, NULL, NULL, &stage, failed);
+        const char *why = cleaner_works() ? "The game files are being cleaned. Start GT7 after that." : no_start(OVERLAY_PAGE, !strcmp(stage, STAGE_CHANGED) && !cleaner_done());
+        if (why)
         {
-            response(fd, 409, "text/plain", "Start the patch engine before launching GT7.");
+            snprintf(message, sizeof(message), "%s", why);
+            response(fd, 409, "text/plain", message);
             return;
         }
         int launch_result = gt7_launch_game();
@@ -2394,7 +2543,7 @@ static void serve(int fd)
             response(fd, 409, "text/plain", game > 0 ? "Fully close GT7 before starting the engine." : "Cannot establish that GT7 is closed; engine was not started.");
             return;
         }
-        if (start_engine())
+        if (start_engine_for(OVERLAY_PAGE))
         {
             const char *why = message;
 #ifdef PS5
@@ -2503,6 +2652,7 @@ int main(int argc, char **argv)
     extern int gt7_live_test_attach(void);
     strcpy(message, gt7_live_test_attach() ? "Live bridge test installation failed." : "Live bridge test installed. Waiting for the game UI callback.");
 #else
+    rename(DATA_DIR "/startup.log", DATA_DIR "/startup-before.log");
     FILE *log = fopen(DATA_DIR "/startup.log", "w");
     if (log)
     {
@@ -2512,15 +2662,14 @@ int main(int argc, char **argv)
     if (other_engine())
     {
         notify("GT7 EE: %s", message);
-        career_start(running_gt7);
+        start_saves();
     }
     else
     {
         atomic_store(&startup_pending, 1);
         if (pthread_create(&startup_thread, NULL, startup, NULL))
         {
-            atomic_store(&startup_pending, 0);
-            career_start(running_gt7);
+            start_saves();
             strcpy(message, "Automatic setup could not start. GT7 Enhanced Edition is available on port 7210.");
         }
         else
@@ -2559,7 +2708,10 @@ int main(int argc, char **argv)
              * enough for stale mdbg reads to stall the payload's main loop. */
             int game = running_gt7();
             if (game > 0)
+            {
                 hud_tick();
+                cleaner_game_runs();
+            }
             else if (game == 0)
                 race_menu_reload();
 #endif
@@ -2584,6 +2736,7 @@ int main(int argc, char **argv)
 #ifdef PS5
     if (startup_thread_created)
         pthread_join(startup_thread, NULL);
+    cleaner_end();
     career_stop();
     (void)gt7_engine_stop();
 #endif

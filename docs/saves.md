@@ -4,6 +4,9 @@ Offline Mode has a save of its own, so it starts with a new career. But the onli
 on the console, in each user's `sce_sdmemory` save, and that copy can be brought into the offline game: garage, credits
 and progress carry over. The online save has to be from this console; saves of another one cannot be opened.
 
+GT7 comes as `PPSA01317` and as `PPSA01316`, and the PS5 keeps the saves of the two apart. So does the payload: what it does
+with one copy never touches the other, and an import takes the online save of the same copy.
+
 ## No offline career yet: GT7 asks
 
 When you start GT7 without an offline save and the online save holds a career, GT7 asks: **Import** or **New career**.

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  *
  * Mounting a save, on a stand-in of the console: the unsealed key, a mount that
- * fails, one that the check does not see, and one that does not go away. */
+ * fails, one that the check does not see, and one that does not go away. And
+ * who uses a save: both copies of GT7. */
 #include <assert.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -37,8 +38,9 @@ static int fake_open(const char *path, int flags);
 #undef stat
 
 static int mounts, most, mount_calls, unmount_calls, logs;
-static int blind, mount_fails, unmount_fails, key_fails; /* unmount_fails: so many next ones */
+static int mount_list_fails, blind, mount_fails, unmount_fails, key_fails; /* unmount_fails: so many next ones */
 static char mount_name[] = MNT_DIR, logged[300];
+static const char *other_on, *other_from; /* one more mount, of somebody else */
 
 int rights_raise(uint64_t authid, const uint8_t caps[16])
 {
@@ -88,7 +90,13 @@ static int getfsstat(struct statfs *list, long size, int flags)
         memset(&list[i], 0, sizeof(list[i]));
         snprintf(list[i].f_mntonname, sizeof(list[i].f_mntonname), "/user%s", mount_name);
     }
-    return mounts;
+    if (list && other_on)
+    {
+        assert((size_t)size >= (size_t)(mounts + 1) * sizeof(*list));
+        snprintf(list[mounts].f_mntonname, sizeof(list[mounts].f_mntonname), "%s", other_on);
+        snprintf(list[mounts].f_mntfromname, sizeof(list[mounts].f_mntfromname), "%s", other_from);
+    }
+    return mount_list_fails ? -1 : mounts + (other_on != NULL);
 }
 int sceFsInitMountSaveDataOpt(MountOpt *opt) { return opt->budgetid != NULL; }
 int sceFsInitUmountSaveDataOpt(UmountOpt *opt) { return opt->dummy; }
@@ -171,6 +179,23 @@ int main(void)
     save_unmount_stale();
     assert(!mounts && !raised);
     unlink(image);
+
+    /* A running GT7, either copy, or its save open anywhere. */
+    static const struct
+    {
+        const char *on, *from;
+        int used;
+    } others[] = {{"/mnt/sandbox/PPSA01317_000/app0", "/dev/lvd2", 1}, {"/mnt/sandbox/PPSA01316_000/app0", "/dev/lvd2", 1}, {"/mnt/sandbox/PPSA01316_001/savedata0", "/dev/lvd3", 1},
+                  {"/mnt/pfs/x", "/user/home/1a2b3c4d/savedata_prospero/PPSA01316/sdimg_gt7offline", 1}, {"/mnt/pfs/gt7offline", "/dev/lvd3", 1},
+                  {"/mnt/sandbox/PPSA01318_000/app0", "/dev/lvd2", 0}, {"/user/app/PPSA01316", "/dev/lvd2", 0}, {"/mnt/sandbox/", "", 0}};
+    for (unsigned i = 0; i < sizeof(others) / sizeof(others[0]); i++)
+    {
+        other_on = others[i].on;
+        other_from = others[i].from;
+        assert(save_in_use() == others[i].used);
+    }
+    mount_list_fails = 1;
+    assert(save_in_use() == -1);
     puts("save image: ok");
     return 0;
 }

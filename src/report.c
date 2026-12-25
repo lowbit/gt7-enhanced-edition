@@ -26,14 +26,16 @@ __attribute__((format(printf, 2, 3))) static void add(Report *r, const char *fmt
         r->used = r->used + (size_t)n > REPORT_SIZE ? REPORT_SIZE : r->used + (size_t)n;
 }
 
-/* The length of a version (1.0.0, 01.710.000) at s, 0 for anything else, also a network address. */
+/* The length of a version (1.0.0, 1.1.0-test1, 01.710.000) at s, 0 for anything else, also a network address. */
 static size_t version_length(const char *s)
 {
     size_t n = 0;
     unsigned dots = 0;
     for (; (s[n] >= '0' && s[n] <= '9') || s[n] == '.'; n++)
         dots += s[n] == '.';
-    return dots == 2 && n <= 10 ? n : 0;
+    if (dots != 2 || n > 10)
+        return 0;
+    return !strncmp(s + n, "-test", 5) && s[n + 5] >= '1' && s[n + 5] <= '9' ? n + 6 : n;
 }
 /* Lines of startup.log with numbers in them. # is one number as the payload
  * writes it, ~ a game version. The lines without any are in log_lines.h, which
@@ -41,7 +43,10 @@ static size_t version_length(const char *s)
 static const char *const numbered_lines[] = {
     "GT7 Enhanced Edition ~ main reached; firmware=#; web socket listening on #",
     "Game lookup: no game process",
+    "Game lookup: pid=# gai=# title=PPSA01316 pvs=# ver=~ mm=# base=# size=#",
     "Game lookup: pid=# gai=# title=PPSA01317 pvs=# ver=~ mm=# base=# size=#",
+    "Hook: ShellCore size=# table=# size=#",
+    "Hook: candidate # pointers=# bytes # # # # # #",
     "Icon: registration result #",
     "The console does not answer. Restart the PS5",
     "Rights: could not be given back, tried again at the next change",
@@ -112,11 +117,12 @@ typedef struct
     const char *text;
     unsigned times;
 } LogLine;
-static void add_log(Report *r, const char *root)
+/* room: how much of the report it may take, 0 for all that is left. */
+static void add_log(Report *r, const char *root, const char *name, const char *title, size_t room)
 {
     LogLine lines[LOG_LINES];
     unsigned count = 0, first = 0, left_out = 0;
-    char *text = log_tail(root, "startup.log"), *rest = text;
+    char *text = log_tail(root, name), *rest = text;
     for (char *line; text && (line = strsep(&rest, "\n"));)
     {
         if (!*line)
@@ -133,9 +139,16 @@ static void add_log(Report *r, const char *root)
         }
         lines[count++ % LOG_LINES] = (LogLine){line, 1};
     }
-    add(r, "\nLog, last lines (%u more lines are not shown here):\n", left_out);
+    if (!count && room)
+    {
+        free(text);
+        return;
+    }
+    add(r, "\n%s, last lines (%u more lines are not shown here):\n", title, left_out);
     /* As many of the newest as fit. */
-    size_t room = REPORT_SIZE - r->used, needed = 0;
+    size_t needed = 0;
+    if (!room || room > REPORT_SIZE - r->used)
+        room = REPORT_SIZE - r->used;
     for (first = count; first && count - first < LOG_LINES; first--)
     {
         needed += strlen(lines[(first - 1) % LOG_LINES].text) + 16;
@@ -179,22 +192,47 @@ static void add_starts(Report *r, const char *root)
         add(r, "%s\n", lines[i % STARTS]);
 }
 
+static void add_hook(Report *r, const EngineHook *h)
+{
+    add(r, "Hook: %s%s", h->state, h->locked ? ", locked" : "");
+    if (h->repairs)
+        add(r, ", put in again %u times", h->repairs);
+    if (h->matches >= 0)
+        add(r, ", callback found %d times, pointer %d times", h->matches, h->pointers);
+    add(r, "%s%s\n", *h->problem ? ". " : "", h->problem);
+}
+
+/* So many places are named in all: the log behind them needs its room. */
+#define PLACES_NAMED 40
 static void add_places(Report *r, const LaunchCheck *check)
 {
-    unsigned checked = 0, wrong = 0;
+    unsigned named = 0, checked = 0, wrong = 0, patched = 0;
     for (unsigned i = 0; i < check->count; i++)
     {
         checked += check->features[i].checked;
         wrong += check->features[i].wrong;
+        patched += check->features[i].patched;
     }
     add(r, "Places: %u checked, %u fit, %u do not fit%s\n", checked, checked - wrong, wrong, check->stopped ? ", stopped at one that could not be read" : "");
+    static const unsigned char none[SDK_BYTES];
+    const unsigned char *sdk = check->sdk;
+    if (memcmp(sdk, none, SDK_BYTES))
+        add(r, "SDK version in GT7: %x.%02x, %02x%02x%02x%02x%02x%02x%s\n", sdk[5], sdk[4], sdk[0], sdk[1], sdk[2], sdk[3], sdk[4], sdk[5],
+            check->original ? ", the code is an original copy's" : "");
+    if (wrong && patched)
+        add(r, "Patched already: %u of those that fit\n", patched);
     for (unsigned i = 0; i < check->count; i++)
     {
         const PlaceCheck *p = &check->features[i];
         add(r, "- %s: %u of %u fit", p->name, p->checked - p->wrong, p->checked);
-        for (unsigned j = 0; j < p->wrong && j < CHECK_ADDRESSES; j++)
+        unsigned j = 0;
+        for (; j < p->wrong && j < CHECK_ADDRESSES && named < PLACES_NAMED; j++, named++)
+        {
             add(r, "%s %#x", j ? "" : ", not:", (unsigned)p->address[j]);
-        add(r, "%s\n", p->wrong > CHECK_ADDRESSES ? " ..." : "");
+            for (unsigned k = 0; k < p->size[j]; k++)
+                add(r, "%s%02x", k ? "" : "=", p->found[j][k]);
+        }
+        add(r, "%s\n", p->wrong > j ? j ? " ..." : ", not: ..." : "");
     }
 }
 
@@ -207,11 +245,16 @@ size_t report_write(const ReportFacts *f, char out[REPORT_SIZE + 1])
     add(&r, "GT7 Enhanced Edition report 1\nVersion: %s\n", f->version);
     if (f->firmware)
         add(&r, "Firmware: %x.%02x%s\n", f->firmware >> 8, f->firmware & 0xff, f->firmware_known ? "" : ", not in the tables");
-    add(&r, "Game: PPSA01317 %s\n", !*f->check->version ? "version not seen yet" : known && !f->check->version[known] ? f->check->version : "unknown version");
+    add(&r, "Game: %s %s\n", f->title, !*f->check->version ? "version not seen yet" : known && !f->check->version[known] ? f->check->version : "unknown version");
     add(&r, "GT7 is running: %s\n", f->running < 0 ? "not known" : f->running ? "yes" : "no");
+    add_hook(&r, f->hook);
+    add(&r, "eboot.bin in a backports folder: %s\n", f->overlay);
+    add(&r, "Other GT7 payloads: %s\n", f->payloads);
     add(&r, "\nLast start: %s (%u since the payload was loaded)\n", f->stage, f->launches);
     if (*f->failed)
         add(&r, "Reason: %s\n", f->failed);
+    if (f->check->base)
+        add(&r, "Address: %#lx\n", (unsigned long)f->check->base);
     add_places(&r, f->check);
     add(&r, "Career: %s\n", f->career);
     add(&r, "Dealers: %s\n", f->dealers);
@@ -224,6 +267,7 @@ size_t report_write(const ReportFacts *f, char out[REPORT_SIZE + 1])
     add(&r, "%s%s%s%s%s\n", c->units ? " units" : "", c->language >= 0 ? " language" : "", c->country >= 0 ? " flag" : "",
         c->aspect >= 0 ? " screen_shape" : "", c->career_check ? " career_check" : "");
     add_starts(&r, f->root);
-    add_log(&r, f->root);
+    add_log(&r, f->root, "startup-before.log", "Log of the time before", 700);
+    add_log(&r, f->root, "startup.log", "Log", 0);
     return r.used;
 }

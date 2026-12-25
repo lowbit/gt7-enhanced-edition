@@ -71,18 +71,25 @@ static void drop(uintptr_t offset, int force)
     }
     sdk_unlock();
 }
+/* ShellCore's callback in the firmware families: up to 10.60, 11.xx, from 12.00 on. */
+static const unsigned char callback_10[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x18,
+                                            0x49, 0x89, 0xfc, 0xbf, 0x18, 0, 0, 0, 0x49, 0x89, 0xd6, 0x49, 0x89, 0xf5, 0xe8, 9, 9, 9, 9},
+                           callback_11[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50,
+                                            0x49, 0x89, 0xfd, 0xbf, 0x18, 0, 0, 0, 0x49, 0x89, 0xd7, 0x49, 0x89, 0xf4, 0xe8, 9, 9, 9, 9, 9, 9, 9},
+                           callback_12[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x18,
+                                            0x49, 0x89, 0xfd, 0xbf, 0x18, 0, 0, 0, 0x49, 0x89, 0xd6, 0x49, 0x89, 0xf4, 0xe8, 9, 9, 9, 9};
+_Static_assert(sizeof(callback_10) == sizeof(callback_12) && sizeof(callback_11) == sizeof(callback_12), "one size");
+static const unsigned char *shell_callback = callback_12;
 /* A ShellCore as it is after the start of the console. */
 static void shell_new(int pid, uintptr_t base)
 {
-    static const unsigned char callback[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x18,
-                                             0x49, 0x89, 0xfd, 0xbf, 0x18, 0, 0, 0, 0x49, 0x89, 0xd6, 0x49, 0x89, 0xf4, 0xe8, 9, 9, 9, 9};
     static const unsigned char table[] = {0x14, 0, 0, 0, 0, 0, 0, 0, 1, 'z', 'R', 0};
     while (sdk_lock_within(1000))
         ;
     if (!shell_file[1])
         for (size_t i = 0; i < SHELL_SIZE; i++)
             shell_file[i] = (uint8_t)(i * 7 % 251 + 1);
-    memcpy(shell_file + SHELL_CALLBACK, callback, sizeof(callback));
+    memcpy(shell_file + SHELL_CALLBACK, shell_callback, sizeof(callback_12));
     memcpy(shell_file + SHELL_FRAME, table, sizeof(table));
     atomic_store(&fake_shell_pid, pid);
     shell_base = base;
@@ -561,10 +568,69 @@ static void test_places(void)
     CHECK(logged(gone) == lines + 1);
 }
 
+/* The callback is looked for by its bytes: in with the ones of the firmware, and out, with nothing written and a clear
+ * word, with any others. */
+static void test_hook_firmware(void)
+{
+    static const struct
+    {
+        uint32_t version;
+        const unsigned char *callback;
+    } firmwares[] = {{0x06000000, callback_10}, {0x09600000, callback_10}, {0x10600000, callback_10}, {0x11000000, callback_11}, {0x11600000, callback_11},
+                     {0x12000000, callback_12}, {0x13600000, callback_12}, {0x14000000, callback_12}, {0x14100000, callback_12}, {0x14230000, callback_12}};
+    for (unsigned i = 0; i < 3 * sizeof(firmwares) / sizeof(firmwares[0]); i++)
+    {
+        const unsigned char *fits = firmwares[i / 3].callback, *all[] = {callback_10, callback_11, callback_12};
+        fake_firmware = firmwares[i / 3].version;
+        shell_callback = all[i % 3];
+        shell_new(SHELL_PID, 0x4000000);
+        payload_new();
+        atomic_store(&shell_writes, 0);
+        int started = gt7_engine_start();
+        if (shell_callback == fits)
+        {
+            CHECK(!started && hook_now().matches == 1 && hook_now().pointers == 1);
+            hook_is_in();
+            launch_is_patched();
+            CHECK(!gt7_engine_stop());
+        }
+        else
+        {
+            CHECK(started == ENGINE_FAILED && !atomic_load(&shell_writes) && !hook_now().matches && !gt7_engine_active());
+            CHECK(!strcmp(atomic_load(&hook_problem), "The launch hook could not be set up on this firmware"));
+            /* What is there instead goes into the log, once. */
+            CHECK(logged("Hook: candidate 0x11190 pointers=1 bytes 554889e541574156 ") == 1 && logged("Hook: ShellCore size=0x200000 table=0x1828c0 size=0x40000") == 1);
+        }
+        hook_is_out();
+    }
+    /* The callback's bytes in two places: nobody can tell which it is. Not somebody else's hook, and nothing is written. */
+    fake_firmware = 0x13000000;
+    shell_callback = callback_12;
+    shell_new(SHELL_PID, 0x4000000);
+    memcpy(shell_bytes(SHELL_CALLBACK + 0x1000), callback_12, sizeof(callback_12));
+    payload_new();
+    atomic_store(&shell_writes, 0);
+    CHECK(gt7_engine_start() == ENGINE_FAILED && hook_now().matches == 2 && !atomic_load(&shell_writes) && !gt7_engine_active());
+    /* The icon: on 14.x not by itself, on an unknown one not at all, and either way nothing is touched. */
+    atomic_store(&shell_writes, 0);
+    fake_firmware = 0x14100000;
+    CHECK(gt7_install_icon(0) == 1 && gt7_firmware_known());
+    fake_firmware = 0x14300000;
+    CHECK(gt7_install_icon(0) == -1 && gt7_install_icon(1) == -1 && !gt7_firmware_known());
+    CHECK(!atomic_load(&shell_writes) && !logged("Icon: loading") && !logged("Icon: previous"));
+    fake_firmware = 0x13000000;
+    shell_callback = callback_12;
+}
+
 static void test_hook(void)
 {
     atomic_store(&hurry, 1);
     CHECK(!gt7_engine_stop());
+    /* Why the engine is not started, as long as it is so. */
+    CHECK(!system("mkdir -p build/overlay/data/homebrew/backports/PPSA01317 && echo old > build/overlay/data/homebrew/backports/PPSA01317/eboot.bin"));
+    CHECK(overlay_look(title_id(), OVERLAY_START) && !strcmp(hook_now().problem, OVERLAY_CHANGED("internal drive")));
+    CHECK(!system("rm -rf build/overlay") && !*hook_now().problem);
+    test_hook_firmware();
     test_hook_lost();
     test_hook_left();
     test_hook_refused();

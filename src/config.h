@@ -22,15 +22,12 @@ enum
     FEATURE_CLOCK_FIX,
     FEATURE_MUSIC_JINGLE_FILTER,
     FEATURE_FREE_PHOTO_CAMERA,
+    FEATURE_DOWNSHIFT_ANY_SPEED,
     PATCH_COUNT
 };
 #define FEATURE_BIT(feature) (1U << (feature))
-/* Number of selectable player countries exposed by the payload UI. The order
- * of the ISO alpha-2 table in config.c MUST match the <select> options in
- * web/index.html. Index -1 means "leave the game's own value alone". */
-/* Number of selectable video-output aspect ratios. Order MUST match the
- * <select id="aspect"> options in web/index.html. Index -1 leaves the game's
- * own 16:9 projection constant untouched. */
+/* The screen shapes, in the order of SHAPES in web/js/settings.js. -1 leaves
+ * the game's own 16:9. */
 #define ASPECT_COUNT 9
 typedef struct
 {
@@ -65,13 +62,11 @@ typedef struct
     PatchOperation operations[PATCH_PLAN_MAX_OPERATIONS];
     size_t count;
     int live_bridge, wheel_runtime;
-    int fixed_base; /* only for a game loaded at LIVE_IMAGE_BASE */
     int skipped;    /* features that do not fit next to Unlock Vehicle DLC were left out */
     unsigned char *career_data; /* career_data of the career hook, or NULL; starts with CareerChoices */
     unsigned char generated[2048];
     size_t generated_used;
 } PatchPlan;
-/* Internal ISO alpha-3 code for a country index, or "" when i is out of range. */
 Config defaults(void);
 int valid_config(const Config *c);
 /* Applies the keys of a form body to c. Returns -1, with c unchanged, when a
@@ -88,8 +83,17 @@ uint64_t site_checksum(const unsigned char *bytes, size_t length);
  * original copy (disc or store), or what this whole plan leaves there (from an
  * attempt a moment earlier). */
 int patch_site_ready(const PatchPlan *plan, size_t index, const unsigned char *current);
+/* The clean game's bytes. */
+int patch_site_clean(const PatchPlan *plan, size_t index, const unsigned char *current);
+/* Those of an original copy. */
+int patch_site_original(const PatchPlan *plan, size_t index, const unsigned char *current);
 /* An original copy keeps its own bytes at this place. */
 int patch_site_stays(const PatchPlan *plan, size_t index, const unsigned char *current);
+/* The place of the SDK version holds another 13.xx than the known original copy. That one place says nothing
+ * then: whether this is an original copy, too, the other places have to say. An older version is a backport's. */
+#define ORIGINAL_SDK_RVA 0x55e4c8au
+#define SDK_BYTES 6
+int patch_site_other_sdk(const PatchPlan *plan, size_t index, const unsigned char *current);
 int save_config(const char *root, const Config *c);
 int load_config(const char *root, Config *c);
 /* Loads config.json, or creates it with the defaults. An unreadable file is

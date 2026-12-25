@@ -25,14 +25,27 @@
 #include "career_start.h"
 #include "made_saves.h"
 #include "save_image.h"
+#include "title.h"
 
 #define UID "1a2b3c4d"
-#define SAVES USER_HOME "/" UID "/savedata_prospero/PPSA01317"
+/* The whole test runs once for each copy of GT7, beside saves of the other one that nobody may touch. */
+#ifndef EUROPE
+#define TITLE TITLE_USUAL
+#define MARK ""
+#define OTHER_TITLE TITLE_EUROPE
+#define OTHER_MARK TITLE_EUROPE "-"
+#else
+#define TITLE TITLE_EUROPE
+#define MARK TITLE_EUROPE "-"
+#define OTHER_TITLE TITLE_USUAL
+#define OTHER_MARK ""
+#endif
+#define SAVES USER_HOME "/" UID "/savedata_prospero/" TITLE
 #define OFFLINE SAVES "/sdimg_gt7offline"
 #define ONLINE SAVES "/sdimg_sce_sdmemory"
 #define ONLINE_COPY SAVES "/sdimg_sce_bu_sce_sdmemory"
 #define OFFLINE_COPY SAVES "/sdimg_sce_bu_gt7offline"
-#define KEPT KEPT_DIR "/" UID "/" ONLINE_SAVE
+#define KEPT KEPT_DIR "/" MARK UID "/" ONLINE_SAVE
 #define TEMPLATE "build/saves-template"
 #define IMAGE_SIZE (2500u << 10)
 #define CRASHED 77
@@ -99,6 +112,7 @@ static int game_checks, game_starts_at;
 static _Atomic int game;
 static int mounts, mounts_before_game;
 static int mounts_fail; /* so many next ones; -1 all */
+static int mounts_fail_after; /* that many good ones first */
 static int unmount_fails_at; /* the nth from now */
 
 static int system_writes_at; /* the nth question from now: the system writes the online save after GT7 was closed */
@@ -165,7 +179,9 @@ int save_mount(const char *image, int (*ready)(void))
         return -1;
     mounts++;
     CHECK(!strncmp(image, WORK_DIR, strlen(WORK_DIR))); /* never the save itself */
-    if (mounts_fail)
+    if (mounts_fail && mounts_fail_after)
+        mounts_fail_after--;
+    else if (mounts_fail)
     {
         mounts_fail -= mounts_fail > 0;
         return -1;
@@ -248,9 +264,50 @@ static void shell(const char *command)
         abort();
 }
 
+/* A career with the other copy of GT7: its saves, and everything the payload keeps about it. */
+#define OTHER_SAVES USER_HOME "/" UID "/savedata_prospero/" OTHER_TITLE
+#define OTHER_BACKUP BACKUP_DIR "/" UID "-" OTHER_TITLE "-20261201-120000"
+static const char *const others[] = {
+    OTHER_SAVES "/sdimg_gt7offline", OTHER_SAVES "/sdimg_sce_sdmemory", OTHER_SAVES "/sdimg_sce_bu_sce_sdmemory", OTHER_SAVES "/" STAGED_NAME,
+    OTHER_BACKUP "/sdimg_gt7offline", OTHER_BACKUP "/info.txt", KEPT_DIR "/" OTHER_MARK UID "/" ONLINE_SAVE, ADDED_DIR "/" OTHER_MARK UID "/other_added",
+    CAREER_DIR "/" OTHER_MARK "restore-" UID, CAREER_DIR "/" OTHER_MARK "offline-" UID, CAREER_DIR "/" OTHER_MARK "started-over-" UID,
+    DATA_DIR "/" OTHER_MARK "import-choice.json"};
+#define OTHERS (sizeof(others) / sizeof(others[0]))
+static file_id other_files[OTHERS];
+static int others_there;
+static const char *other_text(unsigned i) { return strstr(others[i], "/" OTHER_MARK "offline-") ? "1" : strstr(others[i], "import-choice") ? "{\"new_career\":[],\"import\":[\"" UID "\"]}" : others[i]; }
+static void others_untouched(void)
+{
+    for (unsigned i = 0; i < OTHERS && others_there; i++)
+    {
+        file_id now;
+        uint8_t *data;
+        size_t len;
+        if (file_id_of(others[i], &now) || !same_file_id(&now, &other_files[i]) || read_file(others[i], &data, &len))
+        {
+            fprintf(stderr, "FAIL (%s): %s of the other copy was touched\n", phase, others[i]);
+            exit(1);
+        }
+        CHECK(len == strlen(other_text(i)) && !memcmp(data, other_text(i), len));
+        free(data);
+    }
+}
+static void put_others(void)
+{
+    shell("mkdir -p " OTHER_SAVES " " OTHER_BACKUP " " KEPT_DIR "/" OTHER_MARK UID " " ADDED_DIR "/" OTHER_MARK UID);
+    for (unsigned i = 0; i < OTHERS; i++)
+    {
+        put_file(others[i], other_text(i), strlen(other_text(i)));
+        CHECK(!file_id_of(others[i], &other_files[i]));
+    }
+    others_there = 1;
+}
+
 static void fresh_root(void)
 {
+    others_untouched();
     shell("rm -rf " DATA_DIR " " USER_HOME " && mkdir -p " DATA_DIR " " SAVES);
+    put_others();
     put_offline_save(&offline_career);
     put_online_save(ONLINE, &online_career, 1);
     put_file(USER_HOME "/" UID "/username.dat", "player\0\0", 8);
@@ -266,7 +323,10 @@ static void save_template(void)
 
 static void load_template(void)
 {
+    others_untouched();
     shell("rm -rf " DATA_DIR " " USER_HOME " && cp -a " TEMPLATE "/* build/saves-test/");
+    for (unsigned i = 0; i < OTHERS; i++)
+        CHECK(!file_id_of(others[i], &other_files[i]));
 }
 
 static uint64_t image_hash(const char *path)
@@ -451,7 +511,7 @@ static void test_automatic(void)
     fresh_root();
     made_career c = offline_career;
     CHECK(!do_after_game() && count_kind(BACKUP_AUTO) == 1);
-    CHECK(is_file(KEPT_DIR "/" UID "/" ONLINE_SAVE, NULL, NULL));
+    CHECK(is_file(KEPT_DIR "/" MARK UID "/" ONLINE_SAVE, NULL, NULL));
     c.stamp += 4096; /* saved again, nothing happened */
     put_offline_save(&c);
     CHECK(!do_after_game() && count_kind(BACKUP_AUTO) == 1);
@@ -463,7 +523,7 @@ static void test_automatic(void)
     char from[300];
     snprintf(from, sizeof(from), BACKUP_DIR "/%s", l.items[1].id);
     backup_list_free(&l);
-    const char *future = BACKUP_DIR "/" UID "-PPSA01317-20990101-000000";
+    const char *future = BACKUP_DIR "/" UID "-" TITLE "-20990101-000000";
     CHECK(!rename(from, future));
     for (int i = 0; i < 13; i++)
     {
@@ -477,9 +537,9 @@ static void test_automatic(void)
     /* The online save changes later; the kept copy does not. */
     uint8_t *before, *after;
     size_t n, m;
-    CHECK(!read_file(KEPT_DIR "/" UID "/" ONLINE_SAVE, &before, &n));
+    CHECK(!read_file(KEPT_DIR "/" MARK UID "/" ONLINE_SAVE, &before, &n));
     put_online_save(ONLINE, &offline_career, 1);
-    CHECK(!do_after_game() && !read_file(KEPT_DIR "/" UID "/" ONLINE_SAVE, &after, &m));
+    CHECK(!do_after_game() && !read_file(KEPT_DIR "/" MARK UID "/" ONLINE_SAVE, &after, &m));
     CHECK(n == m && !memcmp(before, after, n));
     free(before);
     free(after);
@@ -518,7 +578,7 @@ static void test_automatic(void)
     /* No career in the online save: no copy. */
     fresh_root();
     put_online_save(ONLINE, &online_career, 0);
-    CHECK(!do_after_game() && !is_dir(KEPT_DIR "/" UID));
+    CHECK(!do_after_game() && !is_dir(KEPT_DIR "/" MARK UID));
 
     /* Too little space: a message, nothing made. */
     fresh_root();
@@ -630,7 +690,7 @@ static void test_looks(void)
     fresh_root();
     shell("cp -a " ONLINE " " SAVES "/sdimg_sce_bu_sce_sdmemory"); /* the system's copy */
     usleep(2100000);
-    CHECK(look() == 2 && is_dir(KEPT_DIR "/" UID)); /* two files, though four are shown */
+    CHECK(look() == 2 && is_dir(KEPT_DIR "/" MARK UID)); /* two files, though four are shown */
     CHECK(look() == 0);
     career_scan_outdated();
     CHECK(!career_prepare() && look() == 0); /* the payload was loaded again */
@@ -688,7 +748,7 @@ static void test_looks(void)
     free(s);
     /* Nothing stays of a save that is gone. */
     CHECK(!unlink(OFFLINE) && !unlink(ONLINE) && !unlink(SAVES "/sdimg_sce_bu_sce_sdmemory"));
-    shell("rm -r " KEPT_DIR "/" UID);
+    shell("rm -r " KEPT_DIR "/" MARK UID);
     CHECK(!career_prepare() && !rmdir(CAREER_DIR "/known"));
 }
 
@@ -700,16 +760,16 @@ static void test_emptied(void)
     phase = "emptied";
     fresh_root();
     put_online_save(ONLINE, &nothing, 1);
-    CHECK(!do_after_game() && !is_dir(KEPT_DIR "/" UID));
+    CHECK(!do_after_game() && !is_dir(KEPT_DIR "/" MARK UID));
     s = scanned();
     CHECK(strstr(s, "\"hasCareer\":false") && !strstr(s, "\"hasCareer\":true"));
     free(s);
     CHECK(do_move() == -1 && strstr(err, "holds no career"));
     fresh_root();
-    CHECK(!do_after_game() && is_dir(KEPT_DIR "/" UID));
-    shell("cp " KEPT_DIR "/" UID "/" ONLINE_SAVE " build/saves-test/first");
+    CHECK(!do_after_game() && is_dir(KEPT_DIR "/" MARK UID));
+    shell("cp " KEPT_DIR "/" MARK UID "/" ONLINE_SAVE " build/saves-test/first");
     put_online_save(ONLINE, &nothing, 1);
-    CHECK(!do_after_game() && same_file(KEPT_DIR "/" UID "/" ONLINE_SAVE, "build/saves-test/first", NULL));
+    CHECK(!do_after_game() && same_file(KEPT_DIR "/" MARK UID "/" ONLINE_SAVE, "build/saves-test/first", NULL));
     s = scanned();
     const char *live = strstr(s, "\"key\":\"live\""), *kept = strstr(s, "\"key\":\"kept\"");
     CHECK(live && kept && live < kept && strstr(live, "\"hasCareer\":false") < kept && strstr(kept, "\"hasCareer\":true"));
@@ -839,7 +899,7 @@ static void test_import_next(void)
         rc = do_next();
         game_starts_at = 0;
     }
-    CHECK(import_next() && is_dir(KEPT_DIR "/" UID));
+    CHECK(import_next() && is_dir(KEPT_DIR "/" MARK UID));
     unlink(ONLINE);
     CHECK(do_next() == -1 && strstr(err, "no online save") && !career_start_ask_again("") && !import_next());
 }
@@ -863,16 +923,16 @@ static void test_not_now(void)
     CHECK(do_move() == -1 && strstr(err, "right now") && image_hash(OFFLINE) == now);
     mounts_fail = 0;
     /* The one copy of the online save: tried again, not given up. */
-    remove_tree(KEPT_DIR "/" UID);
+    remove_tree(KEPT_DIR "/" MARK UID);
     mounts_fail = 2;
-    CHECK(career_keep_online(1, err, sizeof(err)) == 2 && !is_dir(KEPT_DIR "/" UID));
-    CHECK(!career_keep_online(1, err, sizeof(err)) && is_dir(KEPT_DIR "/" UID));
+    CHECK(career_keep_online(1, err, sizeof(err)) == 2 && !is_dir(KEPT_DIR "/" MARK UID));
+    CHECK(!career_keep_online(1, err, sizeof(err)) && is_dir(KEPT_DIR "/" MARK UID));
     /* Another user's save that cannot be read does not cost this one the backup. */
     shell("cp -a " USER_HOME "/" UID " " USER_HOME "/0a000000");
     c.played += 60;
     put_offline_save(&c);
-    put_file(USER_HOME "/0a000000/savedata_prospero/PPSA01317/sdimg_gt7offline", "x", 1);
-    put_file(USER_HOME "/0a000000/savedata_prospero/PPSA01317/sdimg_sce_sdmemory", "x", 1);
+    put_file(USER_HOME "/0a000000/savedata_prospero/" TITLE "/sdimg_gt7offline", "x", 1);
+    put_file(USER_HOME "/0a000000/savedata_prospero/" TITLE "/sdimg_sce_sdmemory", "x", 1);
     CHECK(career_keep_online(1, err, sizeof(err)) == 2 && career_after_game(err, sizeof(err)) == 2);
     CHECK(count_kind(BACKUP_AUTO) == 3);
     /* An image that stays mounted: its file may lack the last writes. */
@@ -950,6 +1010,7 @@ static void test_unreadable_list(void)
     put_file(BACKUP_DIR, "", 0); /* no folder: the open fails for everybody */
     CHECK(backup_list_read(UID, &l) == -1 && do_backup() == -1);
     CHECK(!unlink(BACKUP_DIR) && !backup_list_read(UID, &l) && !l.count);
+    CHECK(!rename(BACKUP_DIR ".away", BACKUP_DIR));
 }
 
 /* Backups made before the job must all be there afterwards, whole. */
@@ -1234,7 +1295,7 @@ static void test_second_payload(void)
     CHECK(career_online_copied(why, sizeof(why)) == -1 && strstr(why, "still running"));
     usleep(50000);
     CHECK(post("backup", "uid=" UID) == 409 && strstr(err, "Another"));
-    CHECK(is_file(WORK_DIR "/of-the-first", NULL, NULL) && !is_dir(KEPT_DIR "/" UID) && !count_kind(BACKUP_AUTO));
+    CHECK(is_file(WORK_DIR "/of-the-first", NULL, NULL) && !is_dir(KEPT_DIR "/" MARK UID) && !count_kind(BACKUP_AUTO));
     kill(first, SIGKILL);
     CHECK(waitpid(first, &status, 0) == first);
     int state = 0;
@@ -1242,10 +1303,10 @@ static void test_second_payload(void)
     {
         state = career_online_copied(why, sizeof(why));
         /* No backup before every online save is copied. */
-        CHECK(!count_kind(BACKUP_AUTO) || (is_dir(KEPT_DIR "/" UID) && is_dir(KEPT_DIR "/0a000000")));
+        CHECK(!count_kind(BACKUP_AUTO) || (is_dir(KEPT_DIR "/" MARK UID) && is_dir(KEPT_DIR "/" MARK "0a000000")));
         usleep(200);
     }
-    CHECK(state == 1 && is_dir(KEPT_DIR "/" UID) && is_dir(KEPT_DIR "/0a000000"));
+    CHECK(state == 1 && is_dir(KEPT_DIR "/" MARK UID) && is_dir(KEPT_DIR "/" MARK "0a000000"));
     CHECK(!is_file(WORK_DIR "/of-the-first", NULL, NULL));
     free(wait_for("\"kind\":\"auto\"", get_state));
     /* GT7 ran: the copies are looked at again. */
@@ -1303,11 +1364,11 @@ static void test_copy_later(void)
     CHECK(space_checks >= 6 && career_online_copied(why, sizeof(why)) == -1 && strstr(why, "Not enough"));
     /* Said once, logged once, and the backup is not started anew each time. */
     CHECK(notes == 1 && in_log("online copy") == 1 && in_log("automatic backup") == 1);
-    CHECK(!is_dir(KEPT_DIR "/" UID) && !count_kind(BACKUP_AUTO));
+    CHECK(!is_dir(KEPT_DIR "/" MARK UID) && !count_kind(BACKUP_AUTO));
     disk_full = 0;
     for (int i = 0; i < 10000 && (career_online_copied(why, sizeof(why)) != 1 || !count_kind(BACKUP_AUTO)); i++)
         usleep(1000);
-    CHECK(career_online_copied(why, sizeof(why)) == 1 && is_dir(KEPT_DIR "/" UID) && count_kind(BACKUP_AUTO) == 1);
+    CHECK(career_online_copied(why, sizeof(why)) == 1 && is_dir(KEPT_DIR "/" MARK UID) && count_kind(BACKUP_AUTO) == 1);
     CHECK(notes == 1);
     career_stop();
 }
@@ -1334,17 +1395,27 @@ static int has_source(const char *uid, const char *key)
 static void test_added(void)
 {
     phase = "added files";
-    const char *other = USER_HOME "/" OTHER "/savedata_prospero/PPSA01317/sdimg_gt7offline";
-    const char *mine = ADDED_DIR "/" UID "/" ONLINE_SAVE;
+    const char *other = USER_HOME "/" OTHER "/savedata_prospero/" TITLE "/sdimg_gt7offline";
+    const char *mine = ADDED_DIR "/" MARK UID "/" ONLINE_SAVE;
     char path[320], part[320];
     text out = {0};
     fresh_root();
     shell("cp -a " USER_HOME "/" UID " " USER_HOME "/" OTHER);
     CHECK(career_upload_path("name=" ONLINE_SAVE "&uid=0b000000", path, sizeof(path), part, sizeof(part)) && !is_dir(ADDED_DIR "/0b000000"));
     CHECK(!career_upload_path("name=" ONLINE_SAVE "&uid=" UID, path, sizeof(path), part, sizeof(part)) && !strcmp(path, mine));
-    shell("cp " ONLINE " " ADDED_DIR "/" UID "/" ONLINE_SAVE);
+    shell("cp " ONLINE " " ADDED_DIR "/" MARK UID "/" ONLINE_SAVE);
     shell("cp " ONLINE " " ADDED_DIR "/by_hand");
     CHECK(!career_scan());
+    CHECK(!has_source(UID, "mine:other_added") && career_move(UID, "mine:other_added", 0, &out, err, sizeof(err)) && image_hash(OFFLINE) == old_hash);
+#ifdef EUROPE
+    /* Nobody knows which copy a file without a player comes from. */
+    CHECK(has_source(UID, "mine:" ONLINE_SAVE) && !has_source(OTHER, "mine:" ONLINE_SAVE));
+    CHECK(!has_source(UID, "add:by_hand") && !has_source(UID, "kept") && !career_source_key("add:by_hand") && post("move", "uid=" UID "&source=add:by_hand") == 400);
+    CHECK(career_upload_path("name=by_hand", path, sizeof(path), part, sizeof(part)) && post("remove-added", "name=by_hand") == 400);
+    CHECK(!career_move(UID, "mine:" ONLINE_SAVE, 0, &out, err, sizeof(err)) && image_hash(OFFLINE) == new_hash && image_hash(other) == old_hash);
+    free(out.s);
+    return;
+#endif
     CHECK(has_source(UID, "mine:" ONLINE_SAVE) && !has_source(OTHER, "mine:" ONLINE_SAVE));
     CHECK(has_source(UID, "add:by_hand") && has_source(OTHER, "add:by_hand"));
     CHECK(!has_source(UID, "add:" UID) && !has_source(OTHER, "add:" UID)); /* the folder is no file */
@@ -1363,16 +1434,19 @@ static void test_added(void)
 static void test_forms(void)
 {
     phase = "forms";
+#ifdef EUROPE
+    return; /* the cases name the usual copy */
+#endif
     char line[1024], path[320], part[320], name[72], *end;
     int cases = 0;
     fresh_root();
     make_dir(CAREER_DIR);
     make_dir(BACKUP_DIR);
-    make_dir(BACKUP_DIR "/" UID "-PPSA01317-0");
+    make_dir(BACKUP_DIR "/" UID "-" TITLE "-0");
     make_dir(ADDED_DIR);
-    make_dir(ADDED_DIR "/" UID);
-    put_file(ADDED_DIR "/" UID "/old_copy", "x", 1);
-    put_file(BACKUP_DIR "/" UID "-PPSA01317-0/sdimg_gt7offline", "x", 1);
+    make_dir(ADDED_DIR "/" MARK UID);
+    put_file(ADDED_DIR "/" MARK UID "/old_copy", "x", 1);
+    put_file(BACKUP_DIR "/" UID "-" TITLE "-0/sdimg_gt7offline", "x", 1);
     put_file(ADDED_DIR "/old_copy", "x", 1);
     game = 1;
     FILE *f = fopen("tests/form_cases.txt", "r");
@@ -1397,7 +1471,7 @@ static void test_forms(void)
     CHECK(feof(f) && cases > 50);
     fclose(f);
     /* The last cases took them away, and nothing before did. */
-    CHECK(!is_file(ADDED_DIR "/old_copy", NULL, NULL) && !is_file(ADDED_DIR "/" UID "/old_copy", NULL, NULL) && !is_dir(BACKUP_DIR "/" UID "-PPSA01317-0"));
+    CHECK(!is_file(ADDED_DIR "/old_copy", NULL, NULL) && !is_file(ADDED_DIR "/" MARK UID "/old_copy", NULL, NULL) && !is_dir(BACKUP_DIR "/" UID "-" TITLE "-0"));
     game = 0;
 }
 
@@ -1422,7 +1496,7 @@ static void test_worker(void)
     snprintf(restored, sizeof(restored), "id=%s", l.items[0].id);
     backup_list_free(&l);
     CHECK(post("move", "uid=../x&source=live") == 400 && post("move", "uid=" UID "&source=../x") == 400);
-    CHECK(post("restore", "id=" UID "-PPSA01317-1") == 400 && post("nothing", "") == 404);
+    CHECK(post("restore", "id=" UID "-" TITLE "-1") == 400 && post("nothing", "") == 404);
     CHECK(post("move", "uid=" UID "&source=live") == 200);
     CHECK(post("move", "uid=" UID "&source=live") == 409);
     s = wait_for("\"state\":\"done\"", career_job);
@@ -1444,8 +1518,8 @@ static void test_worker(void)
     free(wait_for("\"state\":\"done\"", career_job));
     CHECK(image_hash(OFFLINE) == old_hash && !let_through(5001));
     /* The same save as a file from a PC, asked for as the page does it. */
-    make_dir(ADDED_DIR "/" UID);
-    shell("cp " ONLINE " " ADDED_DIR "/" UID "/" ONLINE_SAVE);
+    make_dir(ADDED_DIR "/" MARK UID);
+    shell("cp " ONLINE " " ADDED_DIR "/" MARK UID "/" ONLINE_SAVE);
     CHECK(post("move", "uid=" UID "&source=mine%3Asdimg_sce_sdmemory") == 200);
     free(wait_for("\"state\":\"done\"", career_job));
     CHECK(image_hash(OFFLINE) == new_hash);
@@ -1579,6 +1653,117 @@ static int somewhere(const char *what, const char *place, const char *name)
     return found;
 }
 
+/* A save that broke off so many bytes from the name of this record on, with zeros where the rest should be. */
+static bytes broken_off(bytes b, const char *name, long from)
+{
+    size_t at = 0;
+    while (at + 8 < b.len && memcmp(b.data + at, name, strlen(name)))
+        at++;
+    CHECK(at + 8 < b.len);
+    at += (size_t)from;
+    memset(b.data + at, 0, b.len - at);
+    return b;
+}
+static void put_broken_offline(const char *path, const char *name, long from)
+{
+    bytes b = broken_off(made_offline(&offline_career), name, from);
+    write_image(path, "gt7save.bin", b.data, b.len);
+    free(b.data);
+}
+static void test_broken_off(void)
+{
+    static const char *const records[] = {"GARAGE", "STGDBK", "CARCOLIV"}; /* behind the last one nothing important is missing */
+    static const long into[] = {3000, 60, 60}; /* the first one between two cars */
+    gt7_records r = {0};
+    phase = "broke off";
+    CHECK(!gt7_broken_off(&r));
+    for (size_t zeros = 0; zeros < 300; zeros++) /* a whole save can end in some */
+    {
+        bytes b = {0};
+        put_memory(&b, "GARAGE", made_garage(&online_career));
+        memset(b.data + b.len - zeros, 0, zeros);
+        b.data[b.len - zeros - 1] = 1;
+        fault_at = (int)zeros;
+        CHECK(gt7_parse_memory(b.data, b.len, NULL, &r) == 1 && gt7_broken_off(&r) == (zeros >= 128));
+        gt7_records_free(&r);
+        free(b.data);
+    }
+    /* Only the end of the last one counts: a save goes on behind a record that ends in zeros. */
+    bytes garage = made_garage(&online_career), whole = {0};
+    memset(garage.data + garage.len - 200, 0, 200);
+    put_memory(&whole, "GARAGE", garage);
+    put_memory(&whole, "GMSTATS", made_stats(&online_career, 13));
+    CHECK(gt7_parse_memory(whole.data, whole.len, NULL, &r) == 2 && !gt7_broken_off(&r));
+    gt7_records_free(&r);
+    free(whole.data);
+
+    /* An online save: nothing takes it, but it is kept: a copy without its end is better than none. */
+    for (unsigned i = 0; i < 3; i++)
+    {
+        fault_at = (int)i;
+        fresh_root();
+        bytes b = broken_off(made_memory(&online_career, 1), records[i], 8 + into[i]);
+        write_online(ONLINE, &b);
+        free(b.data);
+        shell("cp " ONLINE " build/saves-test/first");
+        CHECK(!do_after_game() && same(ONLINE, KEPT) && in_log("broke off") == 1);
+        CHECK(!career_keep_online(1, err, sizeof(err)) && in_log("broke off") == 1);
+        CHECK(do_move() == -1 && strstr(err, "This online save broke off") && !count_kind(BACKUP_IMPORT));
+        for (int kept = 0; kept < 2; kept++)
+        {
+            back_from = kept ? "kept" : "live";
+            CHECK(do_go_back() == -1 && strstr(err, "This online save broke off") && !count_kind(BACKUP_KEPT));
+        }
+        CHECK(image_hash(OFFLINE) == old_hash && same(ONLINE, "build/saves-test/first"));
+        CHECK(!unlink(OFFLINE) && do_next() == -1 && strstr(err, "This online save broke off") && !import_next());
+    }
+
+    /* The offline save: a look at it says what it said before. Nothing is moved into it. */
+    fresh_root();
+    put_broken_offline(OFFLINE, "CARCOLIV", 32 + 10);
+    uint64_t broken = image_hash(OFFLINE);
+    char *s = scanned();
+    CHECK(broken && strstr(s, "\"usable\":true"));
+    free(s);
+    CHECK(!do_after_game() && count_kind(BACKUP_AUTO) == 1 && !count_kind(BACKUP_DAMAGED));
+    CHECK(do_move() == -1 && strstr(err, "The offline save is damaged: it broke off") && image_hash(OFFLINE) == broken && !count_kind(BACKUP_IMPORT));
+
+    /* A backup of one does not come back, neither at once nor into the save that GT7 makes for it. */
+    for (int there = 1; there >= 0; there--)
+    {
+        fresh_root();
+        CHECK(!do_backup());
+        backup_list l;
+        CHECK(!backup_list_read(UID, &l) && l.count == 1);
+        snprintf(restore_id, sizeof(restore_id), "%s", l.items[0].id);
+        backup_list_free(&l);
+        shell("cp " OFFLINE " build/saves-test/first");
+        if (!there)
+            unlink(OFFLINE);
+        for (unsigned i = 0; i < 3; i++)
+        {
+            fault_at = (int)i;
+            put_broken_offline(in_backup(OFFLINE_SAVE), records[i], 32 + 10);
+            CHECK(do_restore() == -1 && strstr(err, "This backup is damaged: the save in it broke off") && !waits);
+        }
+        /* Between two records: the list ends well, but parts that no career is without are gone. */
+        put_broken_offline(in_backup(OFFLINE_SAVE), "GAMECTX", -24);
+        CHECK(do_restore() == -1 && strstr(err, "This backup is not complete: PROGRESS, GAMECTX, EVTRECIV, STGDBK missing") && !waits);
+        CHECK(there ? image_hash(OFFLINE) == old_hash : !is_file(OFFLINE, NULL, NULL));
+        CHECK(!count_kind(BACKUP_RESTORE));
+        char command[400];
+        snprintf(command, sizeof(command), "cp build/saves-test/first %s", in_backup(OFFLINE_SAVE));
+        shell(command);
+        CHECK(!do_restore() && waits == !there);
+        if (there)
+            continue;
+        put_broken_offline(in_backup(OFFLINE_SAVE), "STGDBK", 32 + 10);
+        gt7_makes(0, 90);
+        CHECK(do_after_game() == -1 && strstr(err, "is damaged. Choose another one") && is_file(OFFLINE, NULL, NULL));
+    }
+    fault_at = 0;
+}
+
 static void test_go_back(void)
 {
     struct stat st;
@@ -1663,7 +1848,7 @@ static void test_go_back(void)
     back_from = restore_id; /* and back again; with an offline save too */
     gt7_makes(3, 100);
     CHECK(!do_go_back() && same(ONLINE, KEPT) && !is_file(OFFLINE, NULL, NULL));
-    back_from = "1a2b3c4e-PPSA01317-20261223-112000";
+    back_from = "1a2b3c4e-" TITLE "-20261223-112000";
     CHECK(do_go_back() == -1 && strstr(err, "not there any more"));
     back_from = "kept";
 
@@ -1932,14 +2117,14 @@ static void test_gone(void)
     fresh_root();
     CHECK(!do_after_game());
     unlink(OFFLINE);
-    shell("rm " CAREER_DIR "/offline-" UID);
+    shell("rm " CAREER_DIR "/" MARK "offline-" UID);
     CHECK(!career_prepare() && career_start_expected(0x1a2b3c4d) == 1);
     /* None, or only a damaged one: a new player. */
     fresh_root();
     write_image(OFFLINE, "gt7save.bin", (const uint8_t *)"broken", 6);
     CHECK(do_after_game() == -1 && count_kind(BACKUP_DAMAGED) == 1);
     unlink(OFFLINE);
-    shell("rm " CAREER_DIR "/offline-" UID);
+    shell("rm " CAREER_DIR "/" MARK "offline-" UID);
     CHECK(!career_prepare() && career_start_expected(0x1a2b3c4d) == -1);
     career_start_choices(5, &c);
     CHECK(!c.had_users);
@@ -1964,7 +2149,7 @@ static void test_waiting(void)
     CHECK(!do_restore() && waits && !is_file(OFFLINE, NULL, NULL) && !is_file(SAVES "/" STAGED_NAME, NULL, NULL));
     CHECK(count_kind(BACKUP_KEPT) == 1); /* never deleted by itself while it waits */
     char *s = scanned();
-    CHECK(strstr(s, "\"restoring\":\"" UID "-PPSA01317-"));
+    CHECK(strstr(s, "\"restoring\":\"" UID "-" TITLE "-"));
     free(s);
     CareerChoices c;
     career_start_choices(1, &c);
@@ -1979,6 +2164,20 @@ static void test_waiting(void)
     notified[0] = 0;
     CHECK(!do_after_game() && image_hash(OFFLINE) == old_hash && strstr(notified, "restored"));
     CHECK(!career_start_restoring(0x1a2b3c4d, id, sizeof(id)) && !count_kind(BACKUP_DAMAGED) && career_start_expected(0x1a2b3c4d) == 1);
+
+    /* The save can be opened, the backup cannot right now: it is not damaged, it waits on. */
+    for (int cars = 0; cars >= -1; cars--)
+    {
+        unlink(OFFLINE);
+        CHECK(!do_restore() && waits);
+        gt7_makes(cars, cars ? 0 : 90);
+        uint64_t empty = image_hash(OFFLINE);
+        mounts_fail_after = 1;
+        mounts_fail = 2; /* it is tried twice */
+        CHECK(do_after_game() == 2 && strstr(err, "could not be read right now") && !mounts_fail);
+        CHECK(is_file(OFFLINE, NULL, NULL) && image_hash(OFFLINE) == empty && career_start_restoring(0x1a2b3c4d, id, sizeof(id)));
+        CHECK(!do_after_game() && image_hash(OFFLINE) == old_hash && !career_start_restoring(0x1a2b3c4d, id, sizeof(id)));
+    }
 
     /* A career that has just begun: nobody misses it. */
     unlink(OFFLINE);
@@ -2051,7 +2250,7 @@ static void test_waiting_ends(void)
     waits_for_first();
     career_start_choices(1, &choices);
     CHECK(choices.restore_users == 1);
-    career_backup_deleted("1a2b3c4d-PPSA01317-1"); /* another one */
+    career_backup_deleted("1a2b3c4d-" TITLE "-1"); /* another one */
     CHECK(career_start_restoring(user, id, sizeof(id)));
     CHECK(!backup_delete(restore_id));
     career_start_choices(2, &choices);
@@ -2100,7 +2299,7 @@ static void test_waiting_ends(void)
     phase = "waiting, in place already";
     waits_for_first();
     gt7_makes(-1, 0);
-    CHECK(!system("touch " CAREER_DIR "/started-over-" UID));
+    CHECK(!system("touch " CAREER_DIR "/" MARK "started-over-" UID));
     CHECK(!do_after_game() && image_hash(OFFLINE) == old_hash && !career_started_over(user, 0));
     CHECK(!career_start_restore(user, restore_id)); /* as after a power cut right behind the rename */
     CHECK(!do_after_game() && image_hash(OFFLINE) == old_hash && !career_start_restoring(user, id, sizeof(id)) && !count_kind(BACKUP_RESTORE));
@@ -2134,7 +2333,7 @@ static void test_go_back_worker(void)
     CHECK(!career_start(running));
     free(wait_for("\"goBack\":\"kept\"", get_state));
     CHECK(post("go-back", "uid=x&source=kept") == 400 && post("go-back", "uid=" UID "&source=bu") == 400 && post("go-back", "uid=" UID) == 400);
-    CHECK(post("go-back", "uid=" UID "&source=" UID "-PPSA01317-1") == 400);
+    CHECK(post("go-back", "uid=" UID "&source=" UID "-" TITLE "-1") == 400);
     game = 1;
     CHECK(post("go-back", "uid=" UID "&source=kept") == 409);
     game = 0;
@@ -2199,6 +2398,10 @@ static void test_go_back_worker(void)
 int main(void)
 {
     career_game_running = running;
+    shell("mkdir -p " DATA_DIR);
+    CHECK(!title_next(DATA_DIR, TITLE));
+    title_choose(DATA_DIR);
+    CHECK(!strcmp(title_id(), TITLE) && !strcmp(title_mark(), MARK));
     test_records();
     test_move_and_back();
     test_undo_ends();
@@ -2214,6 +2417,7 @@ int main(void)
     test_interrupted();
     test_start_anyway();
     test_import_next();
+    test_broken_off();
     test_go_back();
     test_go_back_interrupted();
     test_gone();
@@ -2226,7 +2430,8 @@ int main(void)
     test_copy_later();
     test_forms();
     test_worker();
+    others_untouched();
     shell("rm -rf build/saves-test " TEMPLATE);
-    puts("saves: ok");
+    puts("saves: ok, " TITLE);
     return 0;
 }

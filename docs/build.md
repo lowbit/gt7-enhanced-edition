@@ -12,8 +12,9 @@ The tests write a lot: on Windows, put the clone into WSL, on a Windows drive th
 
 Without Docker, on Linux or WSL: **clang 22** (releases use 22.1.8 from [apt.llvm.org](https://apt.llvm.org/)) with lld and
 llvm, and the **[PS5 payload SDK](https://github.com/ps5-payload-dev/sdk) v0.42** at `/opt/ps5-payload-sdk`, or where
-`PS5_PAYLOAD_SDK` says. gcc, binutils, make and python3 are needed, too. Other versions do not work yet: with SDK v0.50 or
-clang 18 the build stops with an error. [tools/docker/Dockerfile](../tools/docker/Dockerfile) has the exact steps.
+`PS5_PAYLOAD_SDK` says, but with a newer start code (`target/lib/crt1.o`): that of v0.42 ends before `main` on firmware
+14.00 and newer. gcc, binutils, make and python3 are needed, too. [tools/docker/Dockerfile](../tools/docker/Dockerfile) has
+the exact steps.
 
 ```sh
 make release     # build/gt7-ee.elf
@@ -26,7 +27,11 @@ make test-career MEMORY=memory.dat OFFLINE=gt7save.bin # the career move, with d
 ```
 
 - Every build checks the finished payload and runs its start code up to `main` on this machine (`tools/check_kernel_calls.py`,
-  `tests/run_start.c`). That needs gcc, binutils and an x86-64 CPU with AVX2.
+  `tests/run_start.c`), as on every firmware the SDK knows and on every number it does not. That needs gcc, binutils and
+  an x86-64 CPU with AVX2. The build stops with another start code than the Dockerfile's when `src/start.c` and the SDK do
+  not know the same firmware.
+- A new firmware needs: the SDK commit that knows it (Dockerfile), its number in `src/start.c`, its kernel in
+  `tests/run_start.c`, and the places of its ShellCore for the icon in `src/engine.c`.
 - The web page is in `web/`. `python3 generate.py --page && python3 generate.py --race-menu && node tools/mock_api.js`
   shows it with made-up data at `http://localhost:7210/`, no PS5 needed. `/keys` on the payload is a page to test the keys of a controller.
 - `python3 tools/maps.py <folder>` rebuilds the maps from Natural Earth's land polygons.

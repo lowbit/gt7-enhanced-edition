@@ -27,13 +27,17 @@ class SHA256 {
     }
 }
 const CHUNK=4*1024*1024;
-async function hashFile(file) { const hash=new SHA256();for(let at=0;at<file.size;at+=CHUNK)hash.update(new Uint8Array(await file.slice(at,at+CHUNK).arrayBuffer()));return hash.hex() }
+async function hashFile(file,mark) { const hash=new SHA256();for(let at=0;at<file.size;at+=CHUNK){const chunk=new Uint8Array(await file.slice(at,at+CHUNK).arrayBuffer());if(mark&&!at)chunk.set(mark);hash.update(chunk)}return hash.hex() }
+// Whoever makes a package writes the PS5's mark over the first four bytes of a program file, the older one before that, and leaves the rest.
+const MARKS=[[0x4f,0x15,0x3d,0x1d],[0x54,0x14,0xf5,0xee]];
+async function otherMark(file) { const start=Array.from(new Uint8Array(await file.slice(0,4).arrayBuffer())).join(),i=MARKS.findIndex(m=>m.join()===start);return i<0?null:MARKS[1-i] }
 const CRC_TABLE=Uint32Array.from({length:256},(_,i)=>{for(let j=0;j<8;j++)i=(i>>>1)^((i&1)?0xedb88320:0);return i>>>0});
 function crcUpdate(crc, bytes){for(const b of bytes)crc=(crc>>>8)^CRC_TABLE[(crc^b)&255];return crc>>>0}
 function classify(spec, size, hash) {
     if(size===spec.size && hash===spec.sha256)return {kind:'clean',label:'Already clean'};
     const recipe=spec.inputs.find(x=>x.size===size&&x.sha256===hash);
-    if(recipe&&recipe.supported===false)return {kind:'unsupported',known:true,label:'This patched copy is not supported'};
+    // Whoever makes a package puts in a file of its own when the game has none. The game does not need the other one.
+    if(recipe&&recipe.packer)return {kind:'clean',label:'From the package builder, nothing to do'};
     // An input without records of its own was changed in the same places as the file's first one.
     return recipe?{kind:'old',label:'Ready to unpatch',recipe:{records:spec.inputs[0].records,...recipe}}:{kind:'unsupported',label:'Unrecognized file: not supported'};
 }
@@ -124,17 +128,19 @@ async function handle(message, send) {
                     send({type:'progress',text:'Checking '+spec.path});const file=found[0];
                     details.size=file.size;details.sha256=await hashFile(file);
                     result=classify(spec,file.size,details.sha256);
+                    const mark=result.kind==='unsupported'&&await otherMark(file);
+                    if(mark)result=classify(spec,file.size,await hashFile(file,mark));
                     if(result.kind==='unsupported'&&spec.path==='eboot.bin'&&message.manifest.program){
                         details.program=await compareProgram(file,message.manifest.program);
                         const {differ,error}=details.program;
                         // The same program in another wrapping: nothing to clean.
                         if(differ&&!differ.length)result={kind:'clean',label:'Already clean, packed differently'};
                         // As it was sold: other than the clean copy only where that one was made for older firmware. A changed file is not encrypted.
-                        else if(error==='encrypted'||(differ&&differ.map(d=>d[0]).join()===message.manifest.program.original.join()))result={kind:'original',label:'Original copy: nothing to clean'};
+                        else if(error==='encrypted'||(differ&&differ.map(d=>d[0]).join()===message.manifest.program.original.join()))result={kind:'original',label:error?'Encrypted, as sold: nothing to clean':'Original copy: nothing to clean'};
                     }
                     if(result.kind==='old')selected={file,spec,recipe:result.recipe};
                 }
-                const row={path:spec.path,present:found.length>0,kind:result.kind,known:!!result.known,label:result.label,...details};
+                const row={path:spec.path,present:found.length>0,kind:result.kind,label:result.label,...details};
                 inventory.set(spec.path,{row,selected});send({type:'row',row});
             }
             const rows=message.manifest.files.map(spec=>inventory.get(spec.path)?.row||{kind:'missing'});

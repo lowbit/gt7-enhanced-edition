@@ -15,6 +15,7 @@ BUILD = HERE / 'build'
 PATCH_SOURCES = [
     'offline_mode', 'quick_store_rotation', 'unlock_power_pack', 'unlock_vehicle_dlcs', 'wheel_offset_custom',
     'race_info_display', 'opening_movie_skip', 'clock_fix', 'music_jingle_filter', 'free_photo_camera',
+    'downshift_any_speed',
 ]
 
 def cstring(value):
@@ -87,6 +88,7 @@ def object_patch_lines(path):
     for section in sections:
         end = names.find(b'\0', section[0])
         name = names[section[0]:end].decode('ascii')
+        assert not name.startswith('.rela.patch'), f'{path}: nothing links a patch, so no address may be left open'
         match = re.fullmatch(r'\.patch\.(\d{4})\.([0-9a-f]{8})', name)
         if match:
             offset, size = section[4], section[5]
@@ -183,6 +185,51 @@ def generate_log_lines():
                                        ''.join(f'    {cstring(line)},\n' for line in sorted(set(lines))) + '};\n', encoding='utf-8')
 
 
+def generate_clean_program():
+    """The checksums of the clean game's program for src/program.c."""
+    BUILD.mkdir(exist_ok=True)
+    clean = json.loads(text('data/clean_blocks.json'))
+    assert clean['block'] == 0x10000
+    out, parts = ['/* Generated from data/clean_blocks.json. */', '#include "../src/program.h"'], []
+    for i, part in enumerate(clean['segments']):
+        crc = base64.b64decode(part['crc'])
+        assert len(crc) == 4 * -(-part['size'] // clean['block'])
+        out.append(f'static const uint32_t part_{i}[] = {{' + ','.join(f'0x{x:x}u' for x, in struct.iter_unpack('<I', crc)) + '};')
+        parts.append(f'{{{part["address"]:#x}u, {part["size"]:#x}u, part_{i}}}')
+    out.append('static const ProgramPart parts[] = {' + ', '.join(parts) + '};')
+    out.append('static const unsigned original[] = {' + ', '.join(map(str, clean['original'])) + '};')
+    out.append(f'const CleanProgram clean_program = {{{len(parts)}, parts, {len(clean["original"])}, original}};')
+    (BUILD / 'clean_program.c').write_text('\n'.join(out) + '\n', encoding='utf-8')
+
+
+def generate_clean_files():
+    """What data/cleaner.json knows, for src/cleaner.c. Files below sce_sys are the system's, not the program: it leaves them alone."""
+    BUILD.mkdir(exist_ok=True)
+    manifest = json.loads(text('data/cleaner.json'))
+    data = {f['path']: [i | {'records': i.get('records', f['inputs'][0].get('records'))} for i in f['inputs'] if not i.get('packer')]
+            for f in manifest['files'] if not f['path'].startswith('sce_sys/')}
+    files = sorted((f for f in manifest['files'] if data.get(f['path'])), key=lambda f: (f['path'] == 'eboot.bin', f['path']))
+    assert files and files[-1]['path'] == 'eboot.bin'
+    digest = lambda value: '{' + ','.join(f'0x{byte:02x}' for byte in bytes.fromhex(value)) + '}'
+    out, table = ['/* Generated from data/cleaner.json. */', '#include "../src/cleaner.h"'], []
+    for n, file in enumerate(files):
+        inputs = []
+        for i, old in enumerate(data[file['path']]):
+            blob, records = b'', []
+            for at, value in old['records']:
+                piece = bytes.fromhex(value)
+                assert at + len(piece) <= file['size']
+                records.append(f'{{{at},{len(piece)},{len(blob)}}}')
+                blob += piece
+            out.append(f'static const CleanRecord records_{n}_{i}[] = {{' + ','.join(records) + '};')
+            out.append(f'static const uint8_t data_{n}_{i}[] = {{' + ','.join(map(str, blob)) + '};')
+            inputs.append(f'{{{old["size"]}, {old["shift"]}, {digest(old["sha256"])}, records_{n}_{i}, {len(records)}, data_{n}_{i}}}')
+        out.append(f'static const CleanInput inputs_{n}[] = {{' + ', '.join(inputs) + '};')
+        table.append(f'    {{{cstring(file["path"])}, {file["size"]}, {digest(file["sha256"])}, inputs_{n}, {len(inputs)}}},')
+    out += ['const CleanFile clean_files[] = {', *table, '};', f'const unsigned clean_file_count = {len(files)};', f'const char clean_files_title[] = {cstring(manifest["titleId"])};', f'_Static_assert({len(files)} <= CLEAN_FILES_MOST, "too many files");']
+    (BUILD / 'clean_files.c').write_text('\n'.join(out) + '\n', encoding='utf-8')
+
+
 def text(path):
     return (HERE / path).read_text(encoding='utf-8')
 
@@ -254,6 +301,10 @@ if __name__ == '__main__':
         generate_race_menu_groups()
     elif sys.argv[1:] == ['--log-lines']:
         generate_log_lines()
+    elif sys.argv[1:] == ['--clean-program']:
+        generate_clean_program()
+    elif sys.argv[1:] == ['--clean-files']:
+        generate_clean_files()
     elif sys.argv[1:] == ['--page']:
         generate_page()
     elif sys.argv[1:] == ['--balance']:

@@ -13,6 +13,7 @@
 #include "career_files.h"
 #include "career_import.h"
 #include "career_start.h"
+#include "title.h"
 #include "form.h"
 #include "notify.h"
 
@@ -415,9 +416,9 @@ static int added_path(const char *form, char *uid, size_t uidlen, char *path, si
 {
     char name[72];
     int owner = field(form, "uid", uid, uidlen);
-    if (owner < 0 || (!owner && !career_user_known(uid)) || field(form, "name", name, sizeof(name)) || !career_file_name(name))
+    if (owner < 0 || (owner && *title_mark()) || (!owner && !career_user_known(uid)) || field(form, "name", name, sizeof(name)) || !career_file_name(name))
         return -1;
-    snprintf(path, len, ADDED_DIR "/%s%s%s", uid, *uid ? "/" : "", name);
+    snprintf(path, len, ADDED_DIR "/%s%s%s%s", title_mark(), uid, *uid ? "/" : "", name);
     return 0;
 }
 
@@ -508,7 +509,7 @@ int career_upload_path(const char *query, char *path, size_t len, char *part, si
     char uid[20], folder[256];
     if (added_path(query, uid, sizeof(uid), path, len))
         return -1;
-    snprintf(folder, sizeof(folder), ADDED_DIR "/%s", uid);
+    snprintf(folder, sizeof(folder), ADDED_DIR "/%s%s", title_mark(), uid);
     if (*uid && make_dir(folder))
         return -1;
     snprintf(part, partlen, UPLOAD_PART);

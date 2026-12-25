@@ -242,7 +242,11 @@ const THERE = {found: true, usable: true, date: '2026-12-23 12:00', from: 'save'
 const LOST = {found: false, usable: false, date: '', from: '', career: null, error: '', unreadSeconds: 0};
 const UNREAD = {found: true, usable: null, date: '2026-12-23 11:19', from: '', career: null, error: 'the console could not open it'}, DAMAGED = Object.assign({}, UNREAD, {usable: false, error: 'it is damaged (cut in a record)'});
 const STUCK = 'Restart the PS5 now. Until then start no game, no app and no payload';
-const LEFT_OUT = 'Race Display, More wheel offsets and Flag are left out while Car DLC is on';
+const LEFT_OUT = ['Race Display, More wheel offsets and Flag are left out while Car DLC is on', 'Race Display, More wheel offsets and Flag are left out on this firmware: it loads GT7 at another address'];
+// The texts of src/overlay.h, with a place of src/overlay.c.
+const OVERLAID = "GT7's eboot.bin is in a backports folder (internal drive). With patches the PS5 can switch off on this firmware. Put it into the game itself";
+const OVERLAYS = [OVERLAID, 'A backports folder (internal drive) has an eboot.bin that GT7 EE does not know, so nothing goes in. Take it out or put the clean one there',
+    'A drive took too long to answer, so a backports folder on it could not be checked. Close GT7 and wait a moment before the next start'];
 
 const PARTS = {
     async start(b) {
@@ -258,11 +262,26 @@ const PARTS = {
         t.is('started elsewhere', await closed(), 0);
         await stop();
         // A start that does not work is said here.
-        t.mock({startGame: false});
+        t.mock({'status.engineRunning': false, 'status.engineActive': false, 'status.hook.problem': OVERLAID});
+        await page.waitForFunction(() => stateNow()[1] === 'Not ready, the launch hook is not in', null, {timeout: 15000});
+        t.is('why not', await page.evaluate(() => INTRO.start()), ['Not ready', OVERLAID + '.']);
+        await t.to('Start GT7');
+        for (const button of ['Enter', 'Enter']) {
+            await t.keys(button);
+            await page.waitForFunction(x => dlg && dlg.textContent.includes('GT7 did not start') && dlg.textContent.includes(x), OVERLAID, {timeout: 15000});
+            await t.settle();
+        }
+        await t.check('overlay-start');
+        t.is('not started', t.mock().status.gameRunning, 0);
+        await t.pick('Close');
+        await t.keys('Enter');
+        // The file is another one now: the start puts the hook in.
+        t.mock({startGame: false, 'status.hook.problem': ''});
+        await page.waitForFunction(() => !hookProblem(), null, {timeout: 15000});
         await t.to('Start GT7');
         await t.keys('Enter');
         await page.waitForFunction(() => dlg && dlg.textContent.includes('GT7 did not start'), null, {timeout: 15000});
-        t.is('no start', await closed(), 0);
+        t.is('no start', [await closed(), t.mock().status.engineRunning], [0, true]);
         await t.pick('Close');
         await t.keys('Enter');
         // On the PS5 it lies over the game until Circle is pressed, once. This browser keeps it open, so it says how else.
@@ -869,7 +888,7 @@ const PARTS = {
         await t.check('same');
         await t.keys('Escape');
         // A backup in its place: nothing waits and nothing is refused any more.
-        await t.to('Yesterday');
+        await t.to('23 Dec 2026');
         await t.page.evaluate(() => focusOn(targets()[2]));
         await t.keys('Enter');
         await t.hold('Enter');
@@ -1225,7 +1244,9 @@ const PARTS = {
         // As the payload has them: launch_stages in src/engine.c.
         await see(Object.assign(launch('launch request received'), {'status.gameRunning': 1, 'career.gameRunning': true, 'start.last': last('none')}), 'GT7 is starting');
         await see(launch('installing split wheel offsets'), 'GT7 is starting');
-        for (const stage of ['not GT7', 'unsupported game version', 'game module unavailable', 'saved configuration unavailable', 'patch generation failed', 'patch write failed']) {
+        const engine = fs.readFileSync(path.join(__dirname, '../src/engine.c'), 'utf8');
+        for (const stage of ['not GT7', 'unsupported game version', 'game module unavailable', 'saved configuration unavailable', 'patch generation failed', 'patch write failed', 'the other copy of GT7', 'a backports folder keeps the patches out']) {
+            t.is('a stage of the payload: ' + stage, engine.includes(`"${stage}"`), true);
             await see(launch('saved patches applied'), 'running with your settings');
             await see(launch(stage), 'without your settings');
             await intro('without your settings');
@@ -1235,11 +1256,26 @@ const PARTS = {
         await see(launch('runtime loader install failed', 'Race Display and More wheel offsets could not be installed'), 'not everything is on');
         await see(launch('all patches disabled'), 'everything is turned off');
         // Left out because of Car DLC is as chosen: no problem, now or after GT7 was closed.
-        t.is('the words for a lost hook', fs.readFileSync(path.join(__dirname, '../src/engine.c'), 'utf8').includes(`"${STUCK}"`), true);
-        t.is('the words of the payload', fs.readFileSync(path.join(__dirname, '../src/engine.c'), 'utf8').includes(`"${LEFT_OUT}"`), true);
-        await see(launch('saved patches applied', LEFT_OUT), 'running with your settings');
-        await intro('left out while Car DLC is on.');
-        t.is('not red', await t.page.evaluate(() => stateNow()[0]), 'good');
+        t.is('the words for a lost hook', engine.includes(`"${STUCK}"`), true);
+        t.is('the words of the payload', LEFT_OUT.map(x => engine.includes(`"${x}"`)), [true, true]);
+        for (const words of LEFT_OUT) {
+            await see(launch('patch write failed'), 'without your settings');
+            await see(launch('saved patches applied', words), 'running with your settings');
+            await intro(words + '.');
+            t.is('not red', await t.page.evaluate(() => stateNow()[0]), 'good');
+        }
+        // The longest reasons there are.
+        const words = fs.readFileSync(path.join(__dirname, '../src/overlay.h'), 'utf8').replace(/" where "/g, 'internal drive');
+        for (const [i, reason] of OVERLAYS.entries()) {
+            t.is('the words for an overlay', words.includes(`"${reason}"`), true);
+            await see(launch('a backports folder keeps the patches out', reason), 'without your settings');
+            await intro(reason + '.');
+            await t.check('overlay' + (i || ''));
+        }
+        await see(launch('the other copy of GT7', 'GT7 EE is set to PPSA01317, this is PPSA01316. Close GT7 and restart the PS5: then it takes this one'), 'without your settings');
+        await intro('this is PPSA01316');
+        await t.check('other-copy');
+        await see(launch('saved patches applied', LEFT_OUT[0]), 'running with your settings');
         await see({'status.gameRunning': 0, 'career.gameRunning': false}, 'Ready, GT7 is closed');
         await intro('Everything is ready');
         await see(Object.assign(launch('all patches disabled'), {'status.gameRunning': 1, 'career.gameRunning': true}), 'everything is turned off');
@@ -1264,6 +1300,31 @@ const PARTS = {
         await see(Object.assign(launch('closed: patches only in part', 'The patches went in only in part, so GT7 was closed. Start it again'), {'status.gameRunning': 0, 'career.gameRunning': false}), 'GT7 was closed, start it again');
         await intro('had to be closed');
         await t.check('closed');
+        // Not the known copy: closed, or it has to be by hand.
+        await see(Object.assign(launch('closed: places of GT7 do not fit', 'This GT7 is not the copy that GT7 EE knows and could not be closed. Close it now to protect your online career'), {'status.gameRunning': 1, 'career.gameRunning': true}), 'Close GT7 now');
+        await intro('could not be closed');
+        await t.check('not-known-open');
+        await see(Object.assign(launch('closed: places of GT7 do not fit', 'This GT7 is not the copy that GT7 EE knows. It was closed to protect your online career'), {'status.gameRunning': 0, 'career.gameRunning': false}), 'GT7 was closed, this copy is not known');
+        await intro('had to be closed');
+        await t.check('not-known-closed');
+        // The one in a backports folder is not known: no cleaner for it. The page says it before the next start, too.
+        const folder = 'The eboot.bin in a backports folder is not the one that GT7 EE knows. GT7 was closed to protect your online career';
+        const unseen = 'A drive took too long to answer, so GT7 was not checked and was closed to protect your online career. Wait a moment, then start it again';
+        t.is('the words of the payload', [folder, unseen, 'closed: a drive did not answer'].map(x => engine.includes(`"${x}"`)), [true, true, true]);
+        await see(launch('closed: places of GT7 do not fit', folder), 'this copy is not known');
+        await intro('The eboot.bin in a backports folder');
+        await t.page.evaluate(() => startGame());
+        await t.settle();
+        t.is('what to do', await t.page.evaluate(() => [dlg.textContent.includes('Take that file out of the folder'), dlg.textContent.includes('Another'), [...dlg.querySelectorAll('.btn')].map(x => x.textContent)]), [true, false, ['Report', 'Start GT7', 'Close']]);
+        await t.check('folder-closed');
+        await t.page.evaluate(() => closeDialog());
+        await t.settle();
+        await see(Object.assign(launch('waiting for a launch request'), {'status.hook.problem': OVERLAYS[1]}), 'GT7 gets no settings now');
+        await intro(OVERLAYS[1] + '.');
+        await see(Object.assign(launch('closed: a drive did not answer', unseen), {'status.hook.problem': ''}), 'GT7 was closed, start it again');
+        await intro('was not checked');
+        t.is('no other copy', await t.page.evaluate(() => misfit()), false);
+        await t.check('unseen-closed');
         // The career while GT7 starts.
         await see(Object.assign(launch('saved patches applied'), {'status.gameRunning': 1, 'career.gameRunning': true, 'start.last': last('loading')}), 'loading your career');
         await see({'start.last': last('asking')}, 'asking about your career');
@@ -1296,9 +1357,9 @@ const PARTS = {
         await t.keys('Enter');
         t.has('second start', await t.at(), 'dialog GT7 is running');
         await t.keys('Escape');
-        t.mock({'status.launch.failed': 'Offline Mode does not fit: the game files were changed before. Use the file cleaner on the web page'});
+        t.mock({'status.launch.failed': 'Offline Mode could not be checked'});
         await t.page.waitForFunction(() => $('state').textContent.includes('not everything'));
-        t.has('failed patch', await t.page.textContent('.intro'), 'file cleaner');
+        t.has('failed patch', await t.page.textContent('.intro'), 'could not be checked');
         await t.check('failed-patch');
         t.mock({'status.gameRunning': 0, 'status.launch.failed': '', startGame: false, 'status.engineRunning': false, 'status.engineActive': false});
         await t.page.waitForFunction(() => $('state').textContent.includes('Turned off'));
@@ -1536,16 +1597,25 @@ const PARTS = {
         await t.keys('Escape', 'ArrowDown', 'Enter');
         await t.check('extras');
         t.has('how the movie is skipped', await t.page.textContent('.scr'), 'Hold Circle to skip it');
+        t.is('every option has a switch', (await t.page.evaluate(() => EXTRAS.map(x => x.id))).concat('race_info_display').sort(), require('../patches/manifest.json').map(x => x.source).sort());
         await t.to('More wheel offsets');
         await t.keys('Enter');
+        await t.to('Downshift at any speed');
+        await t.check('extras-downshift');
+        await t.keys('Enter');
+        await t.saved();
+        t.is('downshift on', (await config()).patches.includes('downshift_any_speed'), true);
+        await t.keys('Enter');
+        await t.saved();
+        t.is('downshift off', (await config()).patches.includes('downshift_any_speed'), false);
         await t.to('Quick dealer');
         await t.keys('Enter');
         await t.to('Car DLC');
-        // The answer to the last change builds the screen again, and that closes an explanation.
-        await t.saved();
-        await t.wait(150);
         await t.keys('i');
-        t.has('explanation', await t.page.textContent('#info'), 'those three are off');
+        // Neither the answer to the last change nor the next look at the payload closes it.
+        await t.saved();
+        await t.wait(1800);
+        t.has('explanation', await t.page.evaluate(() => info ? info.textContent : ''), 'those three are off');
         await t.keys('Escape', 'Enter');
         await t.check('dlc-question');
         for (const x of ['More wheel offsets and Flag', '37 cars in a test', 'may not take them out', 'a backup from before']) t.has('question', await t.page.textContent('.dlg'), x);
@@ -1631,7 +1701,7 @@ const PARTS = {
     async report(b) {
         // The report: read, copied and saved on a PC, the way to it from every refusal of a copy of GT7. On the PS5 only the address and the text.
         const t = await open(b, 'report', {...WIDE, acceptDownloads: true}, '192.168.1.50'), page = t.page, first = 'GT7 Enhanced Edition report 1\n';
-        const MISFIT = 'Offline Mode does not fit: the game files were changed before. Use the file cleaner on the web page', ready = () => page.waitForFunction(() => scr._name === 'report' && !scr.querySelector('.row.off') && scr.querySelector('textarea').value.length > 100);
+        const MISFIT = 'This GT7 is not the copy that GT7 EE knows. It was closed to protect your online career', ready = () => page.waitForFunction(() => scr._name === 'report' && !scr.querySelector('.row.off') && scr.querySelector('textarea').value.length > 100);
         const text = () => page.evaluate(() => scr.querySelector('textarea').value);
         await t.start();
         await page.evaluate(() => openScreen('help'));
@@ -1683,22 +1753,23 @@ const PARTS = {
         await t.keys('Escape');
         t.has('back', await t.at(), 'help: Report a problem');
         // A copy that does not fit: Help has the report first, Start GT7 says it and leads there.
-        t.mock({'status.launch.failed': MISFIT, 'status.launch.stage': 'patch write failed'});
+        t.mock({'status.launch.failed': MISFIT, 'status.launch.stage': 'closed: places of GT7 do not fit', 'cleaner.shadowmount': 0});
         await page.waitForFunction(() => scr.textContent.includes('the report says where'));
         t.is('first in Help', await page.evaluate(() => targets()[0].querySelector('.t').firstChild.textContent), 'Report a problem');
         await t.check('help-misfit');
         await t.keys('Escape');
         await page.evaluate(() => focusOn(all(scr, '.pav')[6]));
         await t.keys('Enter');
-        t.has('start', await t.at(), 'dialog This copy of GT7 does not fit: Report');
+        t.has('start', await t.at(), 'dialog This copy of GT7 does not fit: Clean the files');
+        t.has('every start', await page.evaluate(() => dlg.textContent), 'Restart the PS5 and load only this one.');
         await t.check('misfit');
         t.is('not started', t.mock().status.gameRunning, 0);
-        await t.keys('Enter');
-        await ready();
-        t.has('the reason', await text(), 'Reason: Offline Mode does not fit');
-        await t.keys('Escape', 'Enter');
         await t.keys('ArrowRight', 'Enter');
-        t.has('the cleaner', await t.at(), 'cleaner: ');
+        await ready();
+        t.has('the reason', await text(), 'Reason: This GT7 is not the copy');
+        await t.keys('Escape', 'Enter');
+        await t.keys('Enter');
+        t.has('the cleaner', await t.at(), 'cleaner: Clean the files on this PS5');
         await t.keys('Escape', 'Enter');
         await t.keys('ArrowRight', 'ArrowRight', 'Enter');
         await t.becomes('started all the same', () => t.mock().status.gameRunning, 1);
@@ -1721,25 +1792,25 @@ const PARTS = {
         eboot.writeUInt32LE(64, 0x20);
         eboot.writeUInt16LE(1, 0x38);
         [[1, 0], [5, 4], [0x4000, 8], [0x1000, 32]].forEach(([v, at_]) => eboot.writeUInt32LE(v, 64 + at_));
-        const choose = async files => { const [picker] = await Promise.all([page.waitForEvent('filechooser'), page.evaluate(() => all(scr, '.row')[0]._go())]); await picker.setFiles(files); };
+        const choose = async files => { const [picker] = await Promise.all([page.waitForEvent('filechooser'), page.evaluate(() => all(scr, '.row').filter(r => titleOf(r) === 'Choose files')[0]._go())]); await picker.setFiles(files); };
         await choose([{name: 'eboot.bin', mimeType: '', buffer: eboot}, {name: 'player_one.txt', mimeType: '', buffer: Buffer.from('player_one')}]);
         await page.waitForFunction(() => scr.textContent.includes('Unrecognized') && scr.textContent.includes('A file is not known yet'));
         await t.check('refused');
         await t.to('Report');
         await t.keys('Enter');
         await ready();
-        t.has('the file', await text(), 'Game files, read in the browser:\neboot.bin: not known, 20480 bytes, SHA-256 ' + require('crypto').createHash('sha256').update(eboot).digest('hex') + '\n  program: laid out differently, parts 0+1000');
+        t.has('the file', await text(), 'Game files:\neboot.bin: not known, 20480 bytes, SHA-256 ' + require('crypto').createHash('sha256').update(eboot).digest('hex') + '\n  program: laid out differently, parts 0+1000');
         t.is('no other name', /player_one/.test(await text()), false);
-        // A patched copy that is known and refused: said in words, and a report would not help.
+        // A file that the package builder put in: fine as it is.
         await t.keys('Escape');
         const [right, sprx] = [Buffer.alloc(100, 1), 'right.sprx'];
-        await page.evaluate(([size, sha256]) => { $('clean-manifest').textContent = JSON.stringify(Object.assign(embedded('clean-manifest'), {files: embedded('clean-manifest').files.map(f => /right/.test(f.path) ? Object.assign(f, {inputs: [{size, sha256, supported: false}]}) : f)})); D.files = {}; stack.pop(); scr.remove(); openScreen('cleaner'); }, [100, require('crypto').createHash('sha256').update(right).digest('hex')]);
+        await page.evaluate(([size, sha256]) => { $('clean-manifest').textContent = JSON.stringify(Object.assign(embedded('clean-manifest'), {files: embedded('clean-manifest').files.map(f => /right/.test(f.path) ? Object.assign(f, {inputs: [{size, sha256, packer: true}]}) : f)})); D.files = {}; stack.pop(); scr.remove(); openScreen('cleaner'); }, [100, require('crypto').createHash('sha256').update(right).digest('hex')]);
         await t.settle();
         await choose([{name: sprx, mimeType: '', buffer: right}]);
-        await page.waitForFunction(() => scr.textContent.includes('This patched copy is not supported: the cleaner cannot make its right.sprx clean'));
-        await t.check('refused-known');
+        await page.waitForFunction(() => scr.textContent.includes('From the package builder, nothing to do') && scr.textContent.includes('Nothing to clean in these files'));
+        await t.check('from-builder');
         t.is('no report for it', await page.evaluate(() => all(scr, '.row').some(r => /^Report/.test(r.textContent))), false);
-        t.has('in the report', await page.evaluate(() => filesReport()), 'right.sprx: known, not supported, 100 bytes');
+        t.has('in the report', await page.evaluate(() => filesReport()), 'right.sprx: clean, 100 bytes');
         // Everything differs, in every file, and long logs: still short enough for one message.
         const long = await page.evaluate(() => {
             const files = embedded('clean-manifest').files, differ = Array.from({length: 1491}, (x, i) => [i, 0xffffffff - i]);
@@ -1751,15 +1822,127 @@ const PARTS = {
         t.is('fits', [long[0] <= 8000, long[1] <= 3900, long[2]], [true, true, true]);
         return t;
     },
+    async cleaner(b) {
+        // One button on the PS5 for a copy with an old patch: from the refusal to the next start, and out again.
+        const t = await open(b, 'cleaner', WIDE, b.ps5 ? '127.0.0.1' : '192.168.1.50'), page = t.page, MISFIT = 'This GT7 is not the copy that GT7 EE knows. It was closed to protect your online career';
+        const says = text => page.waitForFunction(x => scr._name === 'cleaner' && scr.querySelector('.row').textContent.includes(x), text, {timeout: 15000}), line = () => page.evaluate(() => stateNow()[1]);
+        const buttons = () => page.evaluate(() => all(dlg, '.btn').map(e => e.textContent));
+        t.mock({'status.launch': {requests: 1, pid: 123, stage: 'closed: places of GT7 do not fit', failed: MISFIT}, slow: 6, cleanOpen: true});
+        await t.start();
+        await page.waitForFunction(() => D.cleaner);
+        await page.evaluate(() => focusOn(all(scr, '.pav')[6]));
+        await t.keys('Enter');
+        t.is('offered first', [await t.at(), await buttons()], ['dialog This copy of GT7 does not fit: Clean the files', ['Clean the files', 'Report', 'Start GT7', 'Close']]);
+        t.has('the way out', await page.evaluate(() => dlg.textContent), 'take GT7 EE out of the autoload and restart the PS5');
+        await t.check('offer');
+        await t.keys('Enter');
+        await says('Copying the game files');
+        t.has('at the top', await line(), 'GT7 opens and closes by itself');
+        await t.check('copying');
+        await says('Checking the files');
+        // The refusal of that start is no news, only a GT7 that stays open is.
+        t.is('said meanwhile', await page.evaluate(() => [0, 1].map(gameRunning => {
+            const was = D.status, before = $('note').textContent;
+            takeStatus({...was, launch: {...was.launch, failed: ''}});
+            takeStatus({...was, gameRunning, launch: {...was.launch, failed: 'Refused ' + gameRunning}});
+            const text = $('note').textContent;
+            D.status = was;
+            return text === before ? '' : text;
+        })), ['', 'Refused 1.']);
+        t.has('at the top', await line(), 'Working on the game files, ');
+        await says('Making the clean files');
+        await t.check('making');
+        await says('Close GT7 now');
+        t.is('at the top', await line(), 'Close GT7 now, then the clean files go in');
+        await t.check('close-now');
+        await t.keys('Escape');
+        t.is('on the home screen', await page.evaluate(() => INTRO.start()[0]), 'Close GT7 now');
+        await page.evaluate(() => openScreen('cleaner'));
+        await t.settle();
+        t.is('not taken out while it works', await page.evaluate(() => scr.textContent.includes('Take the clean files out')), false);
+        t.mock({'status.gameRunning': 0, 'career.gameRunning': false});
+        await says('Start GT7 again');
+        await page.waitForFunction(() => scr.textContent.includes('Take the clean files out'));
+        t.is('at the top', await line(), 'The clean files are in, start GT7 again');
+        await t.check('done');
+        await page.evaluate(() => focusOn(scr.querySelector('.row')));
+        await t.keys('Enter');
+        await t.becomes('started, no question', () => t.mock().status.gameRunning, 1);
+        await t.started();
+        await t.keys('Enter');
+        await says('Clean the files on this PS5');
+        t.is('fits now', await page.evaluate(() => misfit()), false);
+        t.has('in the report', await page.evaluate(() => reportText()), 'eboot.bin: known, can be cleaned, 110575987 bytes');
+        // Out again: not while GT7 runs, and only when it is held.
+        await t.to('Take the clean files out');
+        await t.keys('Enter');
+        t.has('says so', await page.evaluate(() => dlg.textContent), 'Close GT7 first');
+        await t.hold('Enter');
+        await page.waitForFunction(() => dlg && dlg.textContent.includes('GT7 is running. Close it first.'));
+        await t.settle();
+        await t.keys('Enter');
+        t.mock({'status.gameRunning': 0, 'career.gameRunning': false});
+        await page.waitForFunction(() => !running());
+        await t.to('Take the clean files out');
+        await t.keys('Enter');
+        await t.check('take-out');
+        await t.hold('Enter');
+        await says('The clean files are out.');
+        t.is('gone', await page.evaluate(() => [scr.textContent.includes('Take the clean files out'), cur === scr.querySelector('.row')]), [false, true]);
+        // Not while GT7 runs: the PS5 starts it itself.
+        t.mock({'status.gameRunning': 1, 'career.gameRunning': true});
+        await says('Close GT7 first');
+        await t.keys('Enter');
+        t.has('close it first', await t.at(), 'dialog Not now');
+        await t.keys('Enter');
+        // A file it does not know, and the way to the report.
+        t.mock({'status.gameRunning': 0, 'career.gameRunning': false, cleanOpen: false, cleanEnds: {state: 'failed', error: 'eboot.bin is not a file the cleaner knows, so nothing was changed. The report says which one it is.', files: [{path: 'eboot.bin', kind: 'unsupported', size: 5, sha256: 'cd'.repeat(32)}]}});
+        await says('One minute, no PC');
+        await page.evaluate(() => focusOn(scr.querySelector('.row')));
+        await t.keys('Enter');
+        await says('eboot.bin is not a file the cleaner knows');
+        await t.check('unknown');
+        t.has('the way to the report', await t.at(), 'cleaner: A file is not known yet');
+        t.has('in the report', await page.evaluate(() => reportText()), 'eboot.bin: not known, 5 bytes, SHA-256 ' + 'cd'.repeat(32));
+        // A PS5 or a copy it is not for.
+        t.mock({'cleaner.blocked': 'Below firmware 13.00 GT7 must not have its eboot.bin in a backports folder', 'cleaner.state': 'idle'});
+        await says('Below firmware 13.00');
+        await t.keys('Enter');
+        t.has('refused', await page.evaluate(() => dlg.textContent), 'Below firmware 13.00');
+        await t.keys('Enter');
+        t.mock({'status.launch.failed': MISFIT, 'status.launch.stage': 'closed: places of GT7 do not fit'});
+        await page.waitForFunction(() => misfit());
+        await page.evaluate(() => startGame());
+        await t.keys('Enter');
+        await t.settle();
+        t.is('not started for it', [await page.evaluate(() => scr._name + !!dlg), t.mock().status.gameRunning, t.mock().cleaner.state], ['cleanerfalse', 0, 'idle']);
+        t.mock({'cleaner.blocked': ''});
+        // Without ShadowMountPlus.
+        t.mock({'cleaner.shadowmount': 0, 'cleaner.state': 'idle'});
+        await says('it is not running');
+        await t.keys('Enter');
+        t.has('refused', await t.at(), 'dialog Not now');
+        await t.keys('Enter');
+        // Another version cannot be cleaned.
+        t.mock({'status.launch.failed': '', 'status.launch.stage': 'unsupported game version'});
+        await page.waitForFunction(() => otherVersion());
+        await page.evaluate(() => startGame());
+        t.is('another version', await buttons(), ['Report', 'Start GT7', 'Close']);
+        return t;
+    },
     async help(b) {
         const t = await open(b, 'help', WIDE, '127.0.0.1');
-        t.releases = [{tag_name: 'v1.1.0', name: '1.1.0', body: 'Small fixes.'}, {tag_name: 'v1.0.0', body: ''}, {tag_name: 'v2.0.0', prerelease: true}];
+        t.releases = [{tag_name: 'v9.1.0', name: '9.1.0', body: 'Small fixes.'}, {tag_name: 'v1.0.0', body: ''}, {tag_name: 'v10.0.0', prerelease: true}];
         await t.start(4400);
-        t.has('update', await t.page.textContent('#ver'), '1.1.0 is available');
+        t.has('update', await t.page.textContent('#ver'), '9.1.0 is available');
+        // A test version comes before the release of the same number.
+        const V = ['1.0.0', '1.1.0-test1', '1.1.0-test2', '1.1.0', '1.1.1', '1.2.0-test1', '1.10.0'];
+        t.is('order of versions', await t.page.evaluate(v => v.every((a, i) => v.every((b, j) => newer(a, 'v' + b) === i > j)), V), true);
+        t.is('no version', await t.page.evaluate(() => ['1.1', '1.1.0-beta', '1.1.0-test', '', 'v2'].some(x => newer(x, '1.0.0') || newer('9.0.0', x))), false);
         await t.page.evaluate(() => focusOn(targets()[5]));
         await t.keys('Enter');
         await t.check('help');
-        for (const [row, name] of [['Version 1.1.0', 'update'], ['How it works', 'guide'], ['File cleaner', 'cleaner'], ['Report a problem', 'report'], ['Credits', 'about']]) {
+        for (const [row, name] of [['Version 9.1.0', 'update'], ['How it works', 'guide'], ['File cleaner', 'cleaner'], ['Report a problem', 'report'], ['Credits', 'about']]) {
             await t.to(row);
             await t.keys('Enter');
             t.has('opened', await t.at(), name + ': ');
@@ -1775,6 +1958,22 @@ const PARTS = {
         await t.keys('Enter');
         await t.becomes('on', () => t.mock().status.engineActive, true);
         await t.page.waitForFunction(() => D.status.engineActive);
+        // On firmware 14 the icon comes only when the player says so.
+        t.mock({icon: false});
+        await t.to('Put the icon back');
+        await t.keys('Enter');
+        await t.becomes('icon at once', () => t.mock().icon, true);
+        t.mock({icon: false, 'status.iconOnRequest': true});
+        await t.page.waitForFunction(() => D.status.iconOnRequest);
+        await t.keys('Enter');
+        await t.page.waitForFunction(() => dlg);
+        await t.check('icon-on-request');
+        await t.keys('Escape');
+        t.is('no icon without a yes', t.mock().icon, false);
+        await t.keys('Enter', 'Enter');
+        await t.becomes('icon after a yes', () => t.mock().icon, true);
+        await t.page.waitForFunction(() => !dlg);
+        await t.settle();
         t.offline = true;
         await t.to('Stop the payload');
         await t.keys('Enter');
@@ -2577,6 +2776,13 @@ const PARTS = {
         t.mock({reset: true});
         await t.start();
         await tap('Help');
+        t.mock({cleanOpen: true});
+        await tap('File cleaner');
+        await t.page.waitForFunction(() => scr.textContent.includes('One minute, no PC'));
+        await tap('Clean the files on this PS5');
+        await t.page.waitForFunction(() => scr.textContent.includes('Close GT7 now'));
+        await t.check('clean-here');
+        await back();
         await tap('How it works');
         // Turning the window wide shows the other layout on the same screen.
         await t.page.setViewportSize({width: 1600, height: 900});

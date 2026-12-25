@@ -3,6 +3,7 @@
 
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/param.h>
@@ -14,6 +15,8 @@
 #include "career_files.h"
 #include "career_import.h"
 #include "kernel_access.h"
+#include "mounts.h"
+#include "title.h"
 
 #define PFSMGR_UNSEAL 0xc0845302
 
@@ -127,22 +130,6 @@ int save_unmount(void)
     return left ? -1 : 0;
 }
 
-/* The console's mount list, malloc'd. Returns the count, or -1. */
-static int mount_list(struct statfs **out)
-{
-    int n = getfsstat(NULL, 0, MNT_NOWAIT);
-    if (n < 0)
-        return -1;
-    size_t size = ((size_t)n + 16) * sizeof(struct statfs);
-    *out = malloc(size);
-    if (!*out)
-        return -1;
-    n = getfsstat(*out, (long)size, MNT_NOWAIT);
-    if (n < 0)
-        free(*out);
-    return n;
-}
-
 void save_unmount_stale(void)
 {
     struct statfs *list;
@@ -158,14 +145,18 @@ void save_unmount_stale(void)
 
 int save_in_use(void)
 {
-    static const char sandbox[] = "/mnt/sandbox/PPSA01317_";
+    static const char sandbox[] = "/mnt/sandbox/"; /* then the title ID, and _000 */
     struct statfs *list;
     int n = mount_list(&list), used = 0;
     if (n < 0)
         return -1;
     for (int i = 0; i < n; i++)
-        used |= !strncmp(list[i].f_mntonname, sandbox, sizeof(sandbox) - 1) ||
+    {
+        char title[sizeof(TITLE_USUAL)];
+        snprintf(title, sizeof(title), "%s", !strncmp(list[i].f_mntonname, sandbox, sizeof(sandbox) - 1) ? list[i].f_mntonname + sizeof(sandbox) - 1 : "");
+        used |= title_is_gt7(title) ||
                 strstr(list[i].f_mntonname, "gt7offline") || strstr(list[i].f_mntfromname, "gt7offline");
+    }
     free(list);
     return used;
 }

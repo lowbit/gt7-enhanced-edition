@@ -27,7 +27,9 @@
 atomic_uint fake_overlaps, fake_bad_rights;
 atomic_int fake_rights_fail, fake_fail_after_attach, fake_stopped;
 atomic_int fake_walks_fail, fake_walks_silent;
-atomic_int fake_shell_pid = SHELL_PID, fake_shell_silent, fake_locks_fail, fake_no_kstuff, fake_lock_noise, fake_lock_calls;
+atomic_int fake_shell_pid = SHELL_PID, fake_shell_silent, fake_game_silent, fake_locks_fail, fake_no_kstuff, fake_lock_noise, fake_lock_calls;
+uintptr_t fake_watched[2];
+atomic_uint fake_watched_reads;
 void (*fake_shell_written)(uintptr_t);
 atomic_int fake_game_pid, fake_write_fails, fake_write_fails_from, fake_writes;
 
@@ -107,7 +109,8 @@ int fake_rights_ok(void)
     return authid == OWN_AUTHID && !memcmp(caps, own_caps, sizeof(caps));
 }
 
-uint32_t kernel_get_fw_version(void) { return 0x13000000; }
+uint32_t fake_firmware = 0x13000000;
+uint32_t kernel_get_fw_version(void) { return fake_firmware; }
 int32_t kernel_copyin(const void *from, intptr_t to, size_t size)
 {
     enter();
@@ -145,7 +148,10 @@ intptr_t kernel_get_proc(pid_t pid)
 void fake_rights_reset(void)
 {
     for (size_t i = 0; i < GB / PAGE; i++)
+    {
         atomic_store(&page_rights[1][i], 5);
+        atomic_store(&page_locked[1][i], 0);
+    }
 }
 void fake_shell_module(void *entry) { process[0].modules = (uintptr_t)entry; }
 void fake_shell_reset(void)
@@ -258,6 +264,7 @@ int32_t kernel_set_ucred_caps(pid_t pid, const uint8_t in[16])
     memcpy(caps, in, 16);
     return leave(0);
 }
+uintptr_t fake_unreadable;
 int mdbg_copyout(pid_t pid, intptr_t from, void *to, size_t size)
 {
     enter();
@@ -268,6 +275,12 @@ int mdbg_copyout(pid_t pid, intptr_t from, void *to, size_t size)
     memset(caps, 0xff, 16);
     sched_yield();
     int slot = slot_of(pid), ok = slot >= 0 && (slot || !atomic_load(&fake_shell_silent)) && from > 0 && (uint64_t)from + size < GB;
+    if (slot > 0 && (uintptr_t)from >= fake_watched[0] && (uintptr_t)from < fake_watched[1])
+        atomic_fetch_add(&fake_watched_reads, 1);
+    if (ok && slot && atomic_load(&fake_game_silent))
+        ok = atomic_load(&fake_game_silent) > 1 && atomic_fetch_sub(&fake_game_silent, 1);
+    if (slot > 0 && (uintptr_t)from == fake_unreadable)
+        ok = 0;
     if (ok)
         memcpy(to, fake_memory(slot ? pid : SHELL_PID, (uintptr_t)from), size);
     sched_yield();
@@ -294,7 +307,7 @@ int sysctl(const int *name, unsigned count, void *out, size_t *size, const void 
     (void)in;
     (void)in_size;
     int shell = atomic_load(&fake_shell_pid); /* without one its place is somebody else's */
-    struct kinfo_proc list[2] = {{sizeof(list[0]), shell ? shell : 1, "init"}, {sizeof(list[0]), atomic_load(&fake_game_pid), "eboot.bin"}};
+    struct kinfo_proc list[2] = {{sizeof(list[0]), shell ? shell : 1, "init", ""}, {sizeof(list[0]), atomic_load(&fake_game_pid), "eboot.bin", ""}};
     if (shell)
         strcpy(list[0].ki_comm, "SceShellCore");
     size_t need = list[1].ki_pid ? sizeof(list) : sizeof(list[0]);

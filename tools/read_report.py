@@ -18,6 +18,8 @@ BASE = 0x400000
 # Where the clean eboot.bin of 01.710.000 keeps the parts of data/clean_blocks.json, in their order.
 FILE_PARTS = 0x202f0, 0x3f37560, 0x50a01d0, 0x5610850
 TESTED = {"13.00"}
+# What an original copy holds at two places of Offline Mode (original_copy in src/config.c). 1.0.0 and the test versions before 1.1.0-test6 refused it.
+AS_SOLD = {"0x834048=c1e105", "0x55e4c8a=591335000013"}
 
 
 def load(name):
@@ -73,7 +75,7 @@ def judge_program(lines, program):
     counts = re.fullmatch(r"program: (\d+) blocks, (\d+) differ from the clean game", head)
     if not counts:
         if "laid out differently" in head:
-            return ["The program is laid out differently: another version of GT7, not 01.710.000 of PPSA01317."]
+            return ["The program is laid out differently: another version of GT7, not 01.710.000."]
         return [f"The program could not be compared ({head[9:]})."]
     if int(counts[1]) != program.count:
         return [f"The report counts {counts[1]} blocks, data/clean_blocks.json has {program.count}: it was made by another version."]
@@ -140,20 +142,56 @@ def judge(text, program):
         out.append("This firmware is not in the payload's tables.")
     elif firmware and firmware not in TESTED:
         out.append("This firmware is in the tables but was not tested by us.")
+    if value("Hook"):
+        out.append("Launch hook: " + value("Hook"))
+    overlay = value("eboot.bin in a backports folder")
+    if overlay and overlay not in ("none", "not looked for yet"):
+        number = re.match(r"\d+\.\d+", firmware)
+        below = not number or float(number[0]) < 13
+        out.append(f"eboot.bin in a backports folder: {overlay}." + ("" if overlay.startswith(("clean", "original copy")) else " Nothing goes into GT7 because of it."))
+        if below and not overlay.startswith("not known"):
+            out.append("WARNING: below 13.00 a PS5 switched itself off at every start with an eboot.bin there, a clean one. It has to be in the game itself. "
+                       "From 1.1.0-test3 on nothing goes into GT7 then. Older versions let a clean one through: GT7 must not be started with them before it is moved.")
+    others = value("Other GT7 payloads")
+    if others:
+        out.append(f"Other GT7 payloads: {others}." + ("" if others.startswith(("none", "not known")) else " They change GT7 in memory: it has to be tried without them, after a restart."))
+        if others.startswith("none"):
+            out.append("Only payloads that run now and have one of the known names are seen: one that ended, or was loaded under another name, is among the others or not there.")
+    base = value("Address")
+    if base:
+        out.append(f"GT7 was loaded at {base}" + (", as on every console so far." if int(base, 16) == BASE else ": not the usual place. Race Display, More wheel offsets and Flag stay out there."))
     stage = next((line[12:] for line in lines if line.startswith("Last start: ")), "")
     out.append("Last start: " + stage + (f" Reason: {value('Reason')}." if value("Reason") else ""))
     if value("Dealers"):
         out += judge_dealers(value("Dealers"))
+    sold = False
+    sdk = value("SDK version in GT7")
+    if sdk:
+        out.append(f"SDK version in GT7: {sdk}.")
+    original = "original copy" in sdk
     places = re.match(r"(\d+) checked, (\d+) fit, (\d+) do not fit(.*)", value("Places"))
     if places and places[1] == "0":
         out.append("GT7 was not started, or it was refused before its places were compared.")
     elif places and places[3] == "0" and not places[4]:
-        out.append(f"All {places[1]} places fit: a clean copy as far as the payload looks.")
+        out.append(f"All {places[1]} places fit: {'an original' if original else 'a clean'} copy as far as the payload looks.")
         if stage.startswith("saved patches applied"):
             out.append("Everything went in: this firmware and this copy work up to there.")
     elif places:
         names = [line[2:].split(":")[0] for line in lines if re.match(r"- .*: \d+ of \d+ fit, not:", line)]
         out.append(f"{places[3]} of {places[1]} places do not fit, in: {', '.join(names)}{places[4]}")
+        found = [place for line in lines if re.match(r"- .*, not:", line) for place in re.findall(r"0x[0-9a-f]+=[0-9a-f]+", line)]
+        if found:
+            out.append("What is there: " + " ".join(found))
+            # The place of the system's version number counts as patched in the game as it was sold.
+            patched = int((value("Patched already") or "0").split()[0])
+            sold = set(found) <= AS_SOLD and len(found) == int(places[3])
+            if sold:
+                out.append("Only the two places in which the game as it was sold differs from the known clean files: nobody has changed this copy, and there is nothing to clean. 1.0.1 or newer takes it.")
+            elif len(found) == 1 and int(places[3]) == 1 and found[0].startswith("0x55e4c8a="):
+                out.append("Only the SDK version does not fit. With an original copy: look at the number, it is another one than src/config.c lets through.")
+            else:
+                out.append(f"{patched} places hold GT7 EE's own patch already: an offline patch of the same origin, in the files or from another payload. Clean by the file cleaner's word: then a payload."
+                           if patched > 1 else "No place holds a known offline patch: another payload, or a copy that is not known.")
     files = False
     for i, line in enumerate(lines):
         named = re.fullmatch(r"(\S+): (clean|original copy|known, can be cleaned|known, not supported|not known), (\d+) bytes, SHA-256 ([0-9a-f]{64})", line)
@@ -162,7 +200,7 @@ def judge(text, program):
             out.append(f"File {named[1]}: {named[2]}, {named[3]} bytes, {named[4]}")
         elif line.startswith("  program: "):
             out += ["  " + part for part in judge_program(lines[i:], program)]
-    if not files and places and places[3] != "0":
+    if not files and not sold and places and places[3] != "0":
         out.append("Ask for the report again after eboot.bin was chosen in the file cleaner.")
     return out
 
