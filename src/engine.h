@@ -66,6 +66,7 @@ typedef struct
     int locked;          /* its memory and the pointer's cannot be dropped */
     unsigned repairs;
     int matches, pointers; /* how often the last search found ShellCore's callback and a pointer to it, -1 before the first */
+    int older; /* how many of these have the bytes of 4.00-10.00, -1 below 14.00, where only one kind counts */
     int damaged; /* ShellCore's function for the icon could not be put back: only a restart helps */
 } EngineHook;
 void gt7_engine_hook(EngineHook *out);
@@ -99,6 +100,8 @@ typedef struct
 {
     char version[32]; /* what the system says about the game, "" when it did not */
     uintptr_t base;   /* where the console loaded it, 0 when that is not known */
+    unsigned code_places, code_read; /* from 14.00 on: places of its code that were read before anything else, and how many came */
+    int code_kept;                   /* the console does not give it: nothing was compared */
     unsigned count;
     int stopped; /* a place could not be read, the rest was not checked */
     int original;                 /* the code that differs in an original copy is as in one */

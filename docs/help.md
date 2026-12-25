@@ -25,6 +25,9 @@
   not work there. Everything else is in.
 - "The PS5 did not lock the memory of GT7, so nothing went in" (firmware 14): without that the PS5 can take a patch out
   again in the middle of a game, which could spoil a save. GT7 runs as without this payload. A report helps.
+- "This copy of GT7 is locked by the PS5 on firmware 14": there the PS5 does not let anybody read or change the program of a
+  copy from disc or from the PlayStation Store. Nothing went in and GT7 runs unchanged, so **Offline Mode is not on** and your
+  offline career does not load. It is not lost. The file cleaner does not help, nothing is wrong with your files.
 - Port 7210 in use: another GT7 patch payload is loaded. Take it out of the autoload and restart the console.
 - "Failed to get sales list" and an empty used car dealer: that is version 1.0.0 without ShadowMountPlus 1.7
   beta 4 or newer. Take GT7 EE 1.0.1 or newer, it does not need ShadowMountPlus. Nothing in your career is damaged.

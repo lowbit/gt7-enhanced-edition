@@ -1245,7 +1245,7 @@ const PARTS = {
         await see(Object.assign(launch('launch request received'), {'status.gameRunning': 1, 'career.gameRunning': true, 'start.last': last('none')}), 'GT7 is starting');
         await see(launch('installing split wheel offsets'), 'GT7 is starting');
         const engine = fs.readFileSync(path.join(__dirname, '../src/engine.c'), 'utf8');
-        for (const stage of ['not GT7', 'unsupported game version', 'game module unavailable', 'saved configuration unavailable', 'patch generation failed', 'patch write failed', 'the other copy of GT7', 'a backports folder keeps the patches out']) {
+        for (const stage of ['not GT7', 'unsupported game version', 'game module unavailable', 'saved configuration unavailable', 'patch generation failed', 'patch write failed', 'the other copy of GT7', 'a backports folder keeps the patches out', 'GT7 is locked by the PS5']) {
             t.is('a stage of the payload: ' + stage, engine.includes(`"${stage}"`), true);
             await see(launch('saved patches applied'), 'running with your settings');
             await see(launch(stage), 'without your settings');
@@ -1275,7 +1275,17 @@ const PARTS = {
         await see(launch('the other copy of GT7', 'GT7 EE is set to PPSA01317, this is PPSA01316. Close GT7 and restart the PS5: then it takes this one'), 'without your settings');
         await intro('this is PPSA01316');
         await t.check('other-copy');
-        await see(launch('saved patches applied', LEFT_OUT[0]), 'running with your settings');
+        // A copy that firmware 14 locks: said in whole, while it runs and after it, and no word of changed files or the file cleaner.
+        const locked = 'This copy of GT7 is locked by the PS5 on firmware 14 (disc or PS Store copy). Nothing went in, so Offline Mode is not on';
+        t.is('the words for a locked copy', engine.includes(`"${locked}"`), true);
+        await see(launch('GT7 is locked by the PS5', locked), 'without your settings');
+        await intro(locked + '.');
+        await t.check('locked-copy');
+        await see({'status.gameRunning': 0, 'career.gameRunning': false}, 'The last start had a problem');
+        await intro(locked + '.');
+        t.is('a locked copy is no changed one', await t.page.evaluate(() => [misfit(), refused(), startAgain()]), [false, false, false]);
+        await t.check('locked-copy-closed');
+        await see(Object.assign(launch('saved patches applied', LEFT_OUT[0]), {'status.gameRunning': 1, 'career.gameRunning': true}), 'running with your settings');
         await see({'status.gameRunning': 0, 'career.gameRunning': false}, 'Ready, GT7 is closed');
         await intro('Everything is ready');
         await see(Object.assign(launch('all patches disabled'), {'status.gameRunning': 1, 'career.gameRunning': true}), 'everything is turned off');

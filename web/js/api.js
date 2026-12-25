@@ -237,6 +237,7 @@ const NOT_IN = {
     'patch generation failed': 'The start could not be prepared. Close GT7 and start it again.',
     'the other copy of GT7': 'This is not the copy that GT7 EE works with.',
     'a backports folder keeps the patches out': 'The eboot.bin in a backports folder keeps your settings out.',
+    'GT7 is locked by the PS5': 'The PS5 keeps this copy of GT7 locked on firmware 14. Nothing went in, so Offline Mode is not on.',
     'patch write failed': 'Your settings could not be put into the game. Close GT7 and start it again.',
 };
 // GT7 runs before the launch hook reports its start, a second or two as a rule. After ten it does not come any more.

@@ -34,7 +34,8 @@ with events, cars and 5,000,000 Cr. Both say so before you switch them on.
   Press Options on the game, then **Information**: it has to say 1.710.000. The PS5 does not show the title ID there. Look
   at the name of the package or game folder you installed: it is usually in it. `PPSA01316` is new here, and nobody has it
   running yet: a report helps.
-- An original copy, from disc or from the PlayStation Store, works as it is, with 1.0.1 or newer.
+- An original copy, from disc or from the PlayStation Store, works as it is, with 1.0.1 or newer, up to firmware 13.60. On
+  firmware 14 the PS5 can lock such a copy: then nothing goes in, and a message says so.
 - If your copy already has another GT7 mod in its files, made by someone else, [clean it](docs/help.md#clean-older-game-files) first,
   right on the PS5 with ShadowMountPlus on firmware 13.00 to 13.60, or on a PC.
 - **The `eboot.bin` has to be in the game itself,** in the package or the game folder, not in a `backports` folder of

@@ -48,7 +48,7 @@ typedef struct
 } AppInfo;
 extern int sceKernelGetAppInfo(pid_t, AppInfo *);
 #endif
-#define VERSION "1.1.0"
+#define VERSION "1.1.1-test2"
 extern const char payload_version[]; /* for start.c */
 const char payload_version[] = VERSION;
 #ifndef PORT

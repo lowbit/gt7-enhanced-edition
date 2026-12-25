@@ -22,6 +22,11 @@ extern atomic_int fake_shell_pid;    /* 0: there is none */
 extern atomic_int fake_shell_silent; /* ShellCore's memory cannot be read */
 extern uintptr_t fake_unreadable;    /* the one address of GT7 that never can be read, 0: none */
 extern atomic_int fake_game_silent;  /* so many of the next small reads of GT7 work, then none; 0: all do */
+extern uintptr_t fake_kept[2];       /* from, to: memory of GT7 that the console keeps back: reading it says 0 and brings nothing */
+extern atomic_int fake_kept_reads;   /* so many of the next reads there, -1: all */
+extern atomic_uint fake_kept_gives;  /* the first bytes that come all the same */
+extern atomic_uint fake_direct;      /* touches of GT7's memory, or of its page table, past the debugger's call */
+extern atomic_uint fake_reads;       /* by the debugger's call, of GT7 */
 extern uintptr_t fake_watched[2];       /* from, to: small reads of GT7 in there are counted */
 extern atomic_uint fake_watched_reads;
 extern atomic_int fake_locks_fail;   /* so many next mlocks are refused, -1: all */

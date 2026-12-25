@@ -568,6 +568,128 @@ static void test_places(void)
     CHECK(logged(gone) == lines + 1);
 }
 
+/* What a player's ShellCore of 14.40 holds: the place there and the first bytes of six functions. The last one is taken
+ * for the callback: the only one that fits a signature, and 13.00 has its callback at 0x6f1190. */
+static const struct
+{
+    uintptr_t there;
+    unsigned char bytes[48];
+} shell_1440[] = {
+    {0x13c0, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50, 0x49, 0x89, 0xfc, 0xbf, 0x18, 0x00, 0x00, 0x00, 0x49, 0x89, 0xd5, 0x49, 0x89, 0xf6, 0xe8, 0x5f, 0xb5, 0x97, 0x01, 0xbf, 0x18, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc7, 0x40, 0x08}},
+    {0x8c50, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50, 0x49, 0x89, 0xff, 0xbf, 0x10, 0x00, 0x00, 0x00, 0x49, 0x89, 0xd5, 0x49, 0x89, 0xf4, 0xe8, 0xcf, 0x3c, 0x97, 0x01, 0xbf, 0x18, 0x00, 0x00, 0x00, 0x49, 0x89, 0xc6, 0x48, 0xc7, 0x40, 0x08, 0x00, 0x00, 0x00}},
+    {0x6d640, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50, 0x49, 0x89, 0xfc, 0xbf, 0x18, 0x00, 0x00, 0x00, 0x49, 0x89, 0xd5, 0x49, 0x89, 0xf6, 0xe8, 0xdf, 0xf2, 0x90, 0x01, 0xbf, 0x18, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc7, 0x40, 0x08}},
+    {0x47f2a0, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50, 0x49, 0x89, 0xfd, 0xbf, 0x10, 0x00, 0x00, 0x00, 0x49, 0x89, 0xd6, 0x49, 0x89, 0xf7, 0xe8, 0x7f, 0xd6, 0x4f, 0x01, 0xbf, 0x18, 0x00, 0x00, 0x00, 0x49, 0x89, 0xc4, 0x48, 0xc7, 0x40, 0x08, 0x00, 0x00, 0x00}},
+    {0x5a5da0, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50, 0x49, 0x89, 0xfd, 0xbf, 0x10, 0x00, 0x00, 0x00, 0x49, 0x89, 0xd6, 0x49, 0x89, 0xf7, 0xe8, 0x7f, 0x6b, 0x3d, 0x01, 0xbf, 0x18, 0x00, 0x00, 0x00, 0x49, 0x89, 0xc4, 0x48, 0xc7, 0x40, 0x08, 0x00, 0x00, 0x00}},
+    {0x6f46c0, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x18, 0x49, 0x89, 0xff, 0xbf, 0x18, 0x00, 0x00, 0x00, 0x49, 0x89, 0xd6, 0x49, 0x89, 0xf5, 0xe8, 0x5c, 0x82, 0x28, 0x01, 0xbf, 0x18, 0x00, 0x00, 0x00, 0x49, 0x89, 0xc4, 0x48, 0xb9, 0xff, 0xff}}};
+/* That ShellCore: the last function at SHELL_CALLBACK, the others before it, each with its pointer. */
+static void shell_new_1440(void)
+{
+    shell_new(SHELL_PID, 0x4000000);
+    for (unsigned i = 0; i < 5; i++)
+    {
+        memcpy(shell_bytes(0x1000 + i * 0x1000), shell_1440[i].bytes, 48);
+        shell_set(SHELL_SLOT + 0x100 + i * 8, 0x1000 + i * 0x1000);
+    }
+    memcpy(shell_bytes(SHELL_CALLBACK), shell_1440[5].bytes, 48);
+    payload_new();
+    atomic_store(&shell_writes, 0);
+    atomic_store(&hook_matches, -1);
+    atomic_store(&hook_older, -1);
+    hook_described = 0;
+    CHECK(!unlink(DATA_DIR "/startup.log"));
+}
+static int found(int matches, int older, int pointers)
+{
+    EngineHook now = hook_now();
+    return now.matches == matches && now.older == older && now.pointers == pointers;
+}
+/* Nothing taken, nothing written, and the player is told. */
+static void hook_is_not_found(void)
+{
+    CHECK(gt7_engine_start() == ENGINE_FAILED && !gt7_engine_active() && !atomic_load(&shell_writes) && shell_pointer() == SHELL_CALLBACK);
+    CHECK(!strcmp(atomic_load(&hook_problem), not_found));
+}
+static void test_hook_1440(void)
+{
+    static const char older[] = "Hook: fits 4.00-10.00 0x11190 pointers=1 bytes 554889e541574156 41554154534883ec 184989ffbf180000 004989d64989f5e8 5c822801bf180000 004989c448b9ffff\n",
+                      newer[] = "Hook: fits 12.00+ 0x30000 pointers=0 bytes 554889e541574156 ";
+    static const uint32_t versions[] = {0x14000000, 0x14100000, 0x14200000, 0x14220000, 0x14230000, 0x14400005, 0x14420000};
+    /* The five others do not fit any signature. */
+    for (unsigned i = 0; i < 5; i++)
+        CHECK(!signature_fits(&signature_10, shell_1440[i].bytes) && !signature_fits(&signature_11, shell_1440[i].bytes) && !signature_fits(&signature_12, shell_1440[i].bytes));
+    for (unsigned i = 0; i < sizeof(versions) / sizeof(versions[0]); i++)
+    {
+        fake_firmware = versions[i];
+        shell_new_1440();
+        CHECK(!gt7_engine_start() && found(1, 1, 1));
+        hook_is_in();
+        CHECK(logged(older) == 1 && logged("Hook: fits") == 1 && !logged("Hook: candidate 0x") && logged("Bridge: using 4.00-10.00 and 12.00+ signatures") == 1);
+        launch_is_patched();
+        CHECK(!gt7_engine_stop());
+        hook_is_out();
+    }
+    /* A function with the other signature beside it, wherever it is: nobody can tell. The report has both first, then the five. */
+    shell_new_1440();
+    memcpy(shell_bytes(0x30000), callback_12, sizeof(callback_12));
+    hook_is_not_found();
+    CHECK(found(2, 1, 0) && logged(older) == 1 && logged(newer) == 1 && logged("Hook: fits") == 2 && logged("Hook: candidate 0x") == 5);
+    CHECK(logged("Hook: ShellCore size=0x200000") == 1 && logged("Hook: candidates looked at: 5 ") == 1);
+    /* Once is enough, as long as the answer is the same. */
+    hook_is_not_found();
+    CHECK(logged("Hook: fits") == 2 && logged("Hook: candidate 0x") == 5);
+    /* The same signature twice, the second one before the callback. */
+    shell_new_1440();
+    memcpy(shell_bytes(0x9000), callback_10, sizeof(callback_10));
+    shell_set(SHELL_SLOT + 0x200, 0x9000);
+    hook_is_not_found();
+    CHECK(found(2, 2, 0) && logged("Hook: fits 4.00-10.00 0x9000 pointers=1 ") == 1 && logged(older) == 1 && logged("Hook: candidate 0x") == 5);
+    /* Two pointers to it. */
+    shell_new_1440();
+    shell_set(SHELL_SLOT + 0x200, SHELL_CALLBACK);
+    hook_is_not_found();
+    CHECK(found(1, 1, 2) && logged("Hook: fits 4.00-10.00 0x11190 pointers=2 ") == 1 && logged("Hook: candidate 0x") == 5);
+    /* No pointer: somebody else may have it. */
+    shell_new_1440();
+    shell_set(SHELL_SLOT, 0x20000);
+    CHECK(gt7_engine_start() == ENGINE_OTHER && !gt7_engine_active() && !atomic_load(&shell_writes) && found(1, 1, 0));
+    CHECK(logged("Hook: fits 4.00-10.00 0x11190 pointers=0 ") == 1);
+    /* It fits neither, and there are more of the others than the report has room for. */
+    shell_new_1440();
+    shell_bytes(SHELL_CALLBACK)[30] ^= 1; /* mov r12, rsi, as from 12.00 on, but with the first argument in r15 */
+    hook_is_not_found();
+    CHECK(found(0, 0, 0) && !logged("Hook: fits") && logged("Hook: candidate 0x") == 6);
+    /* Seven fit: all counted, five shown. */
+    shell_new_1440();
+    for (unsigned i = 0; i < 6; i++)
+        memcpy(shell_bytes(0x40000 + i * 0x1000), callback_10, sizeof(callback_10));
+    hook_is_not_found();
+    CHECK(found(7, 7, 0) && logged("Hook: fits") == 5 && logged(older) == 1);
+    /* Below 14.00 this ShellCore is what it was: not known from 12.00 on and on 11.xx, and one kind counts. */
+    static const uint32_t below[] = {0x11000000, 0x11600000, 0x12000000, 0x13000000, 0x13600000};
+    for (unsigned i = 0; i < sizeof(below) / sizeof(below[0]); i++)
+    {
+        fake_firmware = below[i];
+        shell_new_1440();
+        hook_is_not_found();
+        CHECK(found(0, -1, 0) && !logged("Hook: fits") && logged("Hook: candidate 0x") == 6 && logged("Hook: candidate 0x11190 ") == 1 && !logged("and 12.00+"));
+    }
+    /* And with both signatures the one of the firmware is taken, as before. */
+    for (unsigned i = 0; i < 2; i++)
+    {
+        fake_firmware = i ? 0x13600000 : 0x10000000;
+        shell_new_1440();
+        if (i)
+        {
+            memcpy(shell_bytes(0x30000), shell_1440[5].bytes, 48);
+            memcpy(shell_bytes(SHELL_CALLBACK), callback_12, sizeof(callback_12));
+        }
+        else
+            memcpy(shell_bytes(0x30000), callback_12, sizeof(callback_12));
+        CHECK(!gt7_engine_start() && found(1, -1, 1) && !logged("Hook: fits"));
+        hook_is_in();
+        CHECK(!gt7_engine_stop());
+    }
+}
 /* The callback is looked for by its bytes: in with the ones of the firmware, and out, with nothing written and a clear
  * word, with any others. */
 static void test_hook_firmware(void)
@@ -587,9 +709,10 @@ static void test_hook_firmware(void)
         payload_new();
         atomic_store(&shell_writes, 0);
         int started = gt7_engine_start();
-        if (shell_callback == fits)
+        int both = fake_firmware >= 0x14000000; /* the bytes of 4.00-10.00 count there, too */
+        if (shell_callback == fits || (both && shell_callback == callback_10))
         {
-            CHECK(!started && hook_now().matches == 1 && hook_now().pointers == 1);
+            CHECK(!started && hook_now().matches == 1 && hook_now().older == (both ? shell_callback == callback_10 : -1) && hook_now().pointers == 1);
             hook_is_in();
             launch_is_patched();
             CHECK(!gt7_engine_stop());
@@ -631,6 +754,8 @@ static void test_hook(void)
     CHECK(overlay_look(title_id(), OVERLAY_START) && !strcmp(hook_now().problem, OVERLAY_CHANGED("internal drive")));
     CHECK(!system("rm -rf build/overlay") && !*hook_now().problem);
     test_hook_firmware();
+    test_hook_1440();
+    fake_firmware = 0x13000000;
     test_hook_lost();
     test_hook_left();
     test_hook_refused();

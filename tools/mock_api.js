@@ -46,7 +46,7 @@ function newState() {
     const uid = '1a2b3c4d', kinds = ['auto', 'import', 'manual', 'auto', 'auto', 'auto', 'kept', 'manual', 'damaged', 'auto', 'auto', ''];
     return {
         drop: false, failJob: '', refuse: '', slow: 1, startGame: true, startStage: 'saved patches applied', hookReports: true, looksLate: false, cut: [], marks: [], made: 0, revision: 1000, lose: '', scan: null,
-        status: {version: '1.1.0', title: 'PPSA01317', token: 'a'.repeat(32), engineRunning: true, engineActive: true, gameRunning: 0, message: 'Ready.',
+        status: {version: '1.1.1-test2', title: 'PPSA01317', token: 'a'.repeat(32), engineRunning: true, engineActive: true, gameRunning: 0, message: 'Ready.',
             launch: {requests: 0, pid: 0, stage: 'waiting for a launch request', failed: ''},
             hook: {state: 'in', address: '0x567868c0', locked: true, repairs: 0, problem: ''},
             config: {patches: ['offline_mode', 'opening_movie_skip', 'clock_fix'], preset: 0, units: 0, language: -1, country: -1, speed: 0, mass: 0, power: 2, torque: 2, temperature: 1, autostart: 1, aspect: -1, important: 1, career_check: 1},
