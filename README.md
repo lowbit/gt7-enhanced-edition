@@ -35,7 +35,7 @@ with events, cars and 5,000,000 Cr. Both say so before you switch them on.
   at the name of the package or game folder you installed: it is usually in it. `PPSA01316` is new here, and nobody has it
   running yet: a report helps.
 - An original copy, from disc or from the PlayStation Store, works as it is, with 1.0.1 or newer.
-- If your copy already has an offline patch in its files, [clean it](docs/help.md#clean-older-game-files) first,
+- If your copy already has another GT7 mod in its files, made by someone else, [clean it](docs/help.md#clean-older-game-files) first,
   right on the PS5 with ShadowMountPlus on firmware 13.00 to 13.60, or on a PC.
 - **The `eboot.bin` has to be in the game itself,** in the package or the game folder, not in a `backports` folder of
   ShadowMountPlus or Kraken Mount. On firmware 10.20 a PS5 switched itself off with a clean one there and patches on top, so
@@ -43,15 +43,15 @@ with events, cars and 5,000,000 Cr. Both say so before you switch them on.
   there, another one (a **backport** for older firmware) may not.
 
 It checks the game at every start. When a place it looks at does not hold the game's own bytes, GT7 is closed a few
-seconds after its start, and a notification says so. The reason can be an old offline patch in the files, and such a patch can empty your online career.
+seconds after its start, and a notification says so. The reason can be another GT7 mod in the files, made by someone else, and such a mod can empty your online career.
 
 ## New in 1.1.0
 
 - **Downshift at any speed:** an option in Extras, off by default.
-- **An old patched copy can be cleaned right on the PS5,** without a PC: `PPSA01317` on firmware 13.00 to 13.60, with
-  ShadowMountPlus. Nobody has tried it yet with a really patched copy.
-- **A GT7 with an old patch in its files is closed** a few seconds after its start. 1.0.1 let it run without patches, and
-  such a patch can empty your online career.
+- **A copy with another GT7 mod in its files can be cleaned right on the PS5,** without a PC: `PPSA01317` on firmware 13.00 to 13.60, with
+  ShadowMountPlus. Nobody has tried it yet with such a copy.
+- **A GT7 with another mod in its files, made by someone else, is closed** a few seconds after its start. 1.0.1 let it run without patches, and
+  such a mod can empty your online career.
 - **An `eboot.bin` in a `backports` folder** can keep the patches out now: below firmware 13.00 any, from 13.00 on one that
   is neither clean nor an original copy's.
 - **Firmware 9.60 to 11.60, firmware 14 and `PPSA01316`** are new.
@@ -225,7 +225,7 @@ Offline, GT7 does not let you sell cars, only discard them.
 - "GT7's eboot.bin is in a backports folder", or "A backports folder has an eboot.bin that GT7 EE does not know": see
   [help](docs/help.md#an-ebootbin-in-a-backports-folder).
 - "This GT7 is not the copy that GT7 EE knows": it was closed to protect your online career.
-  [What to do](docs/help.md#this-gt7-is-not-the-copy-that-gt7-ee-knows). With an old offline patch in the files: **Start
+  [What to do](docs/help.md#this-gt7-is-not-the-copy-that-gt7-ee-knows). With another GT7 mod in the files: **Start
   GT7** on the page, then **Clean the files**.
 - "GT7 runs without patches": the notification and the page name the patch and the reason.
 - "Something else handles the start of games", or port 7210 is in use: another patch payload is loaded, or was. Restart the

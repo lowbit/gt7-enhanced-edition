@@ -52,24 +52,24 @@ from 1.0.1:
 - **Firmware 14:** 1.0.1 did nothing there, now the patches go in. Copy your saves before the first start.
 
 **Do you want GT7 to start as without GT7 EE?** Take it out of the autoload and restart the PS5. Settings, careers and
-backups stay, but the offline career needs GT7 EE. Copy your saves first when an old patch is in the files: then nothing
+backups stay, but the offline career needs GT7 EE. Copy your saves first when another GT7 mod is in the files: then nothing
 protects your online career from it.
 
 ## This GT7 is not the copy that GT7 EE knows
 
 Some places in the game hold neither the bytes of the clean 01.710.000 nor those of an original copy, from disc or from the
-PlayStation Store: 1.0.1 and newer take both. An old offline patch looks like that, and it can empty your online career. So
+PlayStation Store: 1.0.1 and newer take both. Another GT7 mod, made by someone else, looks like that, and it can empty your online career. So
 GT7 is closed a few seconds after its start, which is meant to be before it opens the online save. It
 can be one of three things. Go through them in this order:
 
 1. **Another GT7 payload was loaded since the PS5 was started**, for example a local GT7 server. It can change the game in memory at every start. Take it out of the autoload, restart the PS5 and load only GT7 EE.
-2. **The game files have an old patch in them.** The [file cleaner](#clean-older-game-files) finds out and makes them clean
+2. **The game files have another GT7 mod in them,** made by someone else. The [file cleaner](#clean-older-game-files) finds out and makes them clean
    again, on firmware 13.00 to 13.60 right on the PS5. Such a copy works by itself, and without GT7 EE nothing stops it.
 3. **Neither: GT7 EE does not know this copy yet**, for example a backport by somebody else. Please send the
    [report](#report-a-problem). It says which places differ and what is there.
 
 To play such a copy all the same, take GT7 EE out of the autoload and restart the PS5. Then GT7 starts as before, and
-nothing protects the online career from an old patch in the files: copy your saves first.
+nothing protects the online career from another GT7 mod in the files: copy your saves first.
 
 ## An eboot.bin in a backports folder
 
@@ -80,10 +80,10 @@ it is and says so:
 
 - **Below firmware 13.00** with any `eboot.bin` for GT7 in such a folder, also a clean one.
 - **From 13.00 on** only with one that it does not know, so neither the clean one nor an original copy's, for example a
-  backport for older firmware. GT7 EE then looks at the places that an old offline patch changes. Is one of them changed, GT7 is closed a few seconds after its start, as
+  backport for older firmware. GT7 EE then looks at the places that other GT7 mods change. Is one of them changed, GT7 is closed a few seconds after its start, as
   [above](#this-gt7-is-not-the-copy-that-gt7-ee-knows). Else it runs, without patches.
 
-Below 13.00 GT7 is not looked at then, and not closed. If that `eboot.bin` has an old offline patch in it, the patch works and
+Below 13.00 GT7 is not looked at then, and not closed. If that `eboot.bin` has another GT7 mod in it, that mod works and
 can empty your online career: do not play with it.
 
 What to do:
@@ -97,8 +97,8 @@ What to do:
 3. Restart the PS5, or start GT7 from the page.
 
 "A drive took too long to answer": a start of GT7 waits 5 seconds for the look into these folders. Below firmware 13.00 GT7
-is closed after that, because nobody can tell what is on that drive. From 13.00 on GT7 EE looks at the places that an old
-offline patch changes: is one of them changed, GT7 is closed there, too, else it runs without patches. A USB drive that was
+is closed after that, because nobody can tell what is on that drive. From 13.00 on GT7 EE looks at the places that other
+GT7 mods change: is one of them changed, GT7 is closed there, too, else it runs without patches. A USB drive that was
 asleep is the usual reason. Close GT7, wait a moment and start it again. Does it come each time, unplug the drive.
 
 ## Report a problem
@@ -128,7 +128,7 @@ the PS5 under Settings, Network, Connection Status, View Connection Status: "IPv
 
 ## Clean older game files
 
-GT7 EE closes a copy of GT7 that was patched for offline play before. The file cleaner makes the clean files out of your own
+GT7 EE closes a copy of GT7 that has another mod in its files, made by someone else. The file cleaner makes the clean files out of your own
 ones. It recognises them by their SHA-256; when it does not know one, it changes nothing. An original copy, from disc or
 from the PlayStation Store, has nothing to clean and works as it is.
 
@@ -159,6 +159,6 @@ package, an image and a folder:
 ZIP over the game folder; keep a backup of the old files. For an installed package or an image, build it again with these
 files. Only from firmware 13.00 on they may also go into ShadowMountPlus' `backports/PPSA01317` folder. Nothing is uploaded.
 
-The list of old files in it has cleaned one real patched copy, on a PC. The way on the PS5 is new: it was
-tested on firmware 13.00 with a clean copy that was treated as an old one, and nobody has tried it yet with a really patched
-one.
+The list of old files in it has cleaned one real copy with such a mod, on a PC. The way on the PS5 is new: it was
+tested on firmware 13.00 with a clean copy that was treated as a changed one, and nobody has tried it yet with a really
+changed one.
