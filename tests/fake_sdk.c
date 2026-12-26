@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
@@ -30,6 +31,9 @@ atomic_int fake_walks_fail, fake_walks_silent;
 atomic_int fake_shell_pid = SHELL_PID, fake_shell_silent, fake_game_silent, fake_locks_fail, fake_no_kstuff, fake_lock_noise, fake_lock_calls;
 uintptr_t fake_watched[2];
 atomic_uint fake_watched_reads;
+uintptr_t fake_kept[2];
+atomic_int fake_kept_reads;
+atomic_uint fake_kept_gives, fake_kept_takes, fake_direct, fake_reads;
 void (*fake_shell_written)(uintptr_t);
 atomic_int fake_game_pid, fake_write_fails, fake_write_fails_from, fake_writes;
 
@@ -109,11 +113,18 @@ int fake_rights_ok(void)
     return authid == OWN_AUTHID && !memcmp(caps, own_caps, sizeof(caps));
 }
 
+static void touched(intptr_t address)
+{
+    uint64_t at = (uint64_t)address - (uint64_t)physical;
+    if ((at >= 2 * GB && at < 3 * GB) || (at >= 0x12000 && at < 0x14000))
+        atomic_fetch_add(&fake_direct, 1);
+}
 uint32_t fake_firmware = 0x13000000;
 uint32_t kernel_get_fw_version(void) { return fake_firmware; }
 int32_t kernel_copyin(const void *from, intptr_t to, size_t size)
 {
     enter();
+    touched(to);
     int n = atomic_fetch_add(&fake_writes, 1) + 1, from_n = atomic_load(&fake_write_fails_from);
     if ((from_n && n >= from_n) || n == atomic_load(&fake_write_fails))
         return leave(-1);
@@ -126,6 +137,7 @@ int32_t kernel_copyin(const void *from, intptr_t to, size_t size)
 int32_t kernel_copyout(intptr_t from, void *to, size_t size)
 {
     enter();
+    touched(from);
     memcpy(to, (void *)from, size);
     return leave(0);
 }
@@ -134,6 +146,7 @@ uint64_t kernel_getlong(intptr_t address)
 {
     uint64_t value;
     enter();
+    touched(address);
     memcpy(&value, (void *)address, 8);
     leave(0);
     return value;
@@ -281,6 +294,17 @@ int mdbg_copyout(pid_t pid, intptr_t from, void *to, size_t size)
         ok = atomic_load(&fake_game_silent) > 1 && atomic_fetch_sub(&fake_game_silent, 1);
     if (slot > 0 && (uintptr_t)from == fake_unreadable)
         ok = 0;
+    if (slot > 0)
+        atomic_fetch_add(&fake_reads, 1);
+    if (ok && slot && (uintptr_t)from < fake_kept[1] && (uintptr_t)from + size > fake_kept[0] && atomic_load(&fake_kept_reads))
+    {
+        if (atomic_load(&fake_kept_reads) > 0)
+            atomic_fetch_sub(&fake_kept_reads, 1);
+        if (atomic_load(&fake_kept_takes))
+            nanosleep(&(struct timespec){.tv_nsec = (long)atomic_load(&fake_kept_takes) * 1000}, NULL);
+        if (size > atomic_load(&fake_kept_gives))
+            size = atomic_load(&fake_kept_gives);
+    }
     if (ok)
         memcpy(to, fake_memory(slot ? pid : SHELL_PID, (uintptr_t)from), size);
     sched_yield();

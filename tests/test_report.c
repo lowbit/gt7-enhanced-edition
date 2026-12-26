@@ -41,7 +41,7 @@ static void none_of_them(void)
 }
 
 static LaunchCheck check;
-static EngineHook hook = {.state = "in", .problem = "", .locked = 1, .matches = 1, .pointers = 1};
+static EngineHook hook = {.state = "in", .problem = "", .locked = 1, .matches = 1, .older = -1, .pointers = 1};
 static Config config;
 static ReportFacts facts(void)
 {
@@ -74,7 +74,7 @@ static void test_content(void)
     assert(has("Turned on: offline_mode ") && has(" clock_fix") && has(" career_check\n") && has("\nDealers: usual list, GT7 reaches /data, file 183983 bytes\n"));
     assert(has("Hook: in, locked, callback found 1 times, pointer 1 times\neboot.bin in a backports folder: none\nOther GT7 payloads: none; other payloads: 4\n") && !has("Address:"));
     ReportFacts f = facts();
-    hook = (EngineHook){.state = "out", .problem = "The launch hook could not be set up on this firmware", .repairs = 2, .matches = 0};
+    hook = (EngineHook){.state = "out", .problem = "The launch hook could not be set up on this firmware", .repairs = 2, .matches = 0, .older = -1};
     check.base = 0x119d8000;
     f.title = "PPSA01316";
     f.firmware = 0x1422;
@@ -85,6 +85,18 @@ static void test_content(void)
     write_report(f);
     assert(has("Firmware: 14.22, not in the tables\n") && has("Game: PPSA01316 01.720.000\n") && has("Address: 0x119d8000\n") && has("GT7 is running: not known\n") && has("could not be read\n"));
     assert(has("Hook: out, put in again 2 times, callback found 0 times, pointer 0 times. The launch hook could not be set up on this firmware\n"));
+    assert(!has("Code of GT7"));
+    check.code_places = 6;
+    check.code_kept = 1;
+    write_report(f);
+    assert(has("Address: 0x119d8000\nCode of GT7: 0 of 6 places could be read, locked by the PS5 (disc or PS Store copy on firmware 14)\nPlaces: "));
+    check.code_kept = 0;
+    check.code_read = 6;
+    write_report(f);
+    assert(has("\nCode of GT7: 6 of 6 places could be read\nPlaces: "));
+    hook = (EngineHook){.state = "out", .problem = "", .matches = 2, .older = 1, .pointers = 0};
+    write_report(f);
+    assert(has("Hook: out, callback found 2 times (1 like 4.00-10.00, 1 like 12.00+), pointer 0 times\n"));
     /* The version comes from the system: only a version gets in. */
     for (const char *const *odd = (const char *const[]){"Player One", "192.168.0.44", "10.0.0.7", "01.7 x", NULL}; *odd; odd++)
     {
@@ -164,6 +176,28 @@ static void test_startup_log(void)
             none_of_them();
             assert(has("(1 more lines"));
         }
+}
+
+/* The most that a search on 14.x writes has room, with what comes from the time before: what fits is at the top of it. */
+static void test_search(void)
+{
+    char lines[8192];
+    size_t n = (size_t)snprintf(lines, sizeof(lines), "GT7 Enhanced Edition 1.1.1-test1 main reached; firmware=14400005; web socket listening on 7210\nIcon: checking installation\n"
+                                                      "Icon: only on request on this firmware\nBridge: using 4.00-10.00 and 12.00+ signatures\n");
+    for (unsigned i = 0; i < 16; i++)
+    {
+        n += (size_t)snprintf(lines + n, sizeof(lines) - n, "Hook: %s 0x12f46%02x pointers=12 bytes", i < 5 ? "fits 4.00-10.00" : i < 10 ? "fits 12.00+" : "candidate", i);
+        for (unsigned j = 0; j < 6; j++)
+            n += (size_t)snprintf(lines + n, sizeof(lines) - n, " 554889e5415741%02x", j);
+        n += (size_t)snprintf(lines + n, sizeof(lines) - n, "\n%s", i == 9 ? "Hook: ShellCore size=0x22dc000 table=0x1a3f7c8 size=0x30de94\n" : "");
+    }
+    snprintf(lines + n, sizeof(lines) - n, "Hook: candidates looked at: 32 (0x20)\n");
+    put("startup.log", lines);
+    put("startup-before.log", lines);
+    write_report(facts());
+    char *log = strstr(text, "\nLog, last lines (0 more");
+    assert(log && strstr(log, "\nHook: fits 4.00-10.00 0x12f4600 pointers=12 bytes 554889e541574100 ") && strstr(log, "\nHook: fits 12.00+ 0x12f4609 ") && strstr(log, "\nHook: candidate 0x12f460f ") && strstr(log, "candidates looked at: 32"));
+    put("startup-before.log", "");
 }
 
 /* What the payload wrote before the console was started anew: a few lines, only the known ones. */
@@ -264,6 +298,7 @@ int main(void)
     test_content();
     test_settings();
     test_startup_log();
+    test_search();
     test_log_before();
     test_other_logs();
     test_starts();

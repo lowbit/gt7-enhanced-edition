@@ -116,7 +116,7 @@ static const char *phase = "";
 static char reply[4096];
 static enum { NO_FAULT, CRASH, FAILS_FROM, FAILS_ONCE } fault_mode;
 static int fault_at, fault_count;
-static _Atomic int game, mounter, stop, used, notes, failures_told, no_space, slow;
+static _Atomic int game, mounter, stop, used, notes, failures_told, clean_told, no_space, slow;
 static uint32_t firmware;
 static const char *spoiled; /* a new file in which the drive changes a byte */
 static const char *title = "PPSA01317";
@@ -153,6 +153,7 @@ void save_rights_end(void) {}
 void notify(const char *format, ...)
 {
     failures_told += !strcmp(format, "GT7 EE: The files could not be cleaned. The GT7 EE page says why.");
+    clean_told += !strncmp(format, "GT7 EE: The files of GT7 are clean already.", 43);
     notes++;
 }
 int getfsstat(struct statfs *list, long size, int flags)
@@ -224,13 +225,14 @@ static const char *refused(void) { return refusal; }
 static const CleanerCalls calls = {is_game, is_mounter, is_stop, refused, start_game, game_fits, close_game};
 
 /* The made-up game: a library that was clean all the time, one shorter by a new
- * signature, and the program, known in two old forms. */
+ * signature, and the program, known in two old forms. Both of these also as another
+ * copy has them: as long as the clean file and changed in places of its own. */
 #define FILES 3
-static uint8_t *clean[FILES], *old[FILES];
-static CleanRecord records[FILES][4];
-static uint8_t *fixes[FILES];
-static CleanInput inputs[FILES][2];
-CleanFile clean_files[FILES] = {{"logi.prx", 70001, {0}, inputs[0], 1}, {"sce_module/libc.prx", 66000, {0}, inputs[1], 1}, {"eboot.bin", 0, {0}, inputs[2], 2}};
+static uint8_t *clean[FILES], *old[FILES], *second[FILES];
+static CleanRecord records[FILES][4], second_records[FILES][3];
+static uint8_t *fixes[FILES], *second_fixes[FILES];
+static CleanInput inputs[FILES][3];
+CleanFile clean_files[FILES] = {{"logi.prx", 70001, {0}, inputs[0], 1}, {"sce_module/libc.prx", 66000, {0}, inputs[1], 3}, {"eboot.bin", 0, {0}, inputs[2], 3}};
 const unsigned clean_file_count = FILES;
 const char clean_files_title[] = "PPSA01317";
 
@@ -279,6 +281,22 @@ static void make_game(void)
         memcpy(old[f], "\x4f\x15\x3d\x1d", 4);
         inputs[f][1] = (CleanInput){size, 0, {0}, records[f], 4, fixes[f]};
         sum_of(old[f], size, inputs[f][1].sha256);
+        /* Another copy: the PS5's mark, a place across two pieces, the end. */
+        uint32_t there[3] = {0, 65536 - 3, size - 16}, long_[3] = {4, 9, 15};
+        second[f] = malloc(size);
+        second_fixes[f] = malloc(100);
+        memcpy(second[f], clean[f], size);
+        from = 0;
+        for (unsigned r = 0; r < 3; r++)
+        {
+            second_records[f][r] = (CleanRecord){there[r], long_[r], from};
+            memcpy(second_fixes[f] + from, clean[f] + there[r], long_[r]);
+            memset(second[f] + there[r], 0xdd, long_[r]);
+            from += long_[r];
+        }
+        memcpy(second[f], "\x54\x14\xf5\xee", 4);
+        inputs[f][2] = (CleanInput){size, 0, {0}, second_records[f], 3, second_fixes[f]};
+        sum_of(second[f], size, inputs[f][2].sha256);
     }
     free(program);
 }
@@ -468,20 +486,56 @@ int main(void)
             CHECK(is("failed") && strstr(reply, "no clean files"));
         }
 
+    /* The other copy that is known, as a package has it and with the older mark. One byte that differs from it, and it is not known. */
+    phase = "second copy";
+    for (int way = 0; way < 4; way++)
+    {
+        new_console(way % 2);
+        for (unsigned f = 1; f < FILES; f++)
+        {
+            char path[300];
+            snprintf(path, sizeof(path), APP0 "/%s", clean_files[f].path);
+            unlink(path);
+            memcpy(second[f], way % 2 ? "\x54\x14\xf5\xee" : "\x4f\x15\x3d\x1d", 4);
+            second[f][61] ^= way > 1;
+            put(path, second[f], clean_files[f].size);
+            second[f][61] ^= way > 1;
+        }
+        other_files();
+        listed(before, BACKPORTS);
+        listed(app, APP0);
+        load();
+        run();
+        if (way > 1)
+            CHECK(is("failed") && strstr(reply, "does not know this copy of GT7 yet (eboot.bin)") && !strcmp(listed(after, BACKPORTS), before));
+        else
+        {
+            CHECK(is("done") && complete(OURS) && holds(OURS "/fakelib/libSceAgc.sprx", "a backport", 10));
+            CHECK(!cleaner_undo());
+            wait_end();
+            CHECK(is("undone") && !strcmp(listed(after, BACKPORTS), before));
+        }
+        sandbox(1);
+        CHECK(!strcmp(listed(app_after, APP0), app));
+    }
+
     phase = "clean copy";
     new_console(0);
     put(APP0 "/sce_module/libc.prx", clean[1], clean_files[1].size);
     put(APP0 "/eboot.bin", clean[2], clean_files[2].size);
     load();
+    notes = clean_told = 0;
     run();
     CHECK(is("clean") && starts == 1 && strstr(reply, "\"kind\":\"clean\"") && access(OURS, F_OK) && !game);
+    CHECK(clean_told == 1 && notes == 1); /* GT7 was closed: said on the PS5, once */
 
     phase = "GT7 fits";
     new_console(0);
     start_ends = FITS;
     load();
+    notes = 0;
     run();
-    CHECK(is("clean") && game && access(OURS, F_OK) && !strstr(reply, "kind"));
+    CHECK(is("clean") && game && access(OURS, F_OK) && !strstr(reply, "kind") && !notes); /* the launch engine says that the patches are in */
     /* A start that is not for the cleaner copies nothing and is not held up. */
     double began = now();
     CHECK(!cleaner_before_close(3000));
@@ -579,7 +633,7 @@ int main(void)
     listed(before, BACKPORTS);
     load();
     run();
-    CHECK(is("failed") && strstr(reply, "sce_module/libc.prx is not a file the cleaner knows") && strstr(reply, "\"kind\":\"unsupported\",\"size\":14") && strstr(reply, "\"kind\":\"old\""));
+    CHECK(is("failed") && strstr(reply, "does not know this copy of GT7 yet (sce_module/libc.prx), so nothing was changed") && strstr(reply, "\"kind\":\"unsupported\",\"size\":14") && strstr(reply, "\"kind\":\"old\""));
     CHECK(!strcmp(listed(after, BACKPORTS), before) && access(DATA_DIR "/cleaner/new", F_OK) && failures_told == 1);
     /* An original copy's eboot.bin: named as such. With a part of its blocks it is any other one. */
     for (made_other = 2; made_other <= 10; made_other += 8)
@@ -588,7 +642,7 @@ int main(void)
         unlink(APP0 "/eboot.bin");
         made_program(APP0 "/eboot.bin", MADE_FAKE, -1, 0);
         run();
-        CHECK(is("failed") && strstr(reply, made_other == 10 ? "This is an original copy, there is nothing to clean" : "eboot.bin is not a file the cleaner knows"));
+        CHECK(is("failed") && strstr(reply, made_other == 10 ? "This is an original copy, there is nothing to clean" : "does not know this copy of GT7 yet (eboot.bin)"));
         CHECK(!strcmp(listed(after, BACKPORTS), before) && access(DATA_DIR "/cleaner/new", F_OK));
     }
     made_other = 0;

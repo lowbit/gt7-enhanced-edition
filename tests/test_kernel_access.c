@@ -1243,6 +1243,236 @@ static void test_closing(void)
     atomic_store(&changed_places, 0);
     launch_is_patched();
 }
+/* Firmware 14.x. A locked copy: reading says 0 and brings nothing. Not a byte goes in, nobody touches it past the
+ * debugger's call, and it runs on. */
+static void locked_start(int pid, unsigned code_read)
+{
+    static const char why[] = "locked by the PS5 on firmware 14 (disc or PS Store copy). Nothing went in, so Offline Mode is not on";
+    LaunchCheck check;
+    int found, locks = atomic_load(&fake_lock_calls), said = logged("the PS5 keeps its code locked");
+    uintptr_t base;
+    uint64_t before = image_hash();
+    double began = now();
+    atomic_store(&fake_direct, 0);
+    CHECK(!take_start(pid) && now() - began < 4);
+    CHECK(!atomic_load(&kills) && atomic_load(&fake_game_pid) == pid && !changed_copy && !half_patched);
+    CHECK(image_hash() == before && !atomic_load(&fake_direct) && atomic_load(&fake_lock_calls) == locks && !atomic_load(&looks));
+    CHECK(fake_rights(pid, GAME_BASE + LIVE_BOOT_RVA) == 5);
+    CHECK(stage_text("GT7 is locked by the PS5") && strstr(launch_failure, why) && strstr(notified, why) && strstr(notified, "GT7 runs unchanged"));
+    CHECK(!strstr(notified, "page says") && !strstr(notified, "closed") && logged("the PS5 keeps its code locked") == said + 1);
+    gt7_engine_launch_check(&check);
+    CHECK(check.code_kept && check.code_places == CODE_PLACES && check.code_read == code_read && !check.count && !check.stopped && check.base == GAME_BASE);
+    /* Nor does anybody later: Balance, the camera, the career watch. Also not when the code can be read then. */
+    for (int later = 0; later < 2; later++)
+    {
+        CHECK(gt7_game_pid(&found, &base) && gt7_game_write(pid, GAME_BASE + CAREER_DATA_RVA, &before, 8) && gt7_game_make_executable(pid, GAME_BASE + 0x7100000, 8));
+        CHECK(!gt7_engine_launch_fits(pid) && image_hash() == before && !atomic_load(&fake_direct));
+        atomic_store(&fake_kept_reads, later ? -1 : 0);
+    }
+}
+static void *comes_later(void *milliseconds)
+{
+    __real_usleep((unsigned)(uintptr_t)milliseconds * 1000);
+    atomic_store(&fake_kept_reads, 0);
+    return NULL;
+}
+static void test_locked(void)
+{
+    static const uint32_t firmwares[] = {0x14000000, 0x14100000, 0x14230000, 0x14400000, 0x14420000};
+    static const int kinds[] = {0, CHANGED_ALL}; /* what a comparison would say, if there was one */
+    unsigned char *memory, data[64], was_data[64];
+    Config was, c;
+    int pid, found;
+    uintptr_t base;
+    EngineHook h;
+    CHECK(!load_config(state_root, &was));
+    fake_kept[0] = GAME_BASE;
+    fake_kept[1] = GAME_BASE + GT7_CODE_SIZE;
+    /* The read itself: every byte comes, or none is taken. Also with bytes that are laid out for it, and when the code
+     * is there only at the second time. */
+    fake_firmware = 0x14400000;
+    pid = start_game();
+    memory = fake_memory(pid, GAME_BASE + 0x1000);
+    atomic_store(&code_given, pid); /* nobody else looks meanwhile */
+    for (unsigned i = 0; i < sizeof(data); i++)
+        memory[i] = i % 3 == 0 ? 0xd6 : i % 3 == 1 ? 0x29 : (unsigned char)i;
+    memset(was_data, 0x77, sizeof(was_data));
+    for (size_t size = 1; size <= sizeof(data); size++)
+        for (unsigned gives = 0; gives <= size; gives++)
+            for (int kept_for = 0; kept_for < 2; kept_for++)
+            {
+                memset(data, 0x77, sizeof(data));
+                atomic_store(&fake_kept_gives, gives);
+                atomic_store(&fake_kept_reads, kept_for ? 1 : -1);
+                /* One that came only the second time and looks like the bytes laid out then is not believed: the next look has it. */
+                int r = read_mem(pid, GAME_BASE + 0x1000, data, size), comes = kept_for || gives == size;
+                for (size_t i = gives; i < size; i++)
+                    comes &= memory[i] != 0x29;
+                CHECK(r == (comes ? 0 : KEPT_BACK) && !memcmp(data, comes ? memory : was_data, size) && !memcmp(data + size, was_data, sizeof(data) - size));
+            }
+    atomic_store(&fake_kept_gives, 0);
+    atomic_store(&fake_kept_reads, -1);
+    /* The last door: whoever writes there is refused, in code that is kept back only later, too. */
+    atomic_store(&fake_direct, 0);
+    CHECK(write_mem(pid, GAME_BASE + 0x1000, data, 8) && verified_write(pid, GAME_BASE + 0x1000, data, 8) && !atomic_load(&fake_direct));
+    fake_firmware = 0x13600000;
+    memset(data, 0x77, sizeof(data));
+    unsigned reads_before = atomic_load(&fake_reads);
+    CHECK(!read_mem(pid, GAME_BASE + 0x1000, data, 8) && !memcmp(data, was_data, 8) && atomic_load(&fake_reads) == reads_before + 1); /* below 14.00 as ever */
+
+    for (unsigned i = 0; i < 5; i++)
+        for (unsigned kind = 0; kind < 2; kind++)
+        {
+            fake_firmware = firmwares[i];
+            atomic_store(&changed_places, kinds[kind]);
+            locked_start(start_game(), 0);
+        }
+    /* Whatever is turned on, for the other title, and with a file in a backports folder. */
+    for (int way = 0; way < 6; way++)
+    {
+        char path[300], kept_path[310];
+        snprintf(path, sizeof(path), "%s/config.json", state_root);
+        snprintf(kept_path, sizeof(kept_path), "%s.kept", path);
+        c = was;
+        c.mask = way == 0 ? 0 : way == 1 ? c.mask & ~FEATURE_BIT(FEATURE_OFFLINE_MODE) : way == 2 ? c.mask | FEATURE_BIT(FEATURE_RACE_INFO_DISPLAY) | FEATURE_BIT(FEATURE_WHEEL_OFFSETS) : c.mask;
+        CHECK(!save_config(state_root, &c));
+        if (way == 3)
+            CHECK(!rename(path, kept_path) && !mkdir(path, 0700));
+        fake_title = way == 4 ? "PPSA01316" : "PPSA01317";
+        if (way == 5)
+            CHECK(!system("mkdir -p build/overlay/data/homebrew/backports/PPSA01317 && echo old > build/overlay/data/homebrew/backports/PPSA01317/eboot.bin"));
+        locked_start(start_game(), 0);
+        if (way == 3)
+            CHECK(!rmdir(path));
+        CHECK(!system("rm -rf build/overlay"));
+    }
+    fake_title = "PPSA01317";
+    title_choose(state_root);
+    CHECK(!strcmp(title_id(), "PPSA01317")); /* a locked copy does not become the chosen one */
+    CHECK(!save_config(state_root, &was));
+    /* Bytes that come only in part, and code that is locked only from some place on. */
+    for (unsigned gives = 1; gives < 16; gives += 7)
+    {
+        atomic_store(&fake_kept_gives, gives);
+        locked_start(start_game(), 0);
+    }
+    atomic_store(&fake_kept_gives, 0);
+    fake_kept[0] = GAME_BASE + 0x2000000;
+    locked_start(start_game(), 4);
+    fake_kept[0] = GAME_BASE;
+    fake_kept[1] = GAME_BASE + 0x1000000;
+    locked_start(start_game(), 3);
+    fake_unreadable = GAME_BASE + code_places[5]; /* an error behind it changes nothing */
+    locked_start(start_game(), 2);
+    fake_unreadable = 0;
+    fake_kept[1] = GAME_BASE + GT7_CODE_SIZE;
+    atomic_store(&changed_places, 0);
+
+    /* The code comes after so many empty reads, also in the middle of a look, or after so many ms: in time for the first
+     * question of the launch hook, or for the last one. */
+    static const struct
+    {
+        int reads, ms, first;
+    } whiles[] = {{1, 0, 1}, {12, 0, 1}, {61, 0, 1}, {-1, 100, 1}, {-1, 300, 1}, {-1, 800, 0}, {-1, 1500, 0}};
+    for (unsigned i = 0; i < sizeof(whiles) / sizeof(whiles[0]); i++)
+    {
+        int late = logged("its code came late");
+        pthread_t t;
+        pid = start_game();
+        atomic_store(&code_given, pid); /* the career watch takes none of these reads */
+        atomic_store(&fake_kept_reads, whiles[i].reads);
+        if (whiles[i].ms)
+            CHECK(!pthread_create(&t, NULL, comes_later, (void *)(uintptr_t)whiles[i].ms));
+        CHECK((whiles[i].first ? launch(pid) == 1 : !take_start(pid)) && !atomic_load(&fake_kept_reads) && atomic_load(&fake_game_pid) == pid && !atomic_load(&kills));
+        CHECK(image_hash() == clean_launch && stage_text("saved patches applied") && !*launch_failure && !gt7_game_pid(&found, &base) && found == pid);
+        if (whiles[i].ms)
+            pthread_join(t, NULL);
+        CHECK(logged("its code came late") == late + (whiles[i].reads != 1) && !launch_check.code_kept && launch_check.code_read == CODE_PLACES);
+    }
+    /* The first question of the launch hook does not say yet that GT7 is locked: the start still goes on. */
+    atomic_store(&fake_kept_reads, -1);
+    pid = start_game();
+    set_launch_failure("");
+    *notified = 0;
+    double asked = now();
+    CHECK(!launch(pid) && now() - asked >= 0.45 && stage_text("launch request received") && !*launch_failure && !*notified);
+    locked_start(pid, 0);
+    /* The wait counts the time, also when each read takes some: 12 of them are one look. */
+    atomic_store(&fake_kept_takes, 5000);
+    pid = start_game();
+    asked = now();
+    CHECK(!launch(pid) && now() - asked >= 0.45 && now() - asked < 0.9);
+    asked = now();
+    CHECK(!take_start(pid) && now() - asked < 3 && stage_text("GT7 is locked by the PS5"));
+    atomic_store(&fake_kept_takes, 0);
+    /* One place of the patches is kept back although the code around it came: said, nothing goes in. */
+    static PatchPlan plan;
+    CHECK(!build_patch_plan(&was, &plan));
+    for (size_t i = 0; i < plan.count; i += 97)
+    {
+        const PatchOperation *op = &plan.operations[i];
+        if (op->type == PATCH_OPERATION_CLOCK_FIX)
+            continue;
+        fake_kept[0] = op->address;
+        fake_kept[1] = op->address + op->length;
+        atomic_store(&fake_kept_reads, -1);
+        pid = start_game();
+        uint64_t before = image_hash();
+        atomic_store(&fake_direct, 0);
+        CHECK(!take_start(pid) && image_hash() == before && !atomic_load(&fake_direct) && !atomic_load(&kills) && atomic_load(&fake_game_pid) == pid);
+        CHECK(stage_text("patch write failed") && strstr(launch_failure, "could not be checked"));
+    }
+    atomic_store(&fake_kept_reads, 0);
+    fake_kept[0] = GAME_BASE;
+    fake_kept[1] = GAME_BASE + GT7_CODE_SIZE;
+    /* A copy that can be read goes in as ever, right after a locked one with the same number, and the other way round. */
+    for (unsigned i = 0; i < 5; i++)
+    {
+        int late = logged("its code came late");
+        fake_firmware = firmwares[i];
+        pid = start_game();
+        atomic_store(&fake_kept_reads, -1);
+        locked_start(pid, 0);
+        next_pid--;
+        atomic_store(&fake_kept_reads, 0);
+        CHECK(start_game() == pid);
+        unsigned reads_of = atomic_load(&fake_reads);
+        CHECK(launch(pid) == 1 && image_hash() == clean_launch && stage_text("saved patches applied") && !gt7_game_pid(&found, &base));
+        if (!i)
+            printf("a dump on 14.x: %u reads of GT7 at a start\n", atomic_load(&fake_reads) - reads_of);
+        CHECK(launch_check.code_read == CODE_PLACES && !launch_check.code_kept && logged("its code came late") == late);
+        next_pid--;
+        CHECK(start_game() == pid);
+        atomic_store(&fake_kept_reads, -1);
+        locked_start(pid, 0);
+        atomic_store(&fake_kept_reads, 0);
+    }
+    /* A place of that first look that fails for another reason changes nothing: who compares has the word. */
+    fake_unreadable = GAME_BASE + code_places[1];
+    CHECK(!take_start(pid = start_game()) && image_hash() == clean_launch && stage_text("saved patches applied") && !gt7_game_pid(&found, &base));
+    fake_unreadable = 0;
+    /* GT7 ran before the payload did: no start was reported. */
+    pid = start_game();
+    CHECK(!gt7_game_pid(&found, &base) && found == pid);
+    pid = start_game();
+    atomic_store(&fake_kept_reads, -1);
+    atomic_store(&fake_direct, 0);
+    CHECK(gt7_game_pid(&found, &base) && gt7_game_write(pid, GAME_BASE + 0x7100000, data, 8) && !atomic_load(&fake_direct));
+    /* Below 14.00 nobody asks: it is what is compared that counts, as before. */
+    fake_firmware = 0x13600000;
+    atomic_store(&fake_kept_reads, 0);
+    CHECK(!take_start(pid = start_game()) && image_hash() == clean_launch && !launch_check.code_places);
+    atomic_store(&fake_kept_reads, -1);
+    atomic_store(&changed_places, CHANGED_ALL);
+    CHECK(take_start(start_game()) > 0 && stage_text("closed: places of GT7 do not fit") && !launch_check.code_places);
+    atomic_store(&changed_places, 0);
+    atomic_store(&fake_kept_reads, 0);
+    fake_kept[1] = 0;
+    fake_firmware = 0x13000000;
+    gt7_engine_hook(&h);
+    CHECK(!strcmp(h.state, "in"));
+    launch_is_patched();
+}
 static int hooked(void)
 {
     uintptr_t value;
@@ -1283,6 +1513,7 @@ static void test_service(void)
     CHECK(!gt7_engine_ready() && !gt7_engine_start() && gt7_engine_ready() && hooked());
     test_unreported();
     test_closing();
+    test_locked();
     launch_is_patched();
     for (int i = 0; i < 3; i++)
     {

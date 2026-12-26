@@ -655,7 +655,7 @@ static int read_files(uint8_t *buffer, unsigned *old)
     ProgramResult program;
     if (unknown == (int)clean_file_count - 1 && !join(path, OLD_DIR, clean_files[unknown].path) && !program_compare(path, &program) && program.original)
         return fail("This is an original copy, there is nothing to clean. Nothing was changed. The report says why it does not fit.");
-    snprintf(text, sizeof(text), "%s is not a file the cleaner knows, so nothing was changed. The report says which one it is.", clean_files[unknown].path);
+    snprintf(text, sizeof(text), "The cleaner does not know this copy of GT7 yet (%s), so nothing was changed. Please send the report, then the copy can be added.", clean_files[unknown].path);
     return fail(text);
 }
 static int clean_copy(uint8_t *buffer)
@@ -701,6 +701,8 @@ static int clean_copy(uint8_t *buffer)
     if (!old)
     {
         set_state(CLEAN);
+        if (started) /* closed for not fitting; one that fits stays open, and the launch engine has said so */
+            notify("GT7 EE: The files of GT7 are clean already. Another payload may have changed the game. The GT7 EE page says what to do.");
         return 0;
     }
     set_state(RESTORING);

@@ -108,7 +108,11 @@ size_t gt7_parse_memory(const uint8_t *data, size_t len, const gt7_records *patt
 
 /* Did this save break off? A copy that did can go on with zeros where the rest
  * should be: the list then stops inside a record, which ends in a long run of
- * them. In whole saves no record ends in more than 71. */
+ * them. In the whole saves seen no record ends in more than 71. Offline play goes on in
+ * such a save and puts its driver and styles behind that record: the last
+ * record counts, and in front of those two the one before them, too. Not seen:
+ * a break that leaves less than 128 zeros or lies between two records, and one
+ * in the styles after offline play has written whole ones in their place. */
 int gt7_broken_off(const gt7_records *r);
 
 /* The names of the records an online career lacks, empty when it is whole. A

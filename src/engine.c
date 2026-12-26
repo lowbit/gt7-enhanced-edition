@@ -116,7 +116,8 @@ enum
     LAUNCH_OTHER_COPY,
     LAUNCH_OVERLAID,
     LAUNCH_CHANGED,
-    LAUNCH_UNSEEN
+    LAUNCH_UNSEEN,
+    LAUNCH_LOCKED
 };
 /* What did not go in at the last launch, "" when everything did. */
 static pthread_mutex_t launch_failure_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -148,7 +149,8 @@ static const char *const launch_stages[] = {
     "installing split wheel offsets",
     "saved patches applied", "all patches disabled", "closed: patches only in part",
     "the other copy of GT7", "a backports folder keeps the patches out",
-    STAGE_CHANGED, "closed: a drive did not answer"};
+    STAGE_CHANGED, "closed: a drive did not answer",
+    "GT7 is locked by the PS5"};
 static unsigned firmware_version(void);
 /* The public TitleDir registration entry point is available before firmware
  * 12.  On 12+ AppInstallAll must be bridged to ShellCore's internal TitleDir
@@ -246,7 +248,66 @@ static int stopped_swap(uintptr_t address, const void *expected, const void *dat
     sdk_unlock();
     return r;
 }
-static int read_mem(pid_t pid, uintptr_t address, void *data, size_t size) { return mdbg_copyout(pid, address, data, size); }
+#define KEPT_BACK 1
+/* 0, -1, or KEPT_BACK: from 14.00 on the console locks the code of a copy that Sony signed. Reading it then
+ * says 0 and leaves the buffer as it was, or the rest of it, and touching it through the direct map takes the
+ * console down. So GT7 is read over bytes that are known. When one of them is still there, it is read once more
+ * over others, and that is what counts. data is written only when all of it came. */
+static int read_mem(pid_t pid, uintptr_t address, void *data, size_t size)
+{
+    enum
+    {
+        FIRST = 0xd6, /* in no instruction, so seldom in the code */
+        SECOND = 0x29
+    };
+    if (firmware_version() < 0x1400 || pid == shell)
+        return mdbg_copyout(pid, address, data, size);
+    unsigned char *first = malloc(2 * size), *second = first + size, *all = first;
+    if (!first)
+        return -1;
+    memset(first, FIRST, size);
+    int r = mdbg_copyout(pid, address, first, size) ? -1 : 0;
+    if (!r && memchr(first, FIRST, size))
+    {
+        memset(all = second, SECOND, size);
+        r = mdbg_copyout(pid, address, second, size) ? -1 : 0;
+        for (size_t i = 0; !r && i < size; i++)
+            if (second[i] == SECOND && first[i] != SECOND)
+                r = KEPT_BACK;
+    }
+    if (!r)
+        memcpy(data, all, size);
+    free(first);
+    return r;
+}
+/* From 14.00 on: does the console give GT7's code? Places from its first page to its last. */
+static const uint32_t code_places[] = {0, 0x28bb20, 0x834048, 0x1f83bbc, 0x2a0e384, 0x3f0e000};
+#define CODE_PLACES (sizeof(code_places) / sizeof(code_places[0]))
+static atomic_int code_given; /* the GT7 whose code can be read */
+static atomic_int code_kept;  /* the one that was found locked at its start: it stays alone for as long as it runs */
+/* One look, 0 when all of it came, else as read_mem. */
+static int code_look(pid_t pid, uintptr_t base, unsigned *read)
+{
+    unsigned char now[16];
+    int result = 0;
+    *read = 0;
+    for (unsigned i = 0; i < CODE_PLACES; i++)
+    {
+        int r = read_mem(pid, base + code_places[i], now, sizeof(now));
+        *read += !r;
+        if (r && result != KEPT_BACK)
+            result = r;
+    }
+    if (!result)
+        atomic_store(&code_given, pid);
+    return result;
+}
+/* For everybody who comes later than the launch, or without one. */
+static int code_open(pid_t pid, uintptr_t base)
+{
+    unsigned read;
+    return firmware_version() < 0x1400 || pid == atomic_load(&code_given) || (pid != atomic_load(&code_kept) && code_look(pid, base, &read) != KEPT_BACK);
+}
 /* Up to 13.60 kstuff has the console keep all of GT7's memory from its start on
  * (fix_app_wire_flag in kstuff-ng). Its builds for 14.x cannot, so there each
  * page is locked before it is written: one that is dropped comes back with the
@@ -533,6 +594,8 @@ static int game_process(pid_t *pid, uintptr_t *base)
             int other = gai || strcmp(app.title_id, title_id());
             int pvs = other ? 1 : sceShellCoreUtilGetAppLaunchedParamString(app.app_id, "CONTENT_VERSION", version, sizeof(version));
             int mm = pvs || strcmp(version, "01.710.000") || process_overlaid(k->ki_pid, app.title_id, ASKED_LATER) ? 1 : main_module(k->ki_pid, &game);
+            if (!mm && !code_open(k->ki_pid, game.mapbase))
+                mm = 2; /* locked */
             snprintf(diag, sizeof(diag), "pid=%d gai=%d title=%.9s pvs=%d ver=%.9s mm=%d base=%#lx size=%#lx",
                      (int)k->ki_pid, gai, gai ? "?" : app.title_id, pvs, pvs ? "?" : version, mm,
                      mm ? 0UL : (unsigned long)game.mapbase, mm ? 0UL : (unsigned long)game.mapsize);
@@ -2889,7 +2952,7 @@ enum
     HOOK_STUCK    /* it leads to our place, the code is gone and it cannot be taken back */
 };
 static atomic_int hook_state, hook_locked;
-static atomic_int hook_matches = -1, hook_pointers = -1; /* what the last search found, -1 before the first */
+static atomic_int hook_matches = -1, hook_older = -1, hook_pointers = -1; /* what the last search found, -1 before the first */
 static atomic_uint hook_repairs, hook_failures; /* failures: looks in a row that did not find it in */
 static int hook_was_in; /* in this ShellCore or the one before */
 static _Atomic(const char *) hook_problem = "";
@@ -2958,32 +3021,86 @@ enum
     FOUND_OTHER = 1,
     FOUND_STUCK = 2
 };
+/* How ShellCore's callback begins. ps-patch-system tells three layouts apart:
+ * 4.00-10.00, 11.xx and 12.00+. open: the bytes that differ between firmwares. */
+typedef struct
+{
+    unsigned char size, open, open_size, bytes[36];
+} Signature;
+static const Signature signature_10 = {31, 19, 1, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x18, 0x49, 0x89, 0x00, 0xbf, 0x18, 0, 0, 0, 0x49, 0x89, 0xd6, 0x49, 0x89, 0xf5}},
+                       signature_11 = {33, 29, 4, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50, 0x49, 0x89, 0xfd, 0xbf, 0x18, 0, 0, 0, 0x49, 0x89, 0xd7, 0x49, 0x89, 0xf4, 0xe8, 0, 0, 0, 0}},
+                       signature_12 = {36, 32, 4, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x18, 0x49, 0x89, 0xfd, 0xbf, 0x18, 0, 0, 0, 0x49, 0x89, 0xd6, 0x49, 0x89, 0xf4, 0xe8, 0, 0, 0, 0}};
+static int signature_fits(const Signature *s, const unsigned char *at)
+{
+    unsigned after = s->open + s->open_size;
+    return !memcmp(at, s->bytes, s->open) && !memcmp(at + after, s->bytes + after, s->size - after);
+}
+/* How often it is in ShellCore, and the last place. */
+static unsigned signature_count(const Signature *s, const unsigned char *image, uintptr_t *callback)
+{
+    unsigned matches = 0;
+    for (size_t i = 0; i + s->size <= module.mapsize; i++)
+        if (signature_fits(s, image + i))
+        {
+            *callback = module.mapbase + i;
+            matches++;
+        }
+    return matches;
+}
+/* One line for the report: the place, the pointers to it and its first bytes. */
+#define SHOWN_BYTES 48
+static unsigned pointers_to(const unsigned char *image, size_t place)
+{
+    unsigned pointers = 0;
+    for (size_t i = 0; i + 8 <= module.mapsize; i += 8)
+    {
+        uintptr_t value;
+        memcpy(&value, image + i, 8);
+        pointers += value == module.mapbase + place;
+    }
+    return pointers;
+}
+static void hook_show(const char *what, const unsigned char *image, size_t place, unsigned pointers)
+{
+    char line[200];
+    int n = snprintf(line, sizeof(line), "Hook: %s %#lx pointers=%u bytes", what, (unsigned long)place, pointers);
+    for (unsigned i = 0; i < SHOWN_BYTES; i++)
+        n += snprintf(line + n, sizeof(line) - (size_t)n, i % 8 ? "%02x" : " %02x", image[place + i]);
+    log_line(line);
+}
+/* From 14.00 on: which place it was, or why it was none. More than five say that
+ * the signature is no use there. */
+static void hook_show_fits(const char *what, const Signature *s, const unsigned char *image)
+{
+    for (size_t i = 0, shown = 0; i + SHOWN_BYTES <= module.mapsize && shown < 5; i++)
+        if (signature_fits(s, image + i))
+        {
+            hook_show(what, image, i, pointers_to(image, i));
+            shown++;
+        }
+}
 /* The callback was not found by its bytes. The report then gets what looks like
  * it, so that the next version can know it: a function that keeps its second and
  * third argument, asks for 0x18 bytes at once and is pointed to from ShellCore's
- * data. The place, the number of pointers and the first 48 bytes. Once is enough. */
+ * data. Once is enough. From 14.00 on what fits is in the report already. */
+static int hook_described;
 static void hook_describe(const unsigned char *image)
 {
     static const unsigned char start[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53}, asks[] = {0xbf, 0x18, 0, 0, 0};
-    enum
-    {
-        BYTES = 48
-    };
-    static int done;
-    if (done)
+    if (hook_described)
         return;
-    done = 1;
+    hook_described = 1;
     char line[200];
     snprintf(line, sizeof(line), "Hook: ShellCore size=%#lx table=%#lx size=%#lx", (unsigned long)module.mapsize, (unsigned long)(module.eh_frame - module.mapbase), (unsigned long)module.eh_frame_size);
     log_line(line);
     unsigned looked = 0, listed = 0;
-    for (size_t i = 0; i + BYTES <= module.mapsize && looked < 32 && listed < 6; i++)
+    for (size_t i = 0; i + SHOWN_BYTES <= module.mapsize && looked < 32 && listed < 6; i++)
     {
         const unsigned char *at = image + i;
         if (at[0] != start[0] || memcmp(at, start, sizeof(start)))
             continue;
         int size = 0, second = 0, third = 0;
-        for (unsigned j = sizeof(start); j + sizeof(asks) <= BYTES; j++)
+        for (unsigned j = sizeof(start); j + sizeof(asks) <= SHOWN_BYTES; j++)
         {
             size |= !memcmp(at + j, asks, sizeof(asks));
             second |= at[j] == 0x49 && at[j + 1] == 0x89 && (at[j + 2] & 0xf8) == 0xf0;
@@ -2991,21 +3108,14 @@ static void hook_describe(const unsigned char *image)
         }
         if (!size || !second || !third)
             continue;
+        if (firmware_version() >= 0x1400 && (signature_fits(&signature_10, at) || signature_fits(&signature_12, at)))
+            continue;
         looked++;
-        unsigned pointers = 0;
-        for (size_t j = 0; j + 8 <= module.mapsize; j += 8)
-        {
-            uintptr_t value;
-            memcpy(&value, image + j, 8);
-            pointers += value == module.mapbase + i;
-        }
+        unsigned pointers = pointers_to(image, i);
         if (!pointers)
             continue;
         listed++;
-        int n = snprintf(line, sizeof(line), "Hook: candidate %#lx pointers=%u bytes", (unsigned long)i, pointers);
-        for (unsigned j = 0; j < BYTES; j++)
-            n += snprintf(line + n, sizeof(line) - (size_t)n, j % 8 ? "%02x" : " %02x", at[j]);
-        log_line(line);
+        hook_show("candidate", image, i, pointers);
     }
     engine_log_result("Hook: candidates looked at", looked);
 }
@@ -3032,43 +3142,37 @@ static int hook_find(int only_lost)
         free(image);
         return NOT_READ;
     }
-    /* ps-patch-system identifies three ShellCore layouts: 4.00-10.00,
-     * 11.xx, and 12.00+.  The old implementation only recognized the last
-     * one, so 5.00 could never start the engine.  A zero mask entry is a
-     * wildcard for firmware-dependent register encodings. */
-    static const unsigned char old_signature[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x18, 0x49, 0x89, 0x00, 0xbf, 0x18, 0, 0, 0, 0x49, 0x89, 0xd6, 0x49, 0x89, 0xf5};
-    static const unsigned char mid_signature[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50, 0x49, 0x89, 0xfd, 0xbf, 0x18, 0, 0, 0, 0x49, 0x89, 0xd7, 0x49, 0x89, 0xf4, 0xe8, 0, 0, 0, 0};
-    static const unsigned char new_signature[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x18, 0x49, 0x89, 0xfd, 0xbf, 0x18, 0, 0, 0, 0x49, 0x89, 0xd6, 0x49, 0x89, 0xf4, 0xe8, 0, 0, 0, 0};
-    const unsigned char *signature = old_signature;
-    size_t signature_size = sizeof(old_signature), wildcard_start = 19, wildcard_size = 1;
+    const Signature *signature = &signature_10;
     unsigned fw = firmware_version();
     if (fw >= 0x1100 && fw < 0x1200)
     {
-        signature = mid_signature;
-        signature_size = sizeof(mid_signature);
-        wildcard_start = 29;
-        wildcard_size = 4;
+        signature = &signature_11;
         engine_log("Bridge: using 11.xx signature");
     }
     else if (fw >= 0x1200)
     {
-        signature = new_signature;
-        signature_size = sizeof(new_signature);
-        wildcard_start = 32;
-        wildcard_size = 4;
-        engine_log("Bridge: using 12.00+ signature");
+        signature = &signature_12;
+        if (fw < 0x1400)
+            engine_log("Bridge: using 12.00+ signature");
+        else
+            engine_log("Bridge: using 4.00-10.00 and 12.00+ signatures");
     }
     else
         engine_log("Bridge: using 4.00-10.00 signature");
-    unsigned matches = 0, pointers = 0, leading = 0;
+    unsigned pointers = 0, leading = 0;
     uintptr_t callback = 0, place = 0, hooked = 0, entry = 0;
-    for (size_t i = 0; i + signature_size <= module.mapsize; i++)
+    unsigned matches = signature_count(signature, image, &callback);
+    /* On 14.40 the callback has the bytes of 4.00-10.00 again. The other 14.x are
+     * not known, so both count there, and only one place in all is taken. */
+    int older = -1;
+    if (fw >= 0x1400)
     {
-        if ((wildcard_start == 0 || !memcmp(image + i, signature, wildcard_start)) &&
-            (wildcard_start + wildcard_size == signature_size || !memcmp(image + i + wildcard_start + wildcard_size, signature + wildcard_start + wildcard_size, signature_size - wildcard_start - wildcard_size)))
+        older = (int)signature_count(&signature_10, image, &callback);
+        matches += (unsigned)older;
+        if (older != atomic_load(&hook_older) || (int)matches != atomic_load(&hook_matches))
         {
-            callback = module.mapbase + i;
-            matches++;
+            hook_show_fits("fits 4.00-10.00", &signature_10, image);
+            hook_show_fits("fits 12.00+", &signature_12, image);
         }
     }
     /* A stopped payload leaves its code in .eh_frame, with the callback's
@@ -3093,6 +3197,7 @@ static int hook_find(int only_lost)
             }
         }
     atomic_store(&hook_matches, (int)matches);
+    atomic_store(&hook_older, older);
     atomic_store(&hook_pointers, (int)(pointers + leading));
     unsigned char code[sizeof(hook_blob)];
     memcpy(code, image + (module.eh_frame - module.mapbase), sizeof(code));
@@ -3802,6 +3907,31 @@ static int offline_changed(pid_t pid, uintptr_t base, LaunchCheck *check)
     changed_copy = pid;
     return 1;
 }
+/* Before anything of GT7 is compared: 1 when the console keeps its code back. At the start of the process it may
+ * not be there yet, so the first question of the launch hook waits half a second for it, the last one 1.5 s. What
+ * cannot be read for another reason is left to those who compare: they say which place it is. */
+static int code_locked(pid_t pid, uintptr_t base, int final_attempt, LaunchCheck *check)
+{
+    double until = milliseconds_now() + (final_attempt ? 1500 : 500);
+    int result = code_look(pid, base, &check->code_read), looks = 1;
+    for (; result && milliseconds_now() < until && !sdk_hangs(); looks++)
+    {
+        usleep(20000);
+        result = code_look(pid, base, &check->code_read);
+    }
+    if (!result && looks > 1)
+        engine_log_result("GT7: its code came late, at look", looks);
+    check->code_places = CODE_PLACES;
+    check->code_kept = result == KEPT_BACK;
+    set_launch_check(check);
+    atomic_store(&code_given, check->code_kept ? 0 : pid);
+    if (check->code_kept && final_attempt)
+    {
+        atomic_store(&code_kept, pid);
+        engine_log_result("GT7: the PS5 keeps its code locked, places read", check->code_read);
+    }
+    return check->code_kept;
+}
 static int apply_gt7(pid_t pid, int final_attempt)
 {
     AppInfo app = {0};
@@ -3838,6 +3968,21 @@ static int apply_gt7(pid_t pid, int final_attempt)
     {
         changed_copy = pid;
         return 1;
+    }
+    if (firmware_version() >= 0x1400 && !main_module(pid, &game) && game.mapbase)
+    {
+        check.base = game.mapbase;
+        if (code_locked(pid, game.mapbase, final_attempt, &check))
+        {
+            if (!final_attempt)
+                return 0; /* it is asked again: only the last answer counts */
+            static const char locked[] = "This copy of GT7 is locked by the PS5 on firmware 14 (disc or PS Store copy). Nothing went in, so Offline Mode is not on";
+            _Static_assert(sizeof(locked) <= PATCH_FAILURE_SIZE, "room for the whole text");
+            atomic_store(&launch_stage, LAUNCH_LOCKED);
+            set_launch_failure(locked);
+            notify("GT7 EE: %s. GT7 runs unchanged.", locked);
+            return 0;
+        }
     }
     if ((other || overlaid) && touch && !main_module(pid, &game) && game.mapbase)
     {
@@ -4121,6 +4266,7 @@ void gt7_engine_hook(EngineHook *out)
     out->locked = out->address && atomic_load(&hook_locked);
     out->repairs = atomic_load(&hook_repairs);
     out->matches = atomic_load(&hook_matches);
+    out->older = atomic_load(&hook_older);
     out->pointers = atomic_load(&hook_pointers);
     out->damaged = atomic_load(&damaged);
     if (sdk_hangs())

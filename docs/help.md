@@ -25,6 +25,20 @@
   not work there. Everything else is in.
 - "The PS5 did not lock the memory of GT7, so nothing went in" (firmware 14): without that the PS5 can take a patch out
   again in the middle of a game, which could spoil a save. GT7 runs as without this payload. A report helps.
+- "This copy of GT7 is locked by the PS5 on firmware 14": there the PS5 can keep the program of a copy from disc or from
+  the PlayStation Store locked, so that nobody can read or change it. Nothing went in and GT7 runs unchanged, so **Offline
+  Mode is not on** and your offline career does not load. It is not lost. The file cleaner does not help, nothing is wrong with your files.
+- "The online save broke off: its end is missing": GT7 does not import such a save, because a part of your career would be
+  gone. The career in it stays as it is, and GT7 starts a new one. If you had chosen the import on the page before, GT7
+  closes instead: change that under **At the next start** in Save Data. Look at **Go back to the online save** in Save Data
+  first: when it says "Comes back: first copy", GT7 EE has a whole copy of its own. Or add a whole copy of that save from
+  this PS5 with **Phone or PC** and import it there.
+- You want to use another save tool: only after a restart of the PS5 without GT7 EE loaded, so take GT7 EE out of the
+  autoload first. On a PS5 where GT7 EE had run, the console switched itself off twice when a save tool was loaded. The
+  cause is not known.
+- "The files of GT7 are clean already": GT7 was closed because something in it is changed, but its files are not. Take other
+  GT7 payloads out of the autoload, restart the PS5 and load only GT7 EE. If GT7 is closed again, please send a
+  [report](#report-a-problem).
 - Port 7210 in use: another GT7 patch payload is loaded. Take it out of the autoload and restart the console.
 - "Failed to get sales list" and an empty used car dealer: that is version 1.0.0 without ShadowMountPlus 1.7
   beta 4 or newer. Take GT7 EE 1.0.1 or newer, it does not need ShadowMountPlus. Nothing in your career is damaged.
@@ -49,7 +63,8 @@ from 1.0.1:
 - **Below 13.00 a USB drive was asleep:** GT7 is closed once. Wait a moment and start it again.
 - **`PPSA01316`:** 1.0.1 left it alone, now it gets patches, too. With both copies on one PS5, GT7 EE works with
   `PPSA01317` until you start the other one and then restart the PS5.
-- **Firmware 14:** 1.0.1 did nothing there, now the patches go in. Copy your saves before the first start.
+- **Firmware 14:** 1.0.1 did nothing there. Now the patches go in on 14.23, and nobody has confirmed the other versions
+  yet. A copy of GT7 that the PS5 keeps locked runs without them. Copy your saves before the first start.
 
 **Do you want GT7 to start as without GT7 EE?** Take it out of the autoload and restart the PS5. Settings, careers and
 backups stay, but the offline career needs GT7 EE. Copy your saves first when another GT7 mod is in the files: then nothing
@@ -159,6 +174,6 @@ package, an image and a folder:
 ZIP over the game folder; keep a backup of the old files. For an installed package or an image, build it again with these
 files. Only from firmware 13.00 on they may also go into ShadowMountPlus' `backports/PPSA01317` folder. Nothing is uploaded.
 
-The list of old files in it has cleaned one real copy with such a mod, on a PC. The way on the PS5 is new: it was
-tested on firmware 13.00 with a clean copy that was treated as a changed one, and nobody has tried it yet with a really
-changed one.
+It knows three kinds of such a copy; on a PC their files became exactly the clean ones. The way on the PS5 is new: it was
+tested on firmware 13.00 with a clean copy that was treated as a changed one. It does not know every changed copy yet. Then it
+says "not known yet" and changes nothing. Please send a [report](#report-a-problem) then, so that the copy can be added.

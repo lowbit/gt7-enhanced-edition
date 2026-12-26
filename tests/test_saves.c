@@ -1664,6 +1664,21 @@ static bytes broken_off(bytes b, const char *name, long from)
     memset(b.data + at, 0, b.len - at);
     return b;
 }
+/* What offline play makes of an online save: driver and styles behind what is there. */
+static bytes played_on(bytes b)
+{
+    gt7_records r;
+    CHECK(gt7_parse_memory(b.data, b.len, NULL, &r) > 1 && !strcmp(r.items[0].name, "DRIVERIV"));
+    bytes out = {0};
+    put(&out, b.data + r.items[1].offset, r.end - r.items[1].offset); /* GT7 has the driver behind the career */
+    gt7_records_free(&r);
+    put_memory(&out, "DRIVERIV", made_other("DRIV", 5, 8));
+    put_memory(&out, "STYLEIV", made_other("STYL", 6, 3000));
+    while (out.len < b.len)
+        put_le(&out, 0, 4);
+    free(b.data);
+    return out;
+}
 static void put_broken_offline(const char *path, const char *name, long from)
 {
     bytes b = broken_off(made_offline(&offline_career), name, from);
@@ -1688,25 +1703,62 @@ static void test_broken_off(void)
         gt7_records_free(&r);
         free(b.data);
     }
-    /* Only the end of the last one counts: a save goes on behind a record that ends in zeros. */
-    bytes garage = made_garage(&online_career), whole = {0};
-    memset(garage.data + garage.len - 200, 0, 200);
-    put_memory(&whole, "GARAGE", garage);
-    put_memory(&whole, "GMSTATS", made_stats(&online_career, 13));
-    CHECK(gt7_parse_memory(whole.data, whole.len, NULL, &r) == 2 && !gt7_broken_off(&r));
-    gt7_records_free(&r);
-    free(whole.data);
+    /* A save goes on behind a record that ends in zeros. Only driver and styles behind it are from offline play. */
+    static const struct
+    {
+        struct
+        {
+            const char *name;
+            size_t zeros;
+        } records[4];
+        int broken;
+    } lists[] = {
+        {{{"GARAGE", 200}, {"GMSTATS", 2}}, 0},
+        {{{"GARAGE", 200}, {"DRIVERIV", 2}, {"STYLEIV", 4}}, 1},
+        {{{"GARAGE", 200}, {"STYLEIV", 4}, {"DRIVERIV", 2}}, 1},
+        {{{"GARAGE", 200}, {"DRIVERIV", 2}}, 1},
+        {{{"GARAGE", 127}, {"DRIVERIV", 2}, {"STYLEIV", 127}}, 0},
+        {{{"GARAGE", 200}, {"GMSTATS", 2}, {"DRIVERIV", 2}, {"STYLEIV", 4}}, 0},
+        {{{"GARAGE", 200}, {"DRIVERIV", 2}, {"STYLEIV", 4}, {"UCWLIV", 2}}, 0},
+        {{{"GARAGE", 200}, {"STYLEIVX", 4}}, 0},
+        {{{"GARAGE", 2}, {"DRIVERIV", 2}, {"STYLEIV", 200}}, 1},
+        {{{"GARAGE", 2}, {"STYLEIV", 200}, {"DRIVERIV", 2}}, 1},
+        {{{"GARAGE", 2}, {"STYLEIV", 200}, {"UCWLIV", 2}}, 0},
+    };
+    for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++)
+    {
+        bytes b = {0};
+        size_t n = 0;
+        for (; n < 4 && lists[i].records[n].name; n++)
+        {
+            bytes one = made_other("MADE", 7, 300);
+            memset(one.data + one.len - lists[i].records[n].zeros, 0, lists[i].records[n].zeros);
+            one.data[one.len - lists[i].records[n].zeros - 1] = 1;
+            put_memory(&b, lists[i].records[n].name, one);
+        }
+        fault_at = (int)i;
+        CHECK(gt7_parse_memory(b.data, b.len, NULL, &r) == n && gt7_broken_off(&r) == lists[i].broken);
+        gt7_records_free(&r);
+        free(b.data);
+    }
 
-    /* An online save: nothing takes it, but it is kept: a copy without its end is better than none. */
-    for (unsigned i = 0; i < 3; i++)
+    /* An online save: nothing takes it, but it is kept: a copy without its end is better than none.
+     * The same when offline play went on in it before GT7 EE saw it. */
+    for (unsigned i = 0; i < 6; i++)
     {
         fault_at = (int)i;
         fresh_root();
-        bytes b = broken_off(made_memory(&online_career, 1), records[i], 8 + into[i]);
+        bytes b = broken_off(made_memory(&online_career, 1), records[i % 3], 8 + into[i % 3]);
+        if (i >= 3)
+            b = played_on(b);
         write_online(ONLINE, &b);
         free(b.data);
         shell("cp " ONLINE " build/saves-test/first");
         CHECK(!do_after_game() && same(ONLINE, KEPT) && in_log("broke off") == 1);
+        offers(""); /* neither of both is one to go back to */
+        char *said = scanned();
+        CHECK(strstr(said, "\"key\":\"live\"") && strstr(said, "\"hasCareer\":true,\"broken\":true") && !strstr(said, "\"broken\":false"));
+        free(said);
         CHECK(!career_keep_online(1, err, sizeof(err)) && in_log("broke off") == 1);
         CHECK(do_move() == -1 && strstr(err, "This online save broke off") && !count_kind(BACKUP_IMPORT));
         for (int kept = 0; kept < 2; kept++)
@@ -1716,6 +1768,23 @@ static void test_broken_off(void)
         }
         CHECK(image_hash(OFFLINE) == old_hash && same(ONLINE, "build/saves-test/first"));
         CHECK(!unlink(OFFLINE) && do_next() == -1 && strstr(err, "This online save broke off") && !import_next());
+    }
+    /* It broke off after a whole copy was made: that one can go back into its place, also after more offline play. */
+    for (int played = 0; played < 2; played++)
+    {
+        fresh_root();
+        char *said = scanned();
+        CHECK(strstr(said, "\"broken\":false") && !strstr(said, "\"broken\":true"));
+        free(said);
+        CHECK(!do_after_game() && !in_log("broke off"));
+        bytes later = broken_off(made_memory(&online_career, 1), "STGDBK", 8 + 60);
+        if (played)
+            later = played_on(later);
+        write_online(ONLINE, &later);
+        free(later.data);
+        offers("kept");
+        back_from = "kept";
+        CHECK(!do_go_back() && same(ONLINE, KEPT));
     }
 
     /* The offline save: a look at it says what it said before. Nothing is moved into it. */

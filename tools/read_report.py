@@ -160,6 +160,12 @@ def judge(text, program):
     base = value("Address")
     if base:
         out.append(f"GT7 was loaded at {base}" + (", as on every console so far." if int(base, 16) == BASE else ": not the usual place. Race Display, More wheel offsets and Flag stay out there."))
+    code = re.match(r"(\d+) of (\d+) places could be read(.*)", value("Code of GT7"))
+    if code and code[3]:
+        out.append("LOCKED COPY: the PS5 does not hand out the program of this GT7, as with a disc or PS Store copy on firmware 14. Nothing was compared or written, and GT7 was not closed. "
+                   "Cleaning does not help, only a dump of the game does." + ("" if code[1] == "0" else f" But {code[1]} of {code[2]} places could be read: that is new, look closer."))
+    elif code:
+        out.append("The program of GT7 can be read there: no locked copy." if code[1] == code[2] else f"Only {code[1]} of {code[2]} places of the program could be read, the others with an error.")
     stage = next((line[12:] for line in lines if line.startswith("Last start: ")), "")
     out.append("Last start: " + stage + (f" Reason: {value('Reason')}." if value("Reason") else ""))
     if value("Dealers"):

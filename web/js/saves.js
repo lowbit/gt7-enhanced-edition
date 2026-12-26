@@ -99,6 +99,7 @@ function partWords(names) {
 }
 // Why nothing can be imported from this online save, or ''.
 function onlineProblem(s) {
+    if (s.broken) return 'This online save broke off: its end is missing. Go back to the online save, in Save Data, may offer a whole first copy. Or add a whole copy in Phone or PC.';
     if (s.missing) return `This online save is not complete. Missing: ${partWords(s.missing)}.`;
     if (s.newer) return 'This online save comes from a newer GT7 than your offline career. If you imported an older save just now: start GT7, play until the world map opens, close it, then try again.';
     if (emptyCareer(s)) return 'This online save holds an empty career: no cars and no credits earned.';
@@ -106,15 +107,15 @@ function onlineProblem(s) {
 }
 
 /* ---------- the start of GT7 ---------- */
-// What GT7 does at its next start when this player has no offline save: {choice: 'ask', 'import' or 'new', live: the online save GT7 reads, why: what keeps it from being imported}. Otherwise null.
+// What GT7 does at its next start when this player has no offline save: {choice: 'ask', 'import' or 'new', live: the online save GT7 reads, asks: GT7 would offer it, why: what keeps it from being imported}. Otherwise null.
 function startChoice(u) {
     if (!D.start || !D.start.enabled || !patch('offline_mode') || u.offline.found) return null;
     const id = u.uid.toLowerCase(), has = l => l.indexOf(id) >= 0, live = u.sources.filter(s => s.key === 'live' && s.hasCareer)[0];
-    return {choice: has(D.start.import_next) ? 'import' : has(D.start.new_career) ? 'new' : 'ask', live,
+    return {choice: has(D.start.import_next) ? 'import' : has(D.start.new_career) ? 'new' : 'ask', live, asks: !!live && !live.broken,
         why: live ? onlineProblem(live) : D.career.scanned ? 'No online career was found on this PS5.' : 'The online save has not been read yet. Try again in a moment.'};
 }
 const NEXT = {
-    ask: n => n.live ? 'GT7 asks if you want your online career' : 'GT7 starts a new career',
+    ask: n => n.asks ? 'GT7 asks if you want your online career' : 'GT7 starts a new career',
     import: n => n.why ? 'Import, but that does not work now' : 'GT7 imports your online career',
     new: () => 'GT7 starts a new career',
 };
@@ -138,10 +139,11 @@ function lastStart() {
     case 'imported': return here ? 'GT7 imported the online career. It is saved by itself.' : saved ? 'The last start imported the online career.' : 'The import was not saved, because GT7 was closed too soon.';
     case 'new_career': return 'The last start began a new career.';
     case 'not_asked': return 'GT7 could not show its question and began a new career. The online career can still be imported.';
+    case 'online_broken': return 'The online save broke off: its end is missing. GT7 did not import it and began a new career. The career in it stays as it is. Go back to the online save may offer a whole first copy. Or add a whole copy in Phone or PC and import it.';
     case 'online_unreadable': return 'GT7 found no complete online save and began a new career.';
     case 'load_failed': return u && refusedPart(u) ? `GT7 could not read one part of the offline save: ${refusedPart(u)}. Nothing was changed.`
         : parseInt(l.load, 16) === 0x809f0003 ? 'The PS5 was still busy with the offline save. Nothing was changed. Start GT7 again.' : 'GT7 could not read the offline save. Nothing was changed.';
-    case 'import_failed': return (code >= 0x300 ? 'The online save is not complete, so GT7 did not import it.' : code >= 0x100 && code < 0x200 ? 'The online save comes from a newer GT7, so it was not imported.' : 'GT7 could not import the online career.') + ' Nothing was changed.';
+    case 'import_failed': return (code >= 0x400 && code < 0x500 ? 'The online save broke off: its end is missing. GT7 did not import it.' : code >= 0x300 ? 'The online save is not complete, so GT7 did not import it.' : code >= 0x100 && code < 0x200 ? 'The online save comes from a newer GT7, so it was not imported.' : 'GT7 could not import the online career.') + ' Nothing was changed.';
     }
     return 'It is not known how the last start went.';
 }
@@ -284,7 +286,7 @@ const letGo = u => dialog(`Go on without the offline save${ofPlayer(u)}?`, `For 
 // What is left when no backup can take the place of a broken save.
 function cannotRepair(u) {
     dialog('What you can do', (offlineState(u) === 'stuck' ? 'Restart the PS5 and start GT7 once more. If that does not help:\n\n' : '')
-        + 'This save cannot be repaired here, and GT7 closes at every start while it is there. The save <b>gt7offline</b> of this player has to be deleted with a save manager, only that one. GT7 then starts without an offline career.'
+        + 'This save cannot be repaired here, and GT7 closes at every start while it is there. The save <b>gt7offline</b> of this player has to be deleted with a save manager, only that one, after a restart of the PS5 without GT7 Enhanced Edition loaded. GT7 then starts without an offline career.'
         + (bestSource(u) ? ' Your online career is a save of its own and can be imported after that.' : '')
         + '\n\n<b>Do not delete the data of GT7 in the PS5 settings. Your online career may go with it.</b>', [['Close', closeDialog]]);
 }
@@ -319,10 +321,10 @@ SCREENS.next = () => {
         return savesLocked() ? lock(r, savesLocked()) : why ? blocked(r, why) : r;
     };
     const rows = [
-        item('ask', 'Ask me', n.live ? 'GT7 shows a question when it starts: import your online career, or start a new one.' : 'There is no online career on this PS5 to ask about, so GT7 starts a new career.', '', () => post('ask-again')),
+        item('ask', 'Ask me', n.asks ? 'GT7 shows a question when it starts: import your online career, or start a new one.' : n.live ? 'The online save broke off: its end is missing. GT7 does not offer it and starts a new career. The career in it stays as it is.' : 'There is no online career on this PS5 to ask about, so GT7 starts a new career.', '', () => post('ask-again')),
         item('import', 'Import my online career', esc([summary(n.live && n.live.career), 'GT7 does not ask. It is saved by itself soon after the start.'].filter(Boolean).join('. ')), n.why, () =>
             jobDialog('Looking at the online career', '/api/career/import-at-start', {uid: u.uid}, () => dialog('GT7 imports it at its next start', 'It is saved by itself soon after the start.', [['Start GT7', () => closeDialog(startGame), 'main'], ['Close', closeDialog]]))),
-        item('new', 'New career', n.live ? 'GT7 does not ask. The online career stays, and you can still import it later.' : 'GT7 starts from zero.', '', () => post('new-career')),
+        item('new', 'New career', n.live ? `GT7 does not ask. The online career stays${n.asks ? ', and you can still import it later' : ''}.` : 'GT7 starts from zero.', '', () => post('new-career')),
     ];
     s._first = rows[['ask', 'import', 'new'].indexOf(n.choice)];
     s.appendChild(list(rows, 'wide'));
@@ -516,7 +518,7 @@ SCREENS.transfer = () => {
     const rows = ON_PS5 ? [
         para('Open this page there', 'Type http:// and the address of this PS5 and :7210 into the browser. The address is in the PS5 settings: Network, View Connection Status, IPv4 Address.'),
         para('Then open Save Data, Phone or PC', 'There you can add a copy of an online save (sdimg_sce_sdmemory) and download your backups.')] : [
-        row(`Add an online save${u ? ' for ' + esc(u.name) : ''}`, 'The file sdimg_sce_sdmemory of this player and this PS5, from FTP or a save manager' + (users().length > 1 ? '. Another player: choose in Save Data' : ''), 'Choose', () => chooseUpload(u)),
+        row(`Add an online save${u ? ' for ' + esc(u.name) : ''}`, 'The file sdimg_sce_sdmemory of this player and this PS5, from FTP or a save manager (that one only after a restart of the PS5 without GT7 EE loaded)' + (users().length > 1 ? '. Another player: choose in Save Data' : ''), 'Choose', () => chooseUpload(u)),
         row('Download a backup', 'Open one and press Download', 'Backups', () => openScreen('backups'))];
     added.forEach(x => {
         const name = fileOf(x), own = x.key.indexOf('mine:') === 0;

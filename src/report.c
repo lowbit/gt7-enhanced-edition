@@ -47,6 +47,8 @@ static const char *const numbered_lines[] = {
     "Game lookup: pid=# gai=# title=PPSA01317 pvs=# ver=~ mm=# base=# size=#",
     "Hook: ShellCore size=# table=# size=#",
     "Hook: candidate # pointers=# bytes # # # # # #",
+    "Hook: fits 4.00-10.00 # pointers=# bytes # # # # # #",
+    "Hook: fits 12.00+ # pointers=# bytes # # # # # #",
     "Icon: registration result #",
     "The console does not answer. Restart the PS5",
     "Rights: could not be given back, tried again at the next change",
@@ -198,7 +200,12 @@ static void add_hook(Report *r, const EngineHook *h)
     if (h->repairs)
         add(r, ", put in again %u times", h->repairs);
     if (h->matches >= 0)
-        add(r, ", callback found %d times, pointer %d times", h->matches, h->pointers);
+    {
+        add(r, ", callback found %d times", h->matches);
+        if (h->older >= 0)
+            add(r, " (%d like 4.00-10.00, %d like 12.00+)", h->older, h->matches - h->older);
+        add(r, ", pointer %d times", h->pointers);
+    }
     add(r, "%s%s\n", *h->problem ? ". " : "", h->problem);
 }
 
@@ -255,6 +262,9 @@ size_t report_write(const ReportFacts *f, char out[REPORT_SIZE + 1])
         add(&r, "Reason: %s\n", f->failed);
     if (f->check->base)
         add(&r, "Address: %#lx\n", (unsigned long)f->check->base);
+    if (f->check->code_places)
+        add(&r, "Code of GT7: %u of %u places could be read%s\n", f->check->code_read, f->check->code_places,
+            f->check->code_kept ? ", locked by the PS5 (disc or PS Store copy on firmware 14)" : "");
     add_places(&r, f->check);
     add(&r, "Career: %s\n", f->career);
     add(&r, "Dealers: %s\n", f->dealers);

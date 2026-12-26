@@ -144,13 +144,20 @@ static uint64_t hash_bytes(uint64_t h, const void *data, size_t n)
     return h;
 }
 
+/* What offline play writes into the online save: what career_keep in
+ * career_hook.c lets through, without the two that have a save of their own. */
+static int offline_writes(const char *name)
+{
+    return !strcmp(name, "DRIVERIV") || !strcmp(name, "STYLEIV");
+}
+
 static uint64_t records_hash(const gt7_records *r, int all)
 {
     uint64_t h = 0xcbf29ce484222325ull;
     for (size_t i = 0; i < r->count; i++)
     {
         const gt7_record *rec = &r->items[i];
-        if (!all && (!strcmp(rec->name, "DRIVERIV") || !strcmp(rec->name, "STYLEIV")))
+        if (!all && offline_writes(rec->name))
             continue;
         h = hash_bytes(h, &rec->index, sizeof(rec->index));
         h = hash_bytes(h, &rec->kind, sizeof(rec->kind));
@@ -298,8 +305,16 @@ size_t gt7_parse_memory(const uint8_t *data, size_t len, const gt7_records *patt
 int gt7_broken_off(const gt7_records *r)
 {
     static const uint8_t zeros[128];
-    const gt7_record *last = r->count ? &r->items[r->count - 1] : NULL;
-    return last && last->size >= sizeof(zeros) && !memcmp(last->body + last->size - sizeof(zeros), zeros, sizeof(zeros));
+    int broken = 0;
+    for (size_t i = 0; i < r->count; i++)
+    {
+        const gt7_record *rec = &r->items[i];
+        if (rec->size >= sizeof(zeros) && !memcmp(rec->body + rec->size - sizeof(zeros), zeros, sizeof(zeros)))
+            broken = 1;
+        else if (!offline_writes(rec->name))
+            broken = 0;
+    }
+    return broken;
 }
 
 static void append_name(char *list, size_t cap, const char *name)

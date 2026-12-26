@@ -233,7 +233,7 @@ async function open({browser, ps5}, name, view, host) {
 }
 
 // Players, saves and last starts for the parts below.
-const ONLINE = {key: 'live', label: '', date: '2026-09-30 21:04', hasCareer: true, salvaged: false, career: {cars: 312, playSeconds: 770400, earned: 78312000, spent: 74880000, drivenKm: 24396}, missing: '', newer: '', error: ''};
+const ONLINE = {key: 'live', label: '', date: '2026-09-30 21:04', hasCareer: true, salvaged: false, career: {cars: 312, playSeconds: 770400, earned: 78312000, spent: 74880000, drivenKm: 24396}, broken: false, missing: '', newer: '', error: ''};
 const NO_OFFLINE = {found: false, usable: false, date: '', from: '', career: null, error: ''};
 const NEW_PLAYER = {uid: '5e6f7a8b', name: 'player_two', offline: NO_OFFLINE, sources: [ONLINE], lastImport: '', backups: []};
 const last = (result, more) => Object.assign({result, user: '1a2b3c4d', load: '0x1', online: '0', import: '0', refused: ''}, more);
@@ -524,6 +524,24 @@ const PARTS = {
         await t.to('Ask me');
         await t.keys('Enter');
         await t.becomes('ask again', start, [[], []]);
+        // It broke off: GT7 does not ask, and nothing here says that it does.
+        t.mock({'career.users.0.sources': [Object.assign({}, ONLINE, {broken: true})]});
+        await t.page.evaluate(async () => { await getCareer(); refresh(); });
+        await shows('broke off', 'GT7 does not offer it and starts a new career');
+        await shows('broke off', 'may offer a whole first copy. Or add a whole copy in Phone or PC.');
+        await t.check('broke-off');
+        await t.keys('Escape');
+        t.has('on Save Data', await t.at(), 'GT7 starts a new career');
+        await t.check('broke-off-saves');
+        await t.keys('Escape');
+        t.is('at home', await t.page.evaluate(() => INTRO.save()[0]), 'The online save broke off');
+        await t.check('broke-off-home');
+        t.mock({'start.new_career': [me]});
+        await t.page.evaluate(async () => { await getStart(); refresh(); });
+        t.is('new career chosen, at home', await t.page.evaluate(() => INTRO.save()), ['New career at the next start', 'The online save broke off: its end is missing.']);
+        t.mock({'start.new_career': []});
+        await t.page.evaluate(async () => { await getStart(); refresh(); });
+        await t.keys('Enter', 'Enter');
         t.mock({'career.users.0.sources': []});
         await t.page.evaluate(async () => { await getCareer(); refresh(); });
         await shows('no online save', 'No online career was found on this PS5.');
@@ -1219,7 +1237,7 @@ const PARTS = {
         await t.start();
         const see = async (set, text) => { t.mock(set); await t.page.waitForFunction(x => $('state').textContent.includes(x), text, {timeout: 15000}).catch(async () => t.fail(`"${text}" does not show, it says "${await t.page.textContent('#state')}"`)); };
         const results = [['loading', 'before the career was loaded'], ['asking', 'so it comes again'], ['loaded', 'loaded the offline career'], ['imported', 'imported the online career'], ['new_career', 'began a new career'], ['not_asked', 'could not show its question'],
-            ['online_unreadable', 'no complete online save'], ['load_failed', 'could not read the offline save'], ['import_failed', 'could not import'], ['something_new', 'not known']];
+            ['online_unreadable', 'no complete online save'], ['online_broken', 'its end is missing. GT7 did not import it and began a new career'], ['load_failed', 'could not read the offline save'], ['import_failed', 'could not import'], ['something_new', 'not known']];
         await t.page.evaluate(() => openScreen('saves'));
         await t.settle();
         for (const [result, text] of results) {
@@ -1229,7 +1247,7 @@ const PARTS = {
             t.is(result + ', colour', await t.page.evaluate(() => !!scr.querySelector('.under b')), /failed/.test(result));
         }
         await t.check('last-start');
-        for (const [more, text] of [[{load: '0x809f0003'}, 'still busy'], [{result: 'import_failed', import: '0x110'}, 'from a newer GT7'], [{result: 'import_failed', import: '0x310'}, 'not complete']]) {
+        for (const [more, text] of [[{load: '0x809f0003'}, 'still busy'], [{result: 'import_failed', import: '0x110'}, 'from a newer GT7'], [{result: 'import_failed', import: '0x310'}, 'not complete'], [{result: 'import_failed', import: '0x400'}, 'broke off: its end is missing. GT7 did not import it. Nothing was changed']]) {
             t.mock({'start.last': last('load_failed', more)});
             await t.page.evaluate(async () => { await getStart(); refresh(); });
             t.has(JSON.stringify(more), await t.page.textContent('.under'), text);
@@ -1245,7 +1263,7 @@ const PARTS = {
         await see(Object.assign(launch('launch request received'), {'status.gameRunning': 1, 'career.gameRunning': true, 'start.last': last('none')}), 'GT7 is starting');
         await see(launch('installing split wheel offsets'), 'GT7 is starting');
         const engine = fs.readFileSync(path.join(__dirname, '../src/engine.c'), 'utf8');
-        for (const stage of ['not GT7', 'unsupported game version', 'game module unavailable', 'saved configuration unavailable', 'patch generation failed', 'patch write failed', 'the other copy of GT7', 'a backports folder keeps the patches out']) {
+        for (const stage of ['not GT7', 'unsupported game version', 'game module unavailable', 'saved configuration unavailable', 'patch generation failed', 'patch write failed', 'the other copy of GT7', 'a backports folder keeps the patches out', 'GT7 is locked by the PS5']) {
             t.is('a stage of the payload: ' + stage, engine.includes(`"${stage}"`), true);
             await see(launch('saved patches applied'), 'running with your settings');
             await see(launch(stage), 'without your settings');
@@ -1275,7 +1293,17 @@ const PARTS = {
         await see(launch('the other copy of GT7', 'GT7 EE is set to PPSA01317, this is PPSA01316. Close GT7 and restart the PS5: then it takes this one'), 'without your settings');
         await intro('this is PPSA01316');
         await t.check('other-copy');
-        await see(launch('saved patches applied', LEFT_OUT[0]), 'running with your settings');
+        // A copy that firmware 14 locks: said in whole, while it runs and after it, and no word of changed files or the file cleaner.
+        const locked = 'This copy of GT7 is locked by the PS5 on firmware 14 (disc or PS Store copy). Nothing went in, so Offline Mode is not on';
+        t.is('the words for a locked copy', engine.includes(`"${locked}"`), true);
+        await see(launch('GT7 is locked by the PS5', locked), 'without your settings');
+        await intro(locked + '.');
+        await t.check('locked-copy');
+        await see({'status.gameRunning': 0, 'career.gameRunning': false}, 'The last start had a problem');
+        await intro(locked + '.');
+        t.is('a locked copy is no changed one', await t.page.evaluate(() => [misfit(), refused(), startAgain()]), [false, false, false]);
+        await t.check('locked-copy-closed');
+        await see(Object.assign(launch('saved patches applied', LEFT_OUT[0]), {'status.gameRunning': 1, 'career.gameRunning': true}), 'running with your settings');
         await see({'status.gameRunning': 0, 'career.gameRunning': false}, 'Ready, GT7 is closed');
         await intro('Everything is ready');
         await see(Object.assign(launch('all patches disabled'), {'status.gameRunning': 1, 'career.gameRunning': true}), 'everything is turned off');
@@ -1786,7 +1814,7 @@ const PARTS = {
         await page.evaluate(() => openScreen('cleaner'));
         await t.settle();
         await t.check('cleaner');
-        t.is('no report yet', await page.evaluate(() => scr.textContent.includes('Report')), false);
+        t.is('no report yet', await page.evaluate(() => scr.textContent.includes('Send a report')), false);
         const eboot = Buffer.alloc(0x5000);
         eboot.writeUInt32BE(0x7f454c46, 0);
         eboot.writeUInt32LE(64, 0x20);
@@ -1794,9 +1822,10 @@ const PARTS = {
         [[1, 0], [5, 4], [0x4000, 8], [0x1000, 32]].forEach(([v, at_]) => eboot.writeUInt32LE(v, 64 + at_));
         const choose = async files => { const [picker] = await Promise.all([page.waitForEvent('filechooser'), page.evaluate(() => all(scr, '.row').filter(r => titleOf(r) === 'Choose files')[0]._go())]); await picker.setFiles(files); };
         await choose([{name: 'eboot.bin', mimeType: '', buffer: eboot}, {name: 'player_one.txt', mimeType: '', buffer: Buffer.from('player_one')}]);
-        await page.waitForFunction(() => scr.textContent.includes('Unrecognized') && scr.textContent.includes('A file is not known yet'));
+        await page.waitForFunction(() => scr.textContent.includes('Not known yet') && scr.textContent.includes('The cleaner does not know these files yet'));
         await t.check('refused');
-        await t.to('Report');
+        t.has('said where the clean files are made', await page.evaluate(() => all(scr, '.row').filter(r => titleOf(r) === 'Make clean files')[0].textContent), 'Not possible yet: the cleaner does not know 1 file of this copy. Nothing was changed. Please send a report');
+        await t.to('Send a report');
         await t.keys('Enter');
         await ready();
         t.has('the file', await text(), 'Game files:\neboot.bin: not known, 20480 bytes, SHA-256 ' + require('crypto').createHash('sha256').update(eboot).digest('hex') + '\n  program: laid out differently, parts 0+1000');
@@ -1809,7 +1838,7 @@ const PARTS = {
         await choose([{name: sprx, mimeType: '', buffer: right}]);
         await page.waitForFunction(() => scr.textContent.includes('From the package builder, nothing to do') && scr.textContent.includes('Nothing to clean in these files'));
         await t.check('from-builder');
-        t.is('no report for it', await page.evaluate(() => all(scr, '.row').some(r => /^Report/.test(r.textContent))), false);
+        t.is('no report for it', await page.evaluate(() => all(scr, '.row').some(r => /^Send a report/.test(r.textContent))), false);
         t.has('in the report', await page.evaluate(() => filesReport()), 'right.sprx: clean, 100 bytes');
         // Everything differs, in every file, and long logs: still short enough for one message.
         const long = await page.evaluate(() => {
@@ -1896,13 +1925,13 @@ const PARTS = {
         t.has('close it first', await t.at(), 'dialog Not now');
         await t.keys('Enter');
         // A file it does not know, and the way to the report.
-        t.mock({'status.gameRunning': 0, 'career.gameRunning': false, cleanOpen: false, cleanEnds: {state: 'failed', error: 'eboot.bin is not a file the cleaner knows, so nothing was changed. The report says which one it is.', files: [{path: 'eboot.bin', kind: 'unsupported', size: 5, sha256: 'cd'.repeat(32)}]}});
+        t.mock({'status.gameRunning': 0, 'career.gameRunning': false, cleanOpen: false, cleanEnds: {state: 'failed', error: 'The cleaner does not know this copy of GT7 yet (eboot.bin), so nothing was changed. Please send the report, then the copy can be added.', files: [{path: 'eboot.bin', kind: 'unsupported', size: 5, sha256: 'cd'.repeat(32)}]}});
         await says('One minute, no PC');
         await page.evaluate(() => focusOn(scr.querySelector('.row')));
         await t.keys('Enter');
-        await says('eboot.bin is not a file the cleaner knows');
+        await says('does not know this copy of GT7 yet (eboot.bin)');
         await t.check('unknown');
-        t.has('the way to the report', await t.at(), 'cleaner: A file is not known yet');
+        t.has('the way to the report', await t.at(), 'cleaner: This copy is not known yet');
         t.has('in the report', await page.evaluate(() => reportText()), 'eboot.bin: not known, 5 bytes, SHA-256 ' + 'cd'.repeat(32));
         // A PS5 or a copy it is not for.
         t.mock({'cleaner.blocked': 'Below firmware 13.00 GT7 must not have its eboot.bin in a backports folder', 'cleaner.state': 'idle'});
@@ -1918,6 +1947,9 @@ const PARTS = {
         t.is('not started for it', [await page.evaluate(() => scr._name + !!dlg), t.mock().status.gameRunning, t.mock().cleaner.state], ['cleanerfalse', 0, 'idle']);
         t.mock({'cleaner.blocked': ''});
         // Without ShadowMountPlus.
+        t.mock({'cleaner.state': 'clean'});
+        await says('No other GT7 mod, made by someone else, is in them.');
+        await t.check('clean-already');
         t.mock({'cleaner.shadowmount': 0, 'cleaner.state': 'idle'});
         await says('it is not running');
         await t.keys('Enter');

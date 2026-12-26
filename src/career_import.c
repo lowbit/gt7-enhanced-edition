@@ -1536,7 +1536,7 @@ static void scan_source(const char *uid, const char *key, const offline_save *of
     if (seen)
         seen->there = 1;
     memset(&rep, 0, sizeof(rep));
-    int career = 0;
+    int career = 0, broken = 0;
     if (strcmp(key, "bu") && strcmp(key, "kept"))
         twin[0] = 0;
     else
@@ -1548,12 +1548,13 @@ static void scan_source(const char *uid, const char *key, const offline_save *of
         const gt7_records *pattern = offline->usable ? &offline->records : NULL;
         gt7_parse_memory(mem, mem_len, pattern, &online);
         career = gt7_has_career(&online);
+        broken = gt7_broken_off(&online);
         gt7_read_stats(&online, &stats);
         if (career)
             gt7_missing(&online, pattern, missing, sizeof(missing));
         if (seen)
         {
-            seen->whole = career && !missing[0] && !online.salvaged;
+            seen->whole = career && !broken && !missing[0] && !online.salvaged;
             seen->all = gt7_content_hash(&online);
             seen->career = gt7_online_hash(&online);
         }
@@ -1576,8 +1577,8 @@ static void scan_source(const char *uid, const char *key, const offline_save *of
     add_str(t, key);
     add(t, ",\"label\":");
     add_str(t, label);
-    addf(t, ",\"date\":\"%s\",\"hasCareer\":%s,\"salvaged\":%s,\"career\":", when, career ? "true" : "false",
-         online.salvaged ? "true" : "false");
+    addf(t, ",\"date\":\"%s\",\"hasCareer\":%s,\"broken\":%s,\"salvaged\":%s,\"career\":", when, career ? "true" : "false",
+         broken ? "true" : "false", online.salvaged ? "true" : "false");
     add_career(t, &stats);
     add(t, ",\"missing\":");
     add_str(t, missing);

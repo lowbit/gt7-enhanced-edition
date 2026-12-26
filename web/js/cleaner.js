@@ -20,9 +20,9 @@ function cleanStep() {
         if (running()) return [title, 'Close GT7 first. It is started for a few seconds and closed again by itself.', '', () => refuse('Close GT7 first.')];
         return [title, 'One minute, no PC. GT7 opens for a few seconds and is closed again by itself. ShadowMountPlus then lays the clean files over the game, the game itself is not changed.', '', cleanHere];
     };
-    if (c.state === 'failed' && c.files.some(f => f.kind === 'unsupported')) return ['A file is not known yet', esc(c.error), '', openReport];
+    if (c.state === 'failed' && c.files.some(f => f.kind === 'unsupported')) return ['This copy is not known yet', esc(c.error), '', openReport];
     if (c.state === 'failed') { const again = start('Try again'); return [again[0], esc(c.error), '', again[3]]; }
-    if (c.state === 'clean') return ['The files are clean already', 'There is no old patch in them. If GT7 is still closed at its start, send a report.', '', openReport];
+    if (c.state === 'clean') return ['The files are clean already', 'No other GT7 mod, made by someone else, is in them. If GT7 was closed: take other GT7 payloads out of the autoload, restart the PS5 and load only GT7 EE. If it is closed again, send a report.', '', openReport];
     if (c.state === 'undone') { const again = start('Clean the files on this PS5'); return [again[0], 'The clean files are out. ' + esc(c.note), '', again[3]]; }
     return start('Clean the files on this PS5');
 }
@@ -61,7 +61,7 @@ function cleaner(specs, first) {
     const choose = row('Choose files', 'Or drop them here', '', () => { if (!working) input.click(); });
     const make = row('Make clean files', '', '', convert), say = (r, text) => { r.querySelector('small').textContent = text; };
     make.querySelector('.t').appendChild(document.createElement('small'));
-    const report = row('Report', 'A file is not known yet. The report says how it differs, to copy into an issue on GitHub', '', openReport);
+    const report = row('Send a report', 'The cleaner does not know these files yet. The report says how they differ: put it into an issue on GitHub, then they can be added', '', openReport);
     choose.classList.add('drop');
     specs.forEach(f => {
         byName[f.path.split('/').pop()] = f.path;
@@ -74,7 +74,7 @@ function cleaner(specs, first) {
     function add(list_) {
         const known = [].slice.call(list_).filter(f => byName[f.name]);
         if (working) return;
-        if (!known.length) { note('None of these files is one the cleaner knows.'); return; }
+        if (!known.length) { note('None of these files is in the list below. They need the names they have in the game.'); return; }
         if (!cleanerWorker) {
             const url = URL.createObjectURL(new Blob([$('clean-worker').textContent], {type: 'text/javascript'}));
             cleanerWorker = new Worker(url);
@@ -103,7 +103,7 @@ function cleaner(specs, first) {
             // Beside the refusal, only while there is one that a report can help with.
             if (refused.length) make.after(report); else report.remove();
             if (cur && cur.isConnected) placeRing(cur, true); else focusOn(make, true);
-            state(ready ? missing ? `${plural(missing, 'needed file')} missing, the others can be cleaned` : 'Ready' : 'Nothing to clean in these files');
+            state(refused.length ? `Not possible yet: the cleaner does not know ${plural(refused.length, 'file')} of this copy. Nothing was changed. Please send a report` : !ready ? 'Nothing to clean in these files' : missing ? `${plural(missing, 'needed file')} missing, the others can be cleaned` : 'Ready');
         } else if (d.type === 'complete') {
             working = false;
             link = URL.createObjectURL(d.blob);

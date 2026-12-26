@@ -282,6 +282,8 @@ static const char *outcome(const CareerState *s)
         return "loaded";
     if (s->import == CAREER_IMPORTED)
         return "imported";
+    if (s->import == CAREER_IMPORT_BROKEN)
+        return "online_broken";
     return s->answer == CAREER_ANSWER_NOT_SHOWN ? "not_asked" : s->online != 2 && s->answer != CAREER_ANSWER_NEW ? "online_unreadable" : "new_career";
 }
 static void tell_failure(const CareerState *s)
@@ -309,6 +311,8 @@ static void tell_failure(const CareerState *s)
         record_words(s->import - CAREER_IMPORT_MISSING, words);
         snprintf(text, sizeof(text), "The online save is not complete: %s is missing. Nothing was changed.%s", words, again);
     }
+    else if (s->import == CAREER_IMPORT_BROKEN)
+        snprintf(text, sizeof(text), "The online save broke off: its end is missing. It was not imported and stays as it is.%s", again);
     else
         snprintf(text, sizeof(text), "The online career could not be imported (%#x). Nothing was changed.%s", s->import, again);
     notify("GT7 EE: %s", text);
@@ -366,6 +370,8 @@ int career_start_look(int pid, const CareerState *state)
             notify("GT7 EE: %s", "Your online career was found, but the question could not be shown. Import it on the GT7 EE page.");
         else if (!strcmp(what, "online_unreadable"))
             notify("GT7 EE: %s", "No offline save and no complete online save found. This is a new career.");
+        else if (!strcmp(what, "online_broken"))
+            notify("GT7 EE: %s", "The online save broke off: its end is missing. It was not imported, and the career in it stays as it is. This is a new one. The GT7 EE page says what you can do.");
         else if (!strcmp(what, "new_career") && state->answer == CAREER_ANSWER_NEW)
             notify("GT7 EE: %s", "New career. Your online career stays in the online save. You can still import it later on the GT7 EE page.");
         else if (!strcmp(what, "new_career") && !listed(chosen, state->user))

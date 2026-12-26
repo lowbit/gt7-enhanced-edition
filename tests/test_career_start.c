@@ -97,6 +97,21 @@ static void test_page_choices(void)
     assert(career_start_json(1, json, sizeof(json)) > 0 && strstr(json, "\"result\":\"new_career\""));
     s = (CareerState){.step = CAREER_STEP_DONE, .user = other, .load = CAREER_NOT_FOUND, .online = 2};
     assert(!career_start_look(406, &s) && told("no career in the online save"));
+    /* The online save broke off: not offered, and said each time. Nothing is remembered, so that a whole one is offered. */
+    s.import = CAREER_IMPORT_BROKEN;
+    assert(!career_start_look(407, &s) && strstr(career_start_message, "broke off: its end is missing. It was not imported") && told("This is a new one"));
+    assert(career_start_json(1, json, sizeof(json)) > 0 && strstr(json, "\"result\":\"online_broken\"") && strstr(json, "\"new_career\":[\"1a2b3c4d\"]"));
+    s.answer = CAREER_ANSWER_GO_ON; /* the same after the message that the offline save is gone */
+    assert(!career_start_look(412, &s) && told("broke off: its end is missing. It was not imported"));
+    assert(career_start_json(1, json, sizeof(json)) > 0 && strstr(json, "\"result\":\"online_broken\""));
+    s.answer = CAREER_ANSWER_NONE;
+    s.load = CAREER_LOADED; /* the scripts load again: the career that was begun */
+    assert(!career_start_look(408, &s) && !told("GT7") && career_start_json(1, json, sizeof(json)) > 0 && strstr(json, "\"result\":\"loaded\""));
+    /* The import was chosen before: GT7 closes, and the choice can be changed. */
+    assert(!career_start_import(other));
+    s = (CareerState){.step = CAREER_STEP_CLOSE, .user = other, .load = CAREER_NOT_FOUND, .online = 2, .answer = CAREER_ANSWER_IMPORT, .import = CAREER_IMPORT_BROKEN};
+    assert(career_start_look(409, &s) && strstr(career_start_message, "broke off: its end is missing. It was not imported and stays as it is") && told("Change your choice"));
+    assert(career_start_json(1, json, sizeof(json)) > 0 && strstr(json, "\"result\":\"import_failed\"") && strstr(json, "\"import\":\"0x400\""));
     career_start_ask_again("");
 }
 

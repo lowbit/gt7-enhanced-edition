@@ -92,6 +92,11 @@ number = say(sold.replace("0x834048=c1e105 ", "").replace("2 do not", "1 do not"
 assert "Only the SDK version does not fit" in number and "SDK version in GT7: 12.00, 091341000012, the code is" in number and "known offline patch" not in number
 assert "an original copy as far" in say(START.format(firmware="13.60", stage="saved patches applied", places="SDK version in GT7: 13.00, 591335000013, the code is an original copy's\n" + FITS))
 assert "Nothing goes into GT7 because of it" not in say(more.replace("clean, internal", "original copy, internal"))
+# Firmware 14: a copy whose program the console keeps to itself.
+KEPT = report.replace("Places:", "Code of GT7: {} places could be read{}\nPlaces:")
+kept = say(KEPT.format("0 of 6", ", locked by the PS5 (disc or PS Store copy on firmware 14)"))
+assert "LOCKED COPY" in kept and "that is new" not in kept and "4 of 6 places could be read: that is new" in say(KEPT.format("4 of 6", ", locked by the PS5"))
+assert "no locked copy" in say(KEPT.format("6 of 6", "")) and "Only 5 of 6" in say(KEPT.format("5 of 6", "")) and "locked copy" not in say(report).lower()
 # The dealers' list: how GT7 gets it, and what the file says.
 FILE_SAYS = {"no folder": "never reached /data", "no file": "may not write there", "file 183983 bytes": "the fault is behind the list", "file 183925 bytes": "not the usual one", "file 2 bytes": "not the usual one"}
 for how in ("usual list, GT7 reaches /data", "usual list, GT7 has no /data, from memory", "Offline Mode was off at the last start", "not looked at yet"):

@@ -21,20 +21,24 @@ with events, cars and 5,000,000 Cr. Both say so before you switch them on.
 - A jailbroken PS5 with one of these firmwares. Does it work on yours, or not? A
   [report](docs/help.md#report-a-problem) is welcome either way.
 
-  | Firmware | Version 1.1.0 |
+  | Firmware | Version 1.1.1 |
   |---|---|
   | 13.00 | Tested, with `PPSA01317` and kstuff-ng 1.05 |
-  | 13.60 | Should work: players have 1.0.0 and 1.0.1 running there |
-  | 12.00 to 12.70, 13.20 to 13.42 | Should work, not tested |
-  | 9.60 to 11.60 | New, nobody has tried it yet |
-  | 14.00 to 14.23, 14.40, 14.42 | New, nobody has tried it yet. Race Display, More wheel offsets and Flag may be left out, and the file cleaner needs a PC |
+  | 13.60 | Players have 1.1.0 running, with `PPSA01317` from disc and from the PlayStation Store, and with `PPSA01316` |
+  | 13.42 | A player has 1.1.0 running, on a PS5 Pro |
+  | 12.00 to 12.70, 13.20, 13.40 | Should work, not tested |
+  | 9.60 to 11.60 | Nobody has tried it yet |
+  | 14.23 | With a test version of 1.1.1 a player has it running, with `PPSA01316`: an hour of play, and the save was there after it |
+  | 14.00 to 14.22, 14.40, 14.42 | Nobody has tried it yet |
 
-  Below 13.00 the `eboot.bin` has to be in the game itself, see below. kstuff-lite 1.11 should work, but is not tested.
+  On firmware 14 Race Display, More wheel offsets and Flag may be left out, and the file cleaner needs a PC. Below 13.00 the
+  `eboot.bin` has to be in the game itself, see below. kstuff-lite 1.11 should work, but is not tested.
 - Gran Turismo 7 **version `01.710.000`**, as `PPSA01317` or `PPSA01316`. Do not update the game: 1.720 is not supported.
   Press Options on the game, then **Information**: it has to say 1.710.000. The PS5 does not show the title ID there. Look
-  at the name of the package or game folder you installed: it is usually in it. `PPSA01316` is new here, and nobody has it
-  running yet: a report helps.
-- An original copy, from disc or from the PlayStation Store, works as it is, with 1.0.1 or newer.
+  at the name of the package or game folder you installed: it is usually in it. `PPSA01316` works
+  for players on 13.60, but is not tested here: a report helps.
+- An original copy, from disc or from the PlayStation Store, works as it is, with 1.0.1 or newer, up to firmware 13.60. On
+  firmware 14 the PS5 can lock such a copy: then nothing goes in, and a message says so.
 - If your copy already has another GT7 mod in its files, made by someone else, [clean it](docs/help.md#clean-older-game-files) first,
   right on the PS5 with ShadowMountPlus on firmware 13.00 to 13.60, or on a PC.
 - **The `eboot.bin` has to be in the game itself,** in the package or the game folder, not in a `backports` folder of
@@ -45,11 +49,22 @@ with events, cars and 5,000,000 Cr. Both say so before you switch them on.
 It checks the game at every start. When a place it looks at does not hold the game's own bytes, GT7 is closed a few
 seconds after its start, and a notification says so. The reason can be another GT7 mod in the files, made by someone else, and such a mod can empty your online career.
 
+## New in 1.1.1
+
+- **Firmware 14:** 1.1.0 could not set itself up on 14.40, this version should. On 14.23 a player has it running. The PS5
+  can keep a copy of GT7 locked there: then a message says so, and GT7 runs unchanged.
+- **An online save that broke off,** so that its end is missing, is not offered at the start of GT7 any more and not
+  imported. The career in it stays as it is, and a notification says why. A few breaks
+  [cannot be seen](docs/saves.md#no-offline-career-yet-gt7-asks).
+- **The file cleaner knows one more changed copy** of `PPSA01317`, the one from
+  [issue 7](https://github.com/lowbit/gt7-enhanced-edition/issues/7). When it does not know one, it says so plainly.
+- **Cleaning the files on the PS5:** a notification comes, too, when the files were clean already.
+
 ## New in 1.1.0
 
 - **Downshift at any speed:** an option in Extras, off by default.
 - **A copy with another GT7 mod in its files can be cleaned right on the PS5,** without a PC: `PPSA01317` on firmware 13.00 to 13.60, with
-  ShadowMountPlus. Nobody has tried it yet with such a copy.
+  ShadowMountPlus. It does not know every such copy yet: then it changes nothing.
 - **A GT7 with another mod in its files, made by someone else, is closed** a few seconds after its start. 1.0.1 let it run without patches, and
   such a mod can empty your online career.
 - **An `eboot.bin` in a `backports` folder** can keep the patches out now: below firmware 13.00 any, from 13.00 on one that
@@ -172,8 +187,9 @@ be opened.
   hand and before an import, a restore or going back stay until you delete them.
 - The online career stays in the online save. Offline play only changes two records there, driver and styles, and a copy
   from before the first offline start is kept.
-- **Do not delete the data of GT7 in the PS5 settings:** your online career may go with it. Do not start another save tool
-  while GT7 EE works on the saves.
+- **Do not delete the data of GT7 in the PS5 settings:** your online career may go with it.
+- **Another save tool** only after a restart of the PS5 without GT7 EE loaded: on a PS5 where GT7 EE had run, the console
+  switched itself off twice when a save tool was loaded. The cause is not known.
 
 [docs/saves.md](docs/saves.md) has the details: restoring, the way back to the online save, and what to do when a save
 cannot be loaded.
@@ -248,7 +264,7 @@ that, the tests and the tools.
 GPL-3.0-only, see [LICENSE](LICENSE).
 
 GT7 Enhanced Edition grew out of [GT7Patcher](https://github.com/jimnastic89/gt7patcher) by jimnastic89. It is a modified
-version, made by lowbit from commit `f2df70a` between 23 November and 25 December 2026. Support jimnastic89 on
+version, made by lowbit from commit `f2df70a` between 23 November and 26 December 2026. Support jimnastic89 on
 [GitHub Sponsors](https://github.com/sponsors/jimnastic89) or [Ko-fi](https://ko-fi.com/C7F829U518). The offline patches
 build on work by High-Speed007 and PSVIETHOA, tested by Dr.Yenyen.
 

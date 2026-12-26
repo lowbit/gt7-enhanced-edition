@@ -2,7 +2,7 @@
 
 GT7 Enhanced Edition includes or derives from the following work:
 
-- **GT7Patcher** by jimnastic89, from `jimnastic89/gt7patcher` commit `f2df70a`, licensed under GPL-3.0-only. GT7 Enhanced Edition is a modified version of it: changed by lowbit between 23 November and 25 December 2026. The history of GT7Patcher up to that commit is kept in this repository.
+- **GT7Patcher** by jimnastic89, from `jimnastic89/gt7patcher` commit `f2df70a`, licensed under GPL-3.0-only. GT7 Enhanced Edition is a modified version of it: changed by lowbit between 23 November and 26 December 2026. The history of GT7Patcher up to that commit is kept in this repository.
 - **GT7 patch definitions** were released without naming an author. They are based on earlier offline-patch work by High-Speed007 and PSVIETHOA, with testing credited to Dr.Yenyen. These credits are retained here and in generated patch snapshots. No explicit software license or redistribution terms accompanied the patch XML available to this project.
 - **elfldr notification helper** by John Törnblom, from `ps5-payload-dev/elfldr` commit `02cfe91eb3f9697787460ad77d73ff951f801f50`. The retained files are in `vendor/notify` and are licensed under GPL-3.0-or-later; the corresponding license is in `vendor/notify/LICENSE`.
 - **Physical-memory write method** adapted and substantially modified from `shared/proc_rw.c` in `illusionyy/ps-patch-system` commit `e6da6e4d9c5954ee848b24ea211dd8ba706621c7`. It is licensed under Apache-2.0; the license is in `vendor/ps-patch-system-LICENSE`. The upstream repository contains no `NOTICE` file.

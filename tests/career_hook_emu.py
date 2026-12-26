@@ -161,7 +161,7 @@ class Game(Avx):
     """One start of GT7: CreateInitialUserData, the login thread, and what is then written to the online save."""
 
     def __init__(self, image, offline=None, online=None, mount=None, buttons=(), refuse=(), users=(), import_users=(), had=(), restore=(), make_error=None, anyway=(0, ()), sdmem_fails=0, dialog_error=0,
-                 waits=400, reload_during_import=False, network=0, real_offline=False, files=None, account=b"", thread=None):
+                 waits=400, reload_during_import=False, network=0, real_offline=False, files=None, account=b"", thread=None, room=0):
         self.offline, self.online, self.mount_errors = offline, online, list(mount or [])
         self.buttons, self.refuse, self.sdmem_fails, self.dialog_error = list(buttons), set(refuse), sdmem_fails, dialog_error
         self.waits, self.reload = waits, reload_during_import
@@ -239,7 +239,7 @@ class Game(Avx):
         self.w64(manager + 8, self.file)
         self.w64(self.file + 8, inner)
         self.w64(inner + 0x698, self.new(0x20))
-        room = max(0x20000, len(self.online) + 0x1000 if self.real else 0)
+        room = room or max(0x20000, len(self.online) + 0x1000 if self.real else 0)
         self.buffer = self.new(room)
         self.w64(self.file + 0x28, room)
         self.w64(self.file + 0x30, self.buffer)
@@ -718,7 +718,7 @@ def main():
         nonlocal done
         if not mine():
             return
-        g = Game(image, **setup)
+        g = Game(setup.pop("image", image), **setup)
         s = g.start()
         try:
             check(g, s)
@@ -749,6 +749,10 @@ def main():
     not_imported = "Your online career could not be imported."
     question = "Your online career was found on this PS5."
     online = online_save()
+
+    def without_patch(patch, check=True):
+        return build_image(sys.argv[1], check, patch)
+    unchecked = without_patch(None, check=False)
 
     scenario("offline save", loaded, offline=offline_save(), online=online)
     scenario("offline save, busy at first", loaded, offline=offline_save(), online=online, mount=[0x809f0003] * 5)
@@ -974,6 +978,90 @@ def main():
             scenario(f"online record {i} missing", import_fails(0x300 + i, []), online=online_save(skip=(i,)), buttons=[1], waits=60)
     scenario("online records nobody needs missing", imports_without([0, 58]), online=online_save(skip=(0, 58)), buttons=[1])
 
+    # An online save that broke off and goes on with zeros: the last record of its list ends in 128 of them or more.
+    # Driver and styles behind it do not make it whole.
+    def broken_at(i, stays):
+        """From this byte of that record on it is zeros."""
+        at = online.index(NAMES[i].encode().ljust(8, b"\0")) + 8 + stays
+        return online[:at] + bytes(len(online) - at)
+
+    def not_offered(g, s, answer=0):
+        there = dict(split(g.online))
+        goes_on(g, s, NOT_FOUND, [i for i in EXTRAS if i in KIND2 or NAMES[i] in there])
+        assert s["import_"] == 0x400 and s["answer"] == answer and s["online"] == 2 and not g.shown, s
+    whole = size_of(59)
+    for stays in (0, 1, whole - 129, whole - 128):
+        scenario(f"broke off, {whole - stays} zeros", not_offered, online=broken_at(59, stays))
+    for i in (16, 41, 58):  # in the cars, and with the parts that a career needs
+        scenario(f"broke off in record {i}", not_offered, online=broken_at(i, 60))
+    broken = broken_at(59, 60)
+    scenario("broke off, no record behind it", not_offered, online=broken[:-64] + struct.pack("<I", 16) + b"BAD name" + bytes(80))
+    for stays in (whole - 127, whole - 1, whole):
+        scenario(f"whole, {whole - stays} zeros at its end", new_career(2, 1), online=broken_at(59, stays), buttons=[2])
+    scenario("whole, zeros in the middle", new_career(2, 1), online=online_save(change={33: body(33, 0xB0)[:-150] + bytes(150)}), buttons=[2])
+    for i in (16, 59):
+        scenario(f"broke off in record {i}, import chosen before", import_fails(0x400, [], asked=False), online=broken_at(i, 60), import_users=[USER], waits=60)
+    scenario("broke off, new career chosen before", new_career(0, 0), online=broken, users=[USER])
+    scenario("broke off, save gone, go on", then(lambda g, s: not_offered(g, s, 5), 1), online=broken, had=[USER], buttons=[2])
+    scenario("broke off, there is an offline save", loaded, offline=good, online=broken)
+
+    # GT7 goes on in such a save, and its own writer puts what offline play changed behind the broken record.
+    g = Game(image)
+    assert [NAMES[i] for i in NAMES if i not in KIND2 and g.call(0x3402222, [i])[1]] == ["DRIVERIV", "STYLEIV"], "career.c and career_hook.c know these two"
+
+    def record(name, data):
+        return struct.pack("<I", len(data)) + name.encode().ljust(8, b"\0") + data
+
+    def plays(g):
+        """Driver and styles changed; the online save after that."""
+        g.login()
+        for i in (45, 51):
+            g.now[i] = body(i, 0xC0)
+            g.call(0x35ecacb, [i, g.bytes_(b"play".ljust(16, b"\0") + struct.pack("<QQ", 4, 15)), g.queue])
+        return g.online
+
+    def refused_again(how):
+        def check(g, s):
+            how(g, s)
+            after = plays(g)
+            names = [n for n, _ in split(after)]
+            assert names[-2:] == ["DRIVERIV", "STYLEIV"] and names[-3] == NAMES[at], names
+            for setup, expected in ((dict(buttons=[1]), not_offered), (dict(import_users=[USER], waits=60), import_fails(0x400, [], asked=False))):
+                again = Game(image, online=after, **setup)
+                expected(again, again.start())
+        return check
+    for at in (16, 41, 44):  # in the cars; the last part that a career needs; behind it
+        scenario(f"broke off in record {at}, played on", refused_again(not_offered), online=broken_at(at, 60), buttons=[1])
+    at = 41
+    # What a start without the career check leaves is the same.
+    scenario("broke off, played on by another version", refused_again(lambda g, s: None), online=broken_at(41, 60), image=unchecked)
+
+    def offered(g, s):
+        there = dict(split(g.online))
+        goes_on(g, s, NOT_FOUND, [i for i in EXTRAS if i in KIND2 or NAMES[i] in there])
+        assert not s["import_"] and s["answer"] == 2 and g.shown == [question], s
+    # With more cars than the made-up ones: the emulated GT7 then takes records as they are, zeros too.
+    needed = online_save(skip=[i for i in all_ if i > 41], change={16: b"\xD0" * 2000})[:-64]
+    ends = needed[:-128] + bytes(128)  # in the middle of STGDBK
+    driver, styles, other = (record(n, b"\xD1" * 60) for n in ("DRIVERIV", "STYLEIV", "UCWLIV"))
+    cut_driver, cut_styles, cut_other = (record(n, b"\xD1" + bytes(150)) for n in ("DRIVERIV", "STYLEIV", "UCWLIV"))
+    for title, save, refused in (
+            ("driver only behind it", ends + driver, True),
+            ("both, the other way round", ends + styles + driver, True),
+            ("in the styles", needed + driver + cut_styles, True),
+            ("in the styles, driver behind them", needed + cut_styles + driver, True),
+            ("127 zeros in front of them", needed[:-128] + b"\1" + bytes(127) + driver + styles, False),
+            ("127 bytes, all zeros", needed + record("UCWLIV", bytes(127)) + driver + styles, False),
+            ("whole styles and driver", needed + driver + styles, False),
+            ("a record that goes on behind them", ends + driver + styles + other, False),
+            ("another name", ends + record("STYLEIVX", b"\xD1" * 60), False),
+            ("zeros in the driver, a record behind it", needed + cut_driver + other, False)):
+        scenario(f"broke off or not: {title}", not_offered if refused else offered, online=save + bytes(64), buttons=[2])
+    # A record that is longer than the rest of the file is none, and nothing behind the file is looked at.
+    full = needed + cut_other
+    scenario("the last record fills the file", not_offered, online=full, room=len(full))
+    scenario("the last record is longer than the file", offered, online=needed + struct.pack("<I", 152) + cut_other[4:], room=len(full), buttons=[2])
+
     # Chosen on the page before the start: no question, and never a new career by accident.
     def without_question(g, s):
         goes_on(g, s, NOT_FOUND, imported + EXTRAS)
@@ -993,10 +1081,6 @@ def main():
     # The online save on the console: whatever happens at the start, the game's own code for it may later
     # change the records of driver and styles and the livery and driver file, from what was in them, and
     # nothing else. "Whatever" includes the login thread, before, after and in the middle of the load.
-    def without(patch, check=True):
-        return build_image(sys.argv[1], check, patch)
-    unchecked = without(None, check=False)
-
     def content(save):
         """The records; driver and styles without the zeros up to the size that the game reads."""
         return [(n, b.rstrip(b"\0") if n in ("DRIVERIV", "STYLEIV") else b) for n, b in split(save)]
@@ -1068,6 +1152,8 @@ def main():
     played = played_online(online)
     every_way(played)
     every_way(online)  # one that an offline start has made
+    for thread in ("before", "right after they were read", "before the game takes them", "after"):
+        online_kept("broke off", broken, thread=thread, garage=fresh(16))
     # Each answer that GT7's server could give, at each moment.
     for answer in range(1, 6):
         for thread in ("before", *THREAD, "after"):
@@ -1096,15 +1182,15 @@ def main():
         ways = dict(listed=EXTRAS) if off else dict(buttons=[2])
         if not mine():
             continue
-        noticed("without 0x82e18d", without(0x82e18d, not off), online, thread="before the game takes them", offline=good, **ways)
-        noticed("without 0x832527", without(0x832527, not off), played, account=account, **ways)
-        noticed("without 0x82f8cd", without(0x82f8cd, not off), played, second=True, **ways)
+        noticed("without 0x82e18d", without_patch(0x82e18d, not off), online, thread="before the game takes them", offline=good, **ways)
+        noticed("without 0x832527", without_patch(0x832527, not off), played, account=account, **ways)
+        noticed("without 0x82f8cd", without_patch(0x82f8cd, not off), played, second=True, **ways)
     # The check's own code lies where the thread's question was, so these two only without it.
-    noticed("without 0x82e14c", without(0x82e14c, False), played, network=1, listed=EXTRAS)
-    noticed("without 0x61e92f", without(0x61e92f, False), played, listed=EXTRAS)
+    noticed("without 0x82e14c", without_patch(0x82e14c, False), played, network=1, listed=EXTRAS)
+    noticed("without 0x61e92f", without_patch(0x61e92f, False), played, listed=EXTRAS)
     # An import that found less than was read is not a good one, even in a game where the thread may empty the list.
     for thread in (during, "right after they were read", "before the game takes them"):
-        g = Game(without(0x82e18d), online=played, thread=thread, waits=60, **(dict(buttons=[1]) if thread == during else dict(import_users=[USER])))
+        g = Game(without_patch(0x82e18d), online=played, thread=thread, waits=60, **(dict(buttons=[1]) if thread == during else dict(import_users=[USER])))
         s = g.start()
         assert g.stopped and s["import_"] in (0x200, 0x30a) and not s["saving"] and not g.save(), (thread, hex(s["import_"]))
         done += 1

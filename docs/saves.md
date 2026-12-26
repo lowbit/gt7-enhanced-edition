@@ -15,6 +15,14 @@ When you start GT7 without an offline save and the online save holds a career, G
   before that, it asks again.
 - **New career** is remembered for that user and not asked again. You can still import later on the page.
 - An online save that is not complete is not imported, and GT7 says so.
+- An online save that broke off, so that its end is missing, is not offered: GT7 starts a new career, and a notification says
+  why. The career in that save stays as it is, and playing offline does not make it whole. Look at **Go back to the online
+  save** first: when it says "Comes back: first copy", GT7 EE has a whole copy of its own. Or add a whole copy of the save
+  from this console with **Phone or PC** and import it on the page.
+- Not every break can be seen. A save that lost only its last few bytes, or that ends where a part ends, can look whole. A
+  save that broke off in the styles is not offered at first, but offline play then writes new styles over that place, and
+  after that the save looks whole: small parts behind the styles are gone, the wheels among them, and the cars, credits
+  and progress are there. When one of the seven parts that every career needs is gone, the save is never imported.
 
 You can also decide before the start: **Save Data**, **At the next start** on the page has *Ask me*, *Import my online
 career* and *New career*.
@@ -24,7 +32,8 @@ and styles, and uses the same liveries. When these cannot be read at a start, GT
 written over them until the next start. The payload still copies the save once for every user before anything else. Wait
 for "GT7 EE is ready" before you start GT7. The copy is kept in `/data/gt7-ee/career/online-original/`.
 
-Do not start another save tool while GT7 EE looks at the saves or works on them.
+Use another save tool only after a restart of the PS5 without GT7 EE loaded (take it out of the autoload first): on a PS5
+where GT7 EE had run, the console switched itself off twice when a save tool was loaded. The cause is not known.
 
 ## You already play offline: import on the page
 
@@ -33,7 +42,8 @@ that user, which is backed up first. **Undo the import** brings it back, without
 
 - The new save is built in a copy, read back and checked, and only then takes the place of the old one in one step. If the
   payload or the console stops halfway, the old save is still there.
-- An online save that is not complete, or that comes from a newer GT7 than the offline career, is refused, with the reason.
+- An online save that is not complete, that broke off, or that comes from a newer GT7 than the offline career, is refused,
+  with the reason.
 - Before you hold the button, the page says whose career is replaced, by which save, and how many cars there are now and
   will be then.
 - With **Phone or PC** you can add an online save you copied off this console earlier (`sdimg_sce_sdmemory`). It belongs to
@@ -90,8 +100,8 @@ GT7 shows a message and is closed. Nothing is saved over the old save. The page 
   gone, and starts no new career by itself: **Close GT7** and restore the last good backup on the page, or **Go on**
   without it. If you deleted the save yourself, choose **Go on without it** on the page.
 - **No backup can help:** the page cannot repair the save. Delete only the save `gt7offline` of that user with a save
-  manager; GT7 then starts without an offline career, and the online one can be imported. **Do not delete the data of GT7
-  in the PS5 settings: your online career may go with it.**
+  manager, after a restart of the PS5 without GT7 EE loaded. GT7 then starts without an offline career, and the online one
+  can be imported. **Do not delete the data of GT7 in the PS5 settings: your online career may go with it.**
 - **GT7 refused one part of it,** for example the cars: restore an older backup that works. When there is none, **Start
   anyway once** lets the next start go on without that part. The part then begins empty and is saved that way at the world
   map. The save is backed up first, and that backup stays.

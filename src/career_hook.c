@@ -33,6 +33,8 @@ typedef struct Record Record; /* one of GT7's save records: a C++ object */
 #define SIZE(r) ((uint64_t (*)(Record *))(*(void ***)(r))[0x78 / 8])(r)
 #define RECORDS CAREER_RECORDS
 #define GARAGE 16
+#define DRIVER 0x5649524556495244 /* "DRIVERIV" */
+#define STYLES 0x005649454c595453 /* "STYLEIV" */
 
 GAME Record *game_record(uint32_t index);
 GAME Record *offline_filter(uint32_t index); /* driver, liveries and styles only */
@@ -342,6 +344,35 @@ static uint32_t too_large(void)
     mutex_unlock(online_manager->lock);
     return found;
 }
+/* Did the online save break off? The rule of gt7_broken_off (career.c): the last
+ * record ends in 128 zeros or more, or the last one in front of driver and
+ * styles, which offline play has put behind it. The game takes such a record. */
+static int broken_off(void)
+{
+    mutex_lock(online_manager->lock);
+    const unsigned char *at = online_manager->file->data, *end = at + online_manager->file->size;
+    int broken = 0;
+    while (end - at >= 12)
+    {
+        uint32_t size = *(const uint32_t *)at;
+        uint64_t name = *(const uint64_t *)(at + 4), rest = name;
+        unsigned char c;
+        while (c = (unsigned char)rest, (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')
+            rest >>= 8;
+        if (!name || rest || !size || size >= 0x1000000 || size > end - at - 12)
+            break;
+        at += size + 12;
+        int left = 16; /* times eight zeros */
+        while (size >= 128 && left && !((const uint64_t *)at)[-left])
+            left--;
+        if (!left)
+            broken = 1;
+        else if (name != DRIVER && name != STYLES)
+            broken = 0;
+    }
+    mutex_unlock(online_manager->lock);
+    return broken;
+}
 /* A bit for each record that was read from the online save. A garage (version
  * 4) without a car is none: offline play once emptied such saves. */
 static uint64_t held(const Online *online)
@@ -421,6 +452,7 @@ int career_load(void)
         if (load != CAREER_NOT_FOUND)
             stop(text_load_failed, text_closing);
         uint32_t large = 0;
+        int broken = 0;
         uint64_t records = 0, count = 0;
         state.step = CAREER_STEP_ONLINE;
         state.online = read_online(online, 1);
@@ -430,10 +462,14 @@ int career_load(void)
             count = online->count;
             large = too_large();
             records = held(online);
+            broken = broken_off();
         }
         if (listed(career_choices.import_users))
             state.answer = CAREER_ANSWER_IMPORT;
-        if ((large || records >> GARAGE & 1) && (!state.answer || state.answer == CAREER_ANSWER_GO_ON) && !listed(career_choices.new_users))
+        int offer = (large || records >> GARAGE & 1) && (!state.answer || state.answer == CAREER_ANSWER_GO_ON) && !listed(career_choices.new_users);
+        if (offer && broken)
+            state.import = CAREER_IMPORT_BROKEN;
+        else if (offer)
         {
             int button;
             state.step = CAREER_STEP_ASKING;
@@ -447,7 +483,9 @@ int career_load(void)
             uint32_t result = CAREER_IMPORT_TOO_NEW + large - 1;
             records = CAREER_NEEDED & ~records;
             state.step = CAREER_STEP_IMPORTING;
-            if (!large && records)
+            if (broken)
+                result = CAREER_IMPORT_BROKEN;
+            else if (!large && records)
                 result = CAREER_IMPORT_MISSING + (uint32_t)__builtin_ctzll(records);
             else if (!large)
             {

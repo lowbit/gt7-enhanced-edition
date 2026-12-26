@@ -25,7 +25,8 @@ const INTRO = {
         if (u && offlineState(u) === 'not now') return ['Save Data', 'The offline save could not be read right now. It is read again by itself.'];
         if (u && refusedPart(u)) return anywayWaits(u) ? ['Ready for one start', `GT7 goes on without: ${allowedParts()}.`] : ['A part of the save was refused', `GT7 could not read it: ${refusedPart(u)}. See what you can do.`];
         if (next && next.choice === 'import') return ['Import at the next start', 'GT7 brings your online career in when you start it.' + tail];
-        if (next && next.choice === 'new') return ['New career at the next start', next.live ? 'The online career can still be imported later.' : 'GT7 starts from zero.'];
+        if (next && next.choice === 'new') return ['New career at the next start', next.asks ? 'The online career can still be imported later.' : next.live ? 'The online save broke off: its end is missing.' : 'GT7 starts from zero.'];
+        if (next && next.live && !next.asks) return ['The online save broke off', 'Its end is missing, so GT7 does not offer it. See what you can do.'];
         if (next && next.live && !emptyCareer(next.live)) return ['Online career found', 'GT7 asks at its next start if you want it.'];
         if (u && u.lastImport) return ['Your career is offline', 'The online career is in the offline game.' + tail];
         if (s && importHelps(u, s)) return ['Online career found', 'Bring it into the offline game.' + (u.offline.found && !emptyCareer(u.offline) ? ' It would take the place of your offline career.' : '') + tail];

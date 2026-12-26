@@ -8,7 +8,8 @@
  *    this console holds a career, the player chooses "Import" or "New career".
  *    A choice made on the page before the start counts without the question.
  *    Import hands every online record to the game through GT7's own code; the
- *    game writes its offline save soon after.
+ *    game writes its offline save soon after. One that broke off is not offered
+ *    and not imported, and stays as it is.
  *    When this player had an offline save, the message says that it is gone:
  *    close, or go on as above. When a backup waits to be restored, the check
  *    makes an empty save for it (only GT7 can) and the payload closes GT7.
@@ -78,6 +79,7 @@
 #define CAREER_IMPORT_TOO_NEW 0x100 /* + index: record larger than this GT7 knows; nothing was handed over */
 #define CAREER_IMPORT_CHANGED 0x200 /* not every record that was read was handed over */
 #define CAREER_IMPORT_MISSING 0x300 /* + index: not in the online save; nothing was handed over */
+#define CAREER_IMPORT_BROKEN 0x400 /* the online save broke off: not offered, or nothing was handed over */
 /* A whole online save holds all of these: GAMECTX, GMSTATS, GARAGE, EVTRECIV,
  * PROGRESS, QUEST and STGDBK. */
 #define CAREER_NEEDED (1ull << 13 | 1ull << 14 | 1ull << 16 | 1ull << 10 | 1ull << 33 | 1ull << 37 | 1ull << 41)

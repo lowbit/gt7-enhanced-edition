@@ -132,11 +132,42 @@ async function main() {
         const zip = Buffer.from(await sent.find(m => m.type === 'complete').blob.arrayBuffer());
         assert(zip.subarray(30 + 'eboot.bin'.length, 30 + 'eboot.bin'.length + before.length).equals(before));
     }
+    /* Another copy: as long as the clean file, with the PS5's mark and places of its own. Its corrections are used then, not those of the first one. */
+    const second = Buffer.from(before), own = [[0, 4], [4 * 1024 * 1024 - 9, 15], [before.length - 16, 15]];
+    for (const [at, n] of own) second.fill(0xdd, at, at + n);
+    Buffer.from('5414f5ee', 'hex').copy(second);
+    const both = { ...packed, inputs: [...packed.inputs, { size: second.length, sha256: sha(second), shift: 0, records: own.map(([at, n]) => [at, before.subarray(at, at + n).toString('hex')]) }] };
+    for (const [mark, spoil] of [['5414f5ee', 0], ['4f153d1d', 0], ['5414f5ee', 1]]) {
+        const file = Buffer.from(second), sent = [];
+        Buffer.from(mark, 'hex').copy(file);
+        file[1000] ^= spoil;
+        await handle({ type: 'scan', files: [Object.assign(new Blob([file]), { name: 'eboot.bin' })], manifest: { files: [both] } }, m => sent.push(m));
+        assert.equal(sent.find(m => m.type === 'row').row.kind, spoil ? 'unsupported' : 'old');
+        assert.equal(sent.find(m => m.type === 'scanned').ready, !spoil);
+        if (spoil) { await assert.rejects(handle({ type: 'convert' }, m => sent.push(m))); continue; }
+        await handle({ type: 'convert' }, m => sent.push(m));
+        const zip = Buffer.from(await sent.find(m => m.type === 'complete').blob.arrayBuffer());
+        assert(zip.subarray(30 + 'eboot.bin'.length, 30 + 'eboot.bin'.length + before.length).equals(before));
+    }
+    /* A file that is known beside one that is not: nothing is made, not even the first one. */
+    {
+        const name = (bytes, path) => Object.assign(new Blob([bytes]), { name: path }), sent = [], other = { path: 'logiWheel.prx', size: 5, sha256: sha('clean'), required: true, inputs: [] };
+        await handle({ type: 'scan', files: [name(second, 'eboot.bin'), name('other', 'logiWheel.prx')], manifest: { files: [both, other] } }, m => sent.push(m));
+        assert.deepEqual(sent.filter(m => m.type === 'row').map(m => m.row.kind), ['old', 'unsupported']);
+        assert.equal(sent.find(m => m.type === 'scanned').ready, false);
+        await assert.rejects(handle({ type: 'convert' }, m => sent.push(m)));
+    }
     /* One more changed byte: not known, and never converted into something else. */
     same[1000] ^= 1;
     assert.equal(classify(spec, same.length, sha(same)).kind, 'unsupported');
     await assert.rejects(convertFile(new Blob([same]), spec, { shift: 0, records }), /verification failed/);
 
+    /* The copy of issue 7: every file of it, each with corrections of its own. */
+    const issue7 = { 'eboot.bin': 'e7b9baae', 'libSieRdNNabla.prx': '57eee026', 'logiWheel.prx': '2bb24e17', 'sce_module/libSceNpCppWebApi.prx': 'b05d59de', 'sce_module/libScePfs.prx': '12f96b79', 'sce_module/libc.prx': 'dd16c0ed' };
+    for (const [path, start] of Object.entries(issue7)) {
+        const file = manifest.files.find(f => f.path === path), input = file.inputs.find(i => i.sha256.startsWith(start));
+        assert(input && input.size === file.size && input.shift === 0 && input.records, path);
+    }
     for (const file of manifest.files) for (const input of file.inputs ?? []) {
         const found = classify(file, input.size, input.sha256), recipe = found.recipe;
         if (input.packer) {

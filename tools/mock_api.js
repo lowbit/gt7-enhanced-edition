@@ -46,7 +46,7 @@ function newState() {
     const uid = '1a2b3c4d', kinds = ['auto', 'import', 'manual', 'auto', 'auto', 'auto', 'kept', 'manual', 'damaged', 'auto', 'auto', ''];
     return {
         drop: false, failJob: '', refuse: '', slow: 1, startGame: true, startStage: 'saved patches applied', hookReports: true, looksLate: false, cut: [], marks: [], made: 0, revision: 1000, lose: '', scan: null,
-        status: {version: '1.1.0', title: 'PPSA01317', token: 'a'.repeat(32), engineRunning: true, engineActive: true, gameRunning: 0, message: 'Ready.',
+        status: {version: '1.1.1', title: 'PPSA01317', token: 'a'.repeat(32), engineRunning: true, engineActive: true, gameRunning: 0, message: 'Ready.',
             launch: {requests: 0, pid: 0, stage: 'waiting for a launch request', failed: ''},
             hook: {state: 'in', address: '0x567868c0', locked: true, repairs: 0, problem: ''},
             config: {patches: ['offline_mode', 'opening_movie_skip', 'clock_fix'], preset: 0, units: 0, language: -1, country: -1, speed: 0, mass: 0, power: 2, torque: 2, temperature: 1, autostart: 1, aspect: -1, important: 1, career_check: 1},
@@ -58,8 +58,8 @@ function newState() {
         hud: read('build/race_menu.json').raceInfoDisplay,
         career: {gameRunning: false, scanned: true, scanning: false, job: null, auto: {running: false, checked: '2026-12-23 11:20', error: ''}, foreground: uid, users: [
             {uid, name: 'player_one', offline: {found: true, usable: true, date: '2026-12-23 11:19', from: 'save', career: career(14, 9), error: '', unreadSeconds: 0}, lastImport: '',
-                sources: [{key: 'live', label: 'Online save on this console', date: '2026-09-30 21:04', hasCareer: true, salvaged: false, career: career(312, 214), missing: '', newer: '', error: ''},
-                    {key: 'mine:old_copy', label: 'File you added: old_copy', date: '2026-08-02 10:00', hasCareer: true, salvaged: true, career: career(290, 190), missing: '', newer: 'GAMECTX', error: ''}],
+                sources: [{key: 'live', label: 'Online save on this console', date: '2026-09-30 21:04', hasCareer: true, broken: false, salvaged: false, career: career(312, 214), missing: '', newer: '', error: ''},
+                    {key: 'mine:old_copy', label: 'File you added: old_copy', date: '2026-08-02 10:00', hasCareer: true, broken: false, salvaged: true, career: career(290, 190), missing: '', newer: 'GAMECTX', error: ''}],
                 backups: kinds.map((k, i) => backup(uid, i, `2026-12-${23 - Math.floor(i / 2)} ${20 - i}:32:00`, k, k === 'damaged' ? null : career(14 - i, 9)))},
             {uid: '5e6f7a8b', name: 'player_two', offline: {found: false, usable: false, date: '', from: '', career: null, error: '', unreadSeconds: 0}, sources: [], lastImport: '', backups: []}]},
     };
@@ -396,7 +396,7 @@ function create() {
             const name = get('name', 72), owner = get('uid', 20), before = seen(s);
             if (!body.length || !isFile(name) || owner !== undefined && !u) return text(400, 'Unknown player, or a file name with more than letters, digits, dots, dashes and underscores.');
             const key = (u ? 'mine:' : 'add:') + name;
-            (u ? [u] : s.career.users).forEach(x => x.sources = x.sources.filter(y => y.key !== key).concat({key, label: (u ? 'File you added: ' : 'File without a player: ') + name, date: '2026-12-23 12:00', hasCareer: false, salvaged: false, career: null, missing: '', newer: '', error: 'the console could not open this save (a save from another console cannot be opened)'}));
+            (u ? [u] : s.career.users).forEach(x => x.sources = x.sources.filter(y => y.key !== key).concat({key, label: (u ? 'File you added: ' : 'File without a player: ') + name, date: '2026-12-23 12:00', hasCareer: false, broken: false, salvaged: false, career: null, missing: '', newer: '', error: 'the console could not open this save (a save from another console cannot be opened)'}));
             outdated(s, before);
             return json({});
         }

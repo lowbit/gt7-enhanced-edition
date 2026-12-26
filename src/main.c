@@ -48,7 +48,7 @@ typedef struct
 } AppInfo;
 extern int sceKernelGetAppInfo(pid_t, AppInfo *);
 #endif
-#define VERSION "1.1.0"
+#define VERSION "1.1.1"
 extern const char payload_version[]; /* for start.c */
 const char payload_version[] = VERSION;
 #ifndef PORT
@@ -1197,7 +1197,7 @@ static int initialize(void)
 static int is_stopping(void) { return stopping; }
 static int start_engine(void) { return start_engine_for(OVERLAY_START); }
 /* Why GT7 must not be started now, NULL when it may. changed: its files are not the
- * known ones. An old patch in them can empty the online save, if GT7 is not closed
+ * known ones. Another GT7 mod in them can empty the online save, if GT7 is not closed
  * in time: then a copy of it has to be there first. */
 static const char *no_start(int who, int changed)
 {
@@ -1214,8 +1214,8 @@ static const char *no_start(int who, int changed)
         return "Start the patch engine before launching GT7.";
     int copied = changed ? career_online_copied(copy_error, sizeof(copy_error)) : 1;
     if (copied < 0)
-        snprintf(why, sizeof(why), "An old patch in the game files can empty the online save, and there is no copy of it yet. %.90s", copy_error);
-    return copied < 0 ? why : copied ? NULL : "The online save is being copied first, because an old patch in the game files can empty it. Try again in a moment.";
+        snprintf(why, sizeof(why), "Another GT7 mod in the game files, made by someone else, can empty the online save, and there is no copy of it yet. %.90s", copy_error);
+    return copied < 0 ? why : copied ? NULL : "The online save is being copied first, because another GT7 mod in the game files, made by someone else, can empty it. Try again in a moment.";
 }
 static const char *cleaner_refused(void) { return no_start(OVERLAY_START, 1); }
 static void cleaner_game(void) { (void)gt7_launch_game(); }

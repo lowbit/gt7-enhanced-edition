@@ -39,7 +39,7 @@ function classify(spec, size, hash) {
     // Whoever makes a package puts in a file of its own when the game has none. The game does not need the other one.
     if(recipe&&recipe.packer)return {kind:'clean',label:'From the package builder, nothing to do'};
     // An input without records of its own was changed in the same places as the file's first one.
-    return recipe?{kind:'old',label:'Ready to unpatch',recipe:{records:spec.inputs[0].records,...recipe}}:{kind:'unsupported',label:'Unrecognized file: not supported'};
+    return recipe?{kind:'old',label:'Ready to unpatch',recipe:{records:spec.inputs[0].records,...recipe}}:{kind:'unsupported',label:'Not known yet'};
 }
 function collect(files, manifest) {
     const paths=new Map(), names=new Map();
