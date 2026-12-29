@@ -52,8 +52,10 @@ function savesLocked() {
 }
 // The player's name behind a title, when there are several players.
 const ofPlayer = u => users().length > 1 ? ` of ${esc(u.name)}` : '';
+// GT7 cannot use saves at all: sce_sys/keystone is missing in this copy of it. No backup helps.
+const NO_SAVES = 0x809f0001;
 // GT7 itself could not open the save of this player at its last start.
-const gt7Failed = u => lastUser(u) && D.start.last.result === 'load_failed' && !D.start.last.refused && parseInt(D.start.last.load, 16) !== 0x809f0003;
+const gt7Failed = u => lastUser(u) && D.start.last.result === 'load_failed' && !D.start.last.refused && [0x809f0003, NO_SAVES].indexOf(parseInt(D.start.last.load, 16)) < 0;
 /* What is known about the offline save: 'none', 'good', 'damaged', 'not now' (could not be read, which says nothing about it), 'stuck' (that has lasted for minutes, or GT7 could not open it either),
    'unknown' (not read yet, or not since a job replaced it). */
 function offlineState(u) {
@@ -101,21 +103,34 @@ function partWords(names) {
 const notOffered = s => s.tooNew ? 'The online save comes from a newer version of GT7.' : 'The online save broke off: its end is missing.';
 // Why nothing can be imported from this online save, or ''.
 function onlineProblem(s) {
-    if (s.tooNew) return 'This online save comes from a newer version of GT7. GT7 1.71 cannot read it and would crash, so it is not imported. The career in it stays as it is.';
     if (s.broken) return 'This online save broke off: its end is missing. Go back to the online save, in Save Data, may offer a whole first copy. Or add a whole copy in Phone or PC.';
     if (s.missing) return `This online save is not complete. Missing: ${partWords(s.missing)}.`;
+    if (s.tooNew && !s.fit) return 'This online save comes from a newer version of GT7 that GT7 EE does not know yet, so it is not imported. The career in it stays as it is.';
     if (s.newer) return 'This online save comes from a newer GT7 than your offline career. If you imported an older save just now: start GT7, play until the world map opens, close it, then try again.';
     if (emptyCareer(s)) return 'This online save holds an empty career: no cars and no credits earned.';
     return s.error ? `This online save cannot be used: ${plain(s.error)}.` : '';
 }
 
+// What GT7 1.71 cannot have of the career of a newer GT7, as sentences. f: the payload's numbers.
+const isAre = n => n === 1 ? 'is' : 'are';
+function staysBehind(f) {
+    const x = [];
+    if (f.carsOut) x.push(`${plural(f.carsOut, 'car')} that GT7 1.71 does not have`);
+    if (f.booksOut) x.push(`${plural(f.booksOut, 'menu book')} of the newer GT7`);
+    x.push('notes that only the newer GT7 knows');
+    return `Left out: ${x.join(', ')}.` + (f.levelFrom ? ` Collector level ${f.levelFrom} becomes 70.` : '');
+}
+const lostStyles = f => { const n = f.stylesFirst + f.stylesPlain; return n ? `${plural(n, 'car')} had the paint and wheels of another car in the online save` : ''; };
+
 /* ---------- the start of GT7 ---------- */
+// GT7 cannot take the career of a newer GT7 at its start, the page can.
+const NEWER_LATER = 'This online save comes from a newer version of GT7, so GT7 cannot take it at its start. Start a new career, go to the world map, close GT7, then import it here: most of it can be brought over.';
 // What GT7 does at its next start when this player has no offline save: {choice: 'ask', 'import' or 'new', live: the online save GT7 reads, asks: GT7 would offer it, why: what keeps it from being imported}. Otherwise null.
 function startChoice(u) {
     if (!D.start || !D.start.enabled || !patch('offline_mode') || u.offline.found) return null;
     const id = u.uid.toLowerCase(), has = l => l.indexOf(id) >= 0, live = u.sources.filter(s => s.key === 'live' && s.hasCareer)[0];
     return {choice: has(D.start.import_next) ? 'import' : has(D.start.new_career) ? 'new' : 'ask', live, asks: !!live && !live.broken && !live.tooNew,
-        why: live ? onlineProblem(live) : D.career.scanned ? 'No online career was found on this PS5.' : 'The online save has not been read yet. Try again in a moment.'};
+        why: live ? onlineProblem(live) || (live.tooNew && NEWER_LATER) : D.career.scanned ? 'No online career was found on this PS5.' : 'The online save has not been read yet. Try again in a moment.'};
 }
 const NEXT = {
     ask: n => n.asks ? 'GT7 asks if you want your online career' : 'GT7 starts a new career',
@@ -143,9 +158,10 @@ function lastStart() {
     case 'new_career': return 'The last start began a new career.';
     case 'not_asked': return 'GT7 could not show its question and began a new career. The online career can still be imported.';
     case 'online_broken': return 'The online save broke off: its end is missing. GT7 did not import it and began a new career. The career in it stays as it is. Go back to the online save may offer a whole first copy. Or add a whole copy in Phone or PC and import it.';
-    case 'online_newer': return 'The online save comes from a newer version of GT7, and GT7 1.71 cannot read it. GT7 did not import it and began a new career. The career in it stays as it is.';
+    case 'online_newer': return 'The online save comes from a newer version of GT7, so GT7 began a new career. Most of a career of 1.72 or 1.73 can be brought over: go to the world map, close GT7, then import it here.';
     case 'online_unreadable': return 'GT7 found no complete online save and began a new career.';
     case 'load_failed': return u && refusedPart(u) ? `GT7 could not read one part of the offline save: ${refusedPart(u)}. Nothing was changed.`
+        : parseInt(l.load, 16) === NO_SAVES ? 'GT7 cannot use saves at all (0x809f0001). Your career is not damaged. Very likely the file sce_sys/keystone is missing in this copy of GT7: take it from the original package and pack the game again.'
         : parseInt(l.load, 16) === 0x809f0003 ? 'The PS5 was still busy with the offline save. Nothing was changed. Start GT7 again.' : 'GT7 could not read the offline save. Nothing was changed.';
     case 'import_failed': return (code >= 0x400 && code < 0x500 ? 'The online save broke off: its end is missing. GT7 did not import it.' : code >= 0x300 ? 'The online save is not complete, so GT7 did not import it.' : code >= 0x100 && code < 0x200 ? 'The online save comes from a newer GT7, so it was not imported.' : 'GT7 could not import the online career.') + ' Nothing was changed.';
     }
@@ -408,9 +424,11 @@ const sourceId = (u, x) => u.uid + ' ' + x.key;
 const carsOf = c => c && c.cars != null ? plural(c.cars, 'car') : '';
 // What an import does, before the button is held: whose career goes, what comes and from where.
 function importText(u, o) {
-    const on = o.career, off = u.offline.career, x = [], both = carsOf(on) && carsOf(off), fewer = both ? off.cars - on.cars : 0;
+    const f = o.fit, on = f && o.career ? Object.assign({}, o.career, {cars: f.cars}) : o.career, off = u.offline.career, x = [], both = carsOf(on) && carsOf(off), fewer = both ? off.cars - on.cars : 0;
     if (o.salvaged) x.push('GT7 has written over the start of this online save. The rest was searched and a career was found, but something may be missing.');
     if (onlineProblem(o)) x.push(onlineProblem(o));
+    else if (o.tooNew) x.push(`This career is from a newer GT7. ${f.cars} of ${plural(f.cars + f.carsOut, 'car')} ${isAre(f.cars)} brought over. ${staysBehind(f)} A part that only the newer GT7 has may be missing or wrong. Your online save is not changed.`);
+    if (f && lostStyles(f)) x.push(`${lostStyles(f)}. ${f.stylesFirst + f.stylesPlain === 1 ? 'It gets' : 'They get'} the old look back, or a plain one.`);
     if (fewer > 2 && fewer * 5 >= off.cars) x.push(`You would have ${plural(fewer, 'car')} fewer than now.`);
     return (x.length ? `<b>${esc(x.join('\n'))}</b>\n` : '') + esc([
         both ? `${u.name}: ${carsOf(off)} ${off.cars === 1 ? 'becomes' : 'become'} ${carsOf(on)}` : `Player: ${u.name}`,
@@ -450,7 +468,8 @@ SCREENS.import = () => {
             track.firstChild.style.transform = `scaleX(${j.state === 'done' ? 1 : j.percent / 100})`;
         }).then(j => {
             const left = without(j.result.dropped, ONLINE_ONLY), kept = without(j.result.kept, OFFLINE_ONLY);
-            const text = 'Done. Your online career is in the offline game now.' + (left ? `\nLeft out: ${left}.` : '') + (kept ? `\nNot in the online save, so they stay from the offline career: ${kept}.` : '');
+            const f = j.result.fit, look = f && [f.stylesFirst && `${plural(f.stylesFirst, 'car')} got the old look back from the first copy of the online save`, f.stylesPlain && `${plural(f.stylesPlain, 'car')} got a plain one: choose paint and wheels again`].filter(Boolean).join(', ');
+            const text = 'Done. Your online career is in the offline game now.' + (f && o.tooNew ? `\n${plural(f.cars, 'car')} came over. ${staysBehind(f)}\nLook at it in GT7. If something is wrong, Undo the import is in Save Data.` : '') + (look ? `\n${look}.` : '') + (left && !(f && o.tooNew) ? `\nLeft out: ${left}.` : '') + (kept ? `\nNot in the online save, so they stay from the offline career: ${kept}.` : '');
             if (scr !== s) { note(text); return; }
             s._busy = true;
             // A moment to see every step done, then home: Start GT7 is there, Undo is in Save Data.

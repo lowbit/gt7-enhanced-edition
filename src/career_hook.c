@@ -34,6 +34,7 @@ typedef struct Record Record; /* one of GT7's save records: a C++ object */
 #define SIZE(r) ((uint64_t (*)(Record *))(*(void ***)(r))[0x78 / 8])(r)
 #define RECORDS CAREER_RECORDS
 #define GARAGE 16
+#define STYLE 51
 #define DRIVER 0x5649524556495244 /* "DRIVERIV" */
 #define STYLES 0x005649454c595453 /* "STYLEIV" */
 
@@ -179,6 +180,8 @@ static uint32_t read_records(int fd)
                 return CAREER_READ_ERROR(CAREER_READ_BODY, index);
             if (!taken && !(anyway >> index & 1))
                 return CAREER_READ_ERROR(CAREER_READ_REFUSED, index);
+            if (index == STYLE)
+                state.own_styles = (uint16_t)(head.packed & taken);
         }
         seen |= 1ull << index;
     }
@@ -240,11 +243,12 @@ static int ask(const char *text, const char *more, const char *first, const char
         int error = 1;
         if (!dialog_used() && !(error = dialog_init()))
         {
-            uint64_t message[6], buttons[6], param[17], result[6];
-            clear(message, 6);
-            clear(buttons, 6);
-            clear(param, 17);
-            clear(result, 6);
+            struct
+            {
+                uint64_t message[6], buttons[6], param[17], result[6];
+            } dialog;
+            uint64_t *message = dialog.message, *buttons = dialog.buttons, *param = dialog.param, *result = dialog.result;
+            clear(&dialog, sizeof(dialog) / 8);
             buttons[0] = (uint64_t)first;
             buttons[1] = (uint64_t)second;
             message[0] = first ? 9 : 0;
@@ -360,8 +364,9 @@ static uint32_t look(void)
  * online save. A garage (version 4) without a car is none: offline play once
  * emptied such saves.
  * newer: TOO_NEW with a record that a newer GT7 wrote. This GT7 does not look
- * at the version: it reads such a record wrong and can crash. */
-static uint64_t held(const Node *node, uint32_t *newer)
+ * at the version: it reads such a record wrong and can crash.
+ * The styles are taken out when the offline save had its own. */
+static uint64_t held(Node *node, uint32_t *newer)
 {
     if (node->nil)
         return 0;
@@ -371,10 +376,12 @@ static uint64_t held(const Node *node, uint32_t *newer)
     Record *record = game_record(i);
     if (version > VERSION(record))
         *newer = CAREER_IMPORT_TOO_NEW + i;
+    if (i == STYLE)
+        node->index += state.own_styles; /* 52 is no record: GT7 passes over it */
     return i == GARAGE && version == 4 && !*(const uint16_t *)(node->body + 0x60) ? found : found | 1ull << i;
 }
-/* Driver, liveries and styles come from the online save at every start. The
- * list holds copies, a large livery file among them, so it is emptied then. */
+/* Driver and liveries come from the online save at every start, the styles when
+ * the offline save had none. The list holds copies, a large livery file among them, so it is emptied then. */
 static void online_extras(Online *online)
 {
     uint32_t newer = 0;

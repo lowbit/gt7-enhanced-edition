@@ -38,7 +38,7 @@ LIB, HEAP, STACK, STACK_SIZE = 0x20000000, 0x30000000, 0x40000000, 0x40000
 RELOCATIONS = 0x7169d10 - 0x7156ed0 + 0x5d22ed0  # file offset
 SAVED = [UC_X86_REG_RBX, UC_X86_REG_RBP, UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15]
 STATE = 0x7156ec8
-FIELDS = ("step saving user load online import_ answer dialog loaded_ms online_ms answered_ms done_ms blocked all_records").split()
+FIELDS = ("step saving user load online import_ answer dialog loaded_ms online_ms answered_ms done_ms blocked reading").split()  # reading: all_records and own_styles
 NOT_FOUND, USER = 0x809f0008, 0x1a2b3c4d
 NAMES = {0: "BRCRPLY", 1: "CARCOLIV", 4: "CARDICIV", 5: "CUSSTSIV", 7: "DATALOGGER", 8: "ETMTIV", 10: "EVTRECIV", 12: "FVTDCAL", 13: "GAMECTX",
          14: "GMSTATS", 16: "GARAGE", 17: "INVITEIV", 19: "GIFTIV", 21: "LRDTINV", 23: "LCLRKG", 24: "LRTTINV", 26: "MLSTNACV", 27: "MISC",
@@ -49,6 +49,7 @@ KIND2 = (46, 48)
 # The versions that this GT7 gives its records, from the check of the page.
 OWN = {name: int(version) for name, version in re.findall(r'\{"(\w+)", (\d+)\}', (ROOT / "src/career.c").read_text())}
 EXTRAS = [45, 46, 48, 51]
+BESIDE = [45, 46, 48]  # with an offline save, which has the styles of its own cars
 NO_FILES = {46: [-9], 48: [-9]}
 
 
@@ -494,7 +495,7 @@ class Game(Avx):
         assert self.real or good == body(i, good[0], struct.unpack(">H", good[4:6])[0] - OWN[NAMES[i]]), f"record {i} arrived damaged"
         if self.reload:  # another thread reads the online save again, with four records
             self.w64(self.object + 0x1ed0, 4)
-        return 0 if i in self.refuse else 1
+        return 0 if {i, (i, good[0])} & self.refuse else 1
     def rec_take2(self, r, context, data, n):
         i = self.index(r)
         self.now[i] = bytes(self.u.mem_read(data, n)) if n else fresh(i)
@@ -671,7 +672,7 @@ class Game(Avx):
             assert u.reg_read(UC_X86_REG_RSP) == sp + 8
             for n, r in enumerate(SAVED):
                 assert u.reg_read(r) == 0x1111111111111111 * (n + 1), "saved register changed"
-        assert not self.locks and not self.mounted and (self.depth or not s["all_records"])
+        assert not self.locks and not self.mounted and (self.depth or not s["reading"] & 0xffff)
         return s, u.reg_read(UC_X86_REG_RAX) & 0xffffffff
 
     def start(self):
@@ -743,8 +744,8 @@ def main():
         assert g.save() == saving
 
     def loaded(g, s):
-        goes_on(g, s, 1, kept + EXTRAS)
-        assert not g.shown and all(m == 0xA0 for _, m in g.taken[:len(kept)])
+        goes_on(g, s, 1, kept + BESIDE)
+        assert not g.shown and all(m == 0xA0 for _, m in g.taken[:len(kept)]) and g.now[51][0] == 0xA0
 
     def fails(g, s, load, text):
         assert g.stopped and s["step"] in (6, 7) and s["load"] == load and s["saving"] == 0, hex(s["load"])
@@ -787,11 +788,17 @@ def main():
 
     # "Start anyway once": exactly those records of exactly that user, and nothing else.
     def without(lost):
-        return lambda g, s: goes_on(g, s, 1, [i for i in kept if i not in lost] + EXTRAS)
+        return lambda g, s: goes_on(g, s, 1, [i for i in kept if i not in lost] + (EXTRAS if 51 in lost else BESIDE))
     scenario("anyway, refused record", loaded, offline=good, online=online, refuse=[16], anyway=(USER, [16]))
     scenario("anyway, record missing", without([16]), offline=offline_save(skip=(16,)), online=online, anyway=(USER, [16]))
     scenario("anyway, two records", without([37]), offline=offline_save(skip=(37,)), online=online, refuse=[16], anyway=(USER, [16, 37]))
     scenario("anyway, a whole save", loaded, offline=good, online=online, anyway=(USER, [16]))
+    # Without good styles in the offline save, those of the online save are better than none.
+    def online_styles(g, s):
+        goes_on(g, s, 1, kept + EXTRAS)
+        assert g.now[51][0] == 0xB0
+    scenario("anyway, no styles", without([51]), offline=offline_save(skip=(51,)), online=online, anyway=(USER, [51]))
+    scenario("anyway, refused styles", online_styles, offline=good, online=online, refuse=[(51, 0xA0)], anyway=(USER, [51]))
     damaged("anyway, another record", 0xe7050025, offline=good, refuse=[37], anyway=(USER, [16]))
     damaged("anyway, another user", 0xe7050010, offline=good, refuse=[16], anyway=(USER + 1, [16]))
     damaged("anyway, nobody", 0xe7050010, offline=good, refuse=[16], anyway=(0, [16]))
@@ -802,11 +809,15 @@ def main():
 
     def not_packed(data):
         """The game marks a record it could not pack with 0; Offline Mode always let those pass."""
+        return not_packed_one(data, 16)
+
+    def not_packed_one(data, index):
         at = 0
-        while struct.unpack_from("<I", data, at)[0] != 16:
+        while struct.unpack_from("<I", data, at)[0] != index:
             at += 0x38 + struct.unpack_from("<I", data, at + 12)[0]
         return data[:at + 8] + bytes(4) + data[at + 12:]
     scenario("record the game could not pack", loaded, offline=offline_save(change=not_packed), online=online, refuse=[16])
+    scenario("styles the game could not pack", online_styles, offline=offline_save(change=lambda data: not_packed_one(data, 51)), online=online)
 
     # No offline save.
     def import_fails(result, taken=None, asked=True):
@@ -951,7 +962,7 @@ def main():
     assert (numbers[0x809f0003] & 0xffffffff, numbers[NOT_FOUND] & 0xffffffff) == (-4 & 0xffffffff, -9 & 0xffffffff)
 
     def refused_liveries(g, s):
-        goes_on(g, s, 1, kept + EXTRAS)
+        goes_on(g, s, 1, kept + BESIDE)
         assert s["online"] != 2
         nothing_kept_back(g)
     scenario("offline save, livery file refused", refused_liveries, offline=good, online=online, refuse=[48])
@@ -1136,6 +1147,9 @@ def main():
         title = f"{title}, login thread {thread}"
         g = Game(image, online=online, thread=thread if thread in THREAD else None, **setup)
         before = split(online)
+        own = split_offline(setup["offline"])[51][1] if setup.get("offline") and not stopped and image is not unchecked else None
+        if own:  # from now on the online save holds the styles of the offline cars
+            online = b"".join(struct.pack("<I", len(b)) + n.encode().ljust(8, b"\0") + b for n, b in ((n, own if n == "STYLEIV" else b) for n, b in before))
         had = {**{i: dict(before).get(NAMES[i]) for i in (45, 51)}, **{i: body(i, 0xB0) for i in KIND2}}
         if thread == "before":
             g.login()
@@ -1249,8 +1263,8 @@ def main():
             s = g.start()
             taken = [i for i, (flag, _) in records.items() if flag != -1]
             assert not g.stopped and s["load"] == 1 and g.save() == 1, (path, hex(s["load"]))
-            assert [i for i, _ in g.taken] == taken + EXTRAS and set(records) == set(NAMES)
-            assert all(g.now[i] == records[i][1] for i in taken if i not in EXTRAS)
+            assert [i for i, _ in g.taken] == taken + BESIDE and set(records) == set(NAMES)
+            assert all(g.now[i] == records[i][1] for i in taken if i not in BESIDE)
             print(f"offline save with {len(records)} records from {path}: read completely")
             continue
         records = split(save)

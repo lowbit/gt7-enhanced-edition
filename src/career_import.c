@@ -14,6 +14,7 @@
 
 #include "career.h"
 #include "career_backup.h"
+#include "career_convert.h"
 #include "career_files.h"
 #include "career_known.h"
 #include "career_start.h"
@@ -888,7 +889,7 @@ int career_import_next(const char *uid, text *out, char *err, size_t errlen)
     gt7_records_free(&records);
     free(mem);
     if (newer[0])
-        return fail(err, errlen, "This online save is from a newer version of GT7 than 1.71 (%.120s). GT7 cannot read it.", newer);
+        return fail(err, errlen, "This online save is from a newer version of GT7 than 1.71 (%.120s). GT7 cannot read it. Start a new career, then import on this page.", newer);
     if (broken)
         return fail(err, errlen, "This online save broke off, its end is missing.");
     if (!career)
@@ -1042,13 +1043,57 @@ static int build_target(const char *image, const uint8_t *merged, size_t len, ch
     return ok ? 0 : fail(err, errlen, "The new save did not read back the same. Nothing was changed.");
 }
 
+/* What GT7 1.71 gets of an online career that it could not take as it is:
+ * null, or an object. */
+static void add_fit(text *t, const gt7_fit *f)
+{
+    if (!f->newer[0] && !f->styles_first && !f->styles_plain)
+    {
+        add(t, "null");
+        return;
+    }
+    addf(t, "{\"cars\":%u,\"carsOut\":%u,\"booksOut\":%u,\"levelFrom\":%u,\"stylesFirst\":%u,\"stylesPlain\":%u}", f->cars, f->cars_out,
+         f->books_out, f->level_from, f->styles_first, f->styles_plain);
+}
+
+/* Makes the career of mem fit for GT7 1.71 (career_convert.h). The first copy
+ * of the online save is only opened when a car has no style of its own. */
+static int fit_online(const char *uid, const char *src, const uint8_t *mem, size_t len, const gt7_records *pattern, gt7_records *online,
+                      gt7_fit *fit, char *err, size_t errlen)
+{
+    char kept[320], why[160] = "";
+    const char *reason = "";
+    uint8_t *old = NULL;
+    size_t old_len;
+    gt7_records first = {0};
+    int rc = gt7_fit_career(online, NULL, fit, why, sizeof(why));
+    source_path(uid, "kept", kept, sizeof(kept));
+    if (!rc && fit->styles_plain && strcmp(kept, src) && is_file(kept, NULL, NULL) && !read_from_save(kept, ONLINE_FILE, &old, &old_len, &reason))
+    {
+        gt7_parse_memory(old, old_len, NULL, &first);
+        gt7_records_free(online);
+        gt7_fit_free(fit);
+        gt7_parse_memory(mem, len, pattern, online);
+        rc = gt7_fit_career(online, &first, fit, why, sizeof(why));
+        gt7_records_free(&first);
+    }
+    if (rc)
+    {
+        free(old);
+        return fail(err, errlen, "This online save is from a newer version of GT7 than 1.71, and this part of it cannot be converted: %.120s. Nothing was changed.", why);
+    }
+    fit->first = old;
+    return 0;
+}
+
 int career_move(const char *uid, const char *source, int dry, text *out, char *err, size_t errlen)
 {
-    char save[256], src[320], why[160] = "", note[400], missing[512], newer[512];
+    char save[256], src[320], why[160] = "", note[400], missing[512];
     const char *reason = "";
     uint8_t *mem = NULL, *merged = NULL;
     size_t mem_len = 0, merged_len = 0;
     gt7_records online = {0};
+    gt7_fit fit = {0};
     offline_save s = {0};
     gt7_merge_report rep;
     backup b = {0};
@@ -1092,12 +1137,6 @@ int career_move(const char *uid, const char *source, int dry, text *out, char *e
         goto done;
     }
     gt7_parse_memory(mem, mem_len, &s.records, &online);
-    gt7_too_new(&online, newer, sizeof(newer));
-    if (newer[0])
-    {
-        fail(err, errlen, "This online save is from a newer version of GT7 than 1.71 (%.120s). GT7 cannot read it. Nothing was changed.", newer);
-        goto done;
-    }
     if (gt7_broken_off(&online))
     {
         fail(err, errlen, "This online save broke off, its end is missing. Nothing was changed.");
@@ -1114,6 +1153,8 @@ int career_move(const char *uid, const char *source, int dry, text *out, char *e
         fail(err, errlen, "This online save is not complete: %.200s missing. Nothing was changed.", missing);
         goto done;
     }
+    if (fit_online(uid, src, mem, mem_len, &s.records, &online, &fit, err, errlen))
+        goto done;
     if (gt7_merge(&online, &s.records, &merged, &merged_len, &rep, why, sizeof(why)))
     {
         fail(err, errlen, "The career could not be moved: %s.", why);
@@ -1155,6 +1196,11 @@ int career_move(const char *uid, const char *source, int dry, text *out, char *e
     rc = 0;
     career_log("move: done, backup %s, %zu records, left out [%s], kept [%s], recovered %d", dry ? "none" : b.id,
                rep.carried, rep.dropped, rep.kept, online.salvaged);
+    if (fit.newer[0])
+        career_log("move: from a newer GT7 [%s]: %u cars, left out %u cars and %u menu books, collector level above the highest: %u", fit.newer,
+                   fit.cars, fit.cars_out, fit.books_out, fit.level_from);
+    if (fit.styles_first || fit.styles_plain)
+        career_log("move: cars without a style of their own: %u from the first copy, %u plain", fit.styles_first, fit.styles_plain);
     addf(out, "{\"dry\":%s,\"carried\":%zu,\"salvaged\":%s,\"bytes\":%zu,\"backup\":", dry ? "true" : "false",
          rep.carried, online.salvaged ? "true" : "false", merged_len);
     add_str(out, dry ? "" : b.id);
@@ -1162,11 +1208,14 @@ int career_move(const char *uid, const char *source, int dry, text *out, char *e
     add_str(out, rep.dropped);
     add(out, ",\"kept\":");
     add_str(out, rep.kept);
+    add(out, ",\"fit\":");
+    add_fit(out, &fit);
     add(out, "}");
 done:
     unlink(TARGET_COPY);
     remove_tree(NEW_BACKUP);
     gt7_records_free(&online);
+    gt7_fit_free(&fit);
     offline_free(&s);
     free(mem);
     free(merged);
@@ -1538,6 +1587,7 @@ static void scan_source(const char *uid, const char *key, const offline_save *of
     uint8_t *mem, *merged;
     size_t mem_len, merged_len;
     gt7_records online = {0};
+    gt7_fit fit = {0};
     gt7_merge_report rep;
     gt7_stats stats = {0};
     source_path(uid, key, path, sizeof(path));
@@ -1548,7 +1598,7 @@ static void scan_source(const char *uid, const char *key, const offline_save *of
     if (seen)
         seen->there = 1;
     memset(&rep, 0, sizeof(rep));
-    int career = 0, broken = 0;
+    int career = 0, broken = 0, fits = 0;
     if (strcmp(key, "bu") && strcmp(key, "kept"))
         twin[0] = 0;
     else
@@ -1573,7 +1623,16 @@ static void scan_source(const char *uid, const char *key, const offline_save *of
             seen->all = gt7_content_hash(&online);
             seen->career = gt7_online_hash(&online);
         }
-        if (career && pattern && !gt7_merge(&online, pattern, &merged, &merged_len, &rep, err, sizeof(err)))
+        fits = career && !broken && !missing[0] && !gt7_fit_career(&online, NULL, &fit, NULL, 0);
+        if (fits && newer[0]) /* its statistics can be read now; the cars stay those of the save */
+        {
+            gt7_stats now;
+            gt7_read_stats(&online, &now);
+            now.has_garage = stats.has_garage;
+            now.cars = stats.cars;
+            stats = now;
+        }
+        if (fits && pattern && !gt7_merge(&online, pattern, &merged, &merged_len, &rep, err, sizeof(err)))
             free(merged);
         free(mem);
     }
@@ -1599,12 +1658,18 @@ static void scan_source(const char *uid, const char *key, const offline_save *of
     add_str(t, missing);
     add(t, ",\"tooNew\":");
     add_str(t, newer);
+    add(t, ",\"fit\":");
+    if (fits)
+        add_fit(t, &fit);
+    else
+        add(t, "null");
     add(t, ",\"newer\":");
     add_str(t, rep.newer);
     add(t, ",\"error\":");
     add_str(t, err);
     add(t, "}");
     gt7_records_free(&online);
+    gt7_fit_free(&fit);
 }
 
 /* The files in dir that were added; prefix: the start of their keys. */

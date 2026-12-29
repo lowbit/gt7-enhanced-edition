@@ -128,7 +128,7 @@ static void test_page_choices(void)
     for (int gone = 0; gone < 2; gone++)
     {
         s = (CareerState){.step = CAREER_STEP_DONE, .user = other, .load = CAREER_NOT_FOUND, .online = 2, .answer = gone ? CAREER_ANSWER_GO_ON : CAREER_ANSWER_NONE, .import = CAREER_IMPORT_TOO_NEW + 14};
-        assert(!career_start_look(414 + gone, &s) && strstr(career_start_message, "newer version of GT7, and this one cannot read it. It was not imported") && told("This is a new one"));
+        assert(!career_start_look(414 + gone, &s) && strstr(career_start_message, "newer version of GT7, so this is a new career") && told("then import on the GT7 EE page"));
         assert(career_start_json(1, json, sizeof(json)) > 0 && strstr(json, "\"result\":\"online_newer\"") && users(&first) == 1 && first == me);
     }
     /* Only liveries, driver or styles are newer: no word of an online save that could not be read. */
@@ -338,6 +338,8 @@ int main(void)
     assert(career_start_look(14, &s) && !told("GT7"));
     s = (CareerState){.step = CAREER_STEP_FAILED, .load = CAREER_BUSY};
     assert(!career_start_look(140, &s) && told("Start GT7 again"));
+    s = (CareerState){.step = CAREER_STEP_FAILED, .load = CAREER_NO_SAVES};
+    assert(!career_start_look(142, &s) && told("(0x809f0001). Your career is not damaged. Very likely the file sce_sys/keystone is missing"));
     s = (CareerState){.step = CAREER_STEP_DONE, .load = CAREER_NOT_FOUND, .online = 0xffffffff};
     assert(!career_start_look(141, &s) && told("no complete online save"));
     s = (CareerState){.step = CAREER_STEP_CLOSE, .load = CAREER_NOT_FOUND, .import = CAREER_IMPORT_TOO_NEW + 13};

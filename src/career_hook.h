@@ -61,6 +61,7 @@
  * own errors: 0xe7RR00II, RR = reason, II = record index. */
 #define CAREER_LOADED 1
 #define CAREER_NOT_FOUND 0x809f0008u
+#define CAREER_NO_SAVES 0x809f0001u /* the save library did not start: sce_sys/keystone is missing */
 #define CAREER_BUSY 0x809f0003u /* still, after 6 tries in 5 seconds */
 #define CAREER_READ_ERROR(reason, index) (0xe7000000u | (unsigned)(reason) << 16 | (unsigned)(index))
 #define CAREER_READ_OPEN 1    /* gt7save.bin missing in the save */
@@ -71,7 +72,9 @@
 #define CAREER_READ_MISSING 6 /* a record is not there */
 
 /* CareerState.online: 2 = read. Also at the end of a start, then for driver,
- * liveries and styles: only what was read is written back. */
+ * liveries and styles: only what was read is written back. The styles of the
+ * online save are for a start without an offline save: a car names its style by
+ * number, and only the styles saved together with the cars fit those numbers. */
 #define CAREER_ONLINE_NO_FILES 3 /* no livery or driver file: normal for who never played online */
 #define CAREER_ONLINE_NEWER 4    /* a newer GT7 wrote one of them: none was handed over */
 
@@ -99,7 +102,8 @@ typedef struct
     uint32_t dialog;      /* last error of the system dialog, or of making a save */
     uint32_t loaded_ms, online_ms, answered_ms, done_ms; /* since the process started */
     uint32_t blocked;     /* saves refused */
-    uint32_t all_records; /* 1 while the whole online save is read */
+    uint16_t all_records; /* 1 while the whole online save is read */
+    uint16_t own_styles;  /* 1 = the styles came with the offline save */
 } CareerState;
 /* What the payload tells the check at each start; the first thing at CAREER_DATA_RVA. */
 typedef struct

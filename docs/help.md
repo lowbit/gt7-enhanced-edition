@@ -33,10 +33,13 @@
   closes instead: change that under **At the next start** in Save Data. Look at **Go back to the online save** in Save Data
   first: when it says "Comes back: first copy", GT7 EE has a whole copy of its own. Or add a whole copy of that save from
   this PS5 with **Phone or PC** and import it there.
-- "The online save comes from a newer version of GT7": you played online with 1.72 or later, and GT7 1.71 cannot read that
-  save. It is not imported, the career in it stays as it is, and GT7 starts a new one. If you had chosen the import on the
-  page before, GT7 closes once and forgets that choice. Only an online save from before the update of GT7 can be imported:
-  add a copy of it from this PS5 with **Phone or PC**, if you have one.
+- "The online save comes from a newer version of GT7": you played online with 1.72 or later. GT7 1.71 cannot take that save
+  at its start, so it starts a new career. Go to the world map, close GT7 and import on the page: most of a career of 1.72 or
+  1.73 [can be brought over](saves.md#the-career-of-a-newer-gt7). If you had chosen the import on the page before, GT7
+  closes once and forgets that choice.
+- "GT7 cannot use saves at all (0x809f0001)": your career is not damaged, and a backup does not help. Very likely the file
+  `sce_sys/keystone` is missing in this copy of GT7. Some tools leave it out when they convert a package. Take it from the
+  original package and pack the game again.
 - You want to use another save tool: only after a restart of the PS5 without GT7 EE loaded, so take GT7 EE out of the
   autoload first. On a PS5 where GT7 EE had run, the console switched itself off twice when a save tool was loaded. The
   cause is not known.
@@ -67,8 +70,8 @@ from 1.0.1:
 - **Below 13.00 a USB drive was asleep:** GT7 is closed once. Wait a moment and start it again.
 - **`PPSA01316`:** 1.0.1 left it alone, now it gets patches, too. With both copies on one PS5, GT7 EE works with
   `PPSA01317` until you start the other one and then restart the PS5.
-- **Firmware 14:** 1.0.1 did nothing there. Now players have it running on 14.10, 14.23, 14.40 and 14.42, with a dump of
-  the game. Nobody has tried 14.00, 14.20 and 14.22 yet. The PS5 can lock an original copy there, as seen with
+- **Firmware 14:** 1.0.1 did nothing there. Now players have it running on 14.00, 14.10, 14.23, 14.40 and 14.42, with a dump
+  of the game. Nobody has tried 14.20 and 14.22 yet. The PS5 can lock an original copy there, as seen with
   one from disc: it runs without patches. Copy your saves before the first start.
 
 **Do you want GT7 to start as without GT7 EE?** Take it out of the autoload and restart the PS5. Settings, careers and
@@ -177,7 +180,11 @@ package, an image and a folder:
 
 **On a PC**: open the file cleaner there and add the files it lists. You get a ZIP of about 160 MB. Close GT7 and unpack the
 ZIP over the game folder; keep a backup of the old files. For an installed package or an image, build it again with these
-files. Only from firmware 13.00 on they may also go into ShadowMountPlus' `backports/PPSA01317` folder. Nothing is uploaded.
+files. Only from firmware 13.00 on they may also go into ShadowMountPlus' `backports/PPSA01317` folder; that works for one player
+on 14.10, too. Nothing is uploaded.
+
+**Copying the files off the PS5 with ftpsrv?** It hands out program files decrypted, and the cleaner knows none of those. Get
+them as they are: the command `SELF` switches it for one connection, for example `curl -Q SELF ftp://<PS5>:2121/<file> -o eboot.bin`.
 
 It knows three kinds of such a copy; on a PC their files became exactly the clean ones. The way on the PS5 is new: it was
 tested on firmware 13.00 with a clean copy that was treated as a changed one. It does not know every changed copy yet. Then it

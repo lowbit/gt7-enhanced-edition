@@ -23,7 +23,7 @@
 #include "career_jobs.h"
 #include "career_known.h"
 #include "career_start.h"
-#include "made_saves.h"
+#include "made_career.h"
 #include "save_image.h"
 #include "title.h"
 
@@ -1688,6 +1688,150 @@ static bytes played_on(bytes b)
     free(b.data);
     return out;
 }
+static void put_one_offline(void *to, const char *name, uint32_t index, bytes body) { put_offline(to, name, index, 0x1000 + index, body, 0); }
+/* An offline career with the layouts of 1.71, and an online save. */
+static void put_full_offline(const full_career *c)
+{
+    static const char *const more[] = {"DATALOGGER", "PPRECIV"};
+    bytes b = {0}, none = {0};
+    full_records(c, &versions_171, 1, put_one_offline, &b);
+    put_offline(&b, more[0], 7, 5, made_other("DLOG", 3, 20), 0);
+    put_offline(&b, more[1], 31, 6, made_other("PPRE", 4, 40), 0);
+    put_offline(&b, "DRFILEIV", 46, 0, none, 1);
+    put_offline(&b, "LIVERYIV", 48, 0, none, 1);
+    write_image(OFFLINE, "gt7save.bin", b.data, b.len);
+    free(b.data);
+}
+static void put_full_online(const full_career *c, const made_versions *v)
+{
+    bytes b = full_memory(c, v, 1, 300000);
+    write_online(ONLINE, &b);
+    free(b.data);
+}
+/* What the offline save holds, record by record: those of the wanted online save, styles aside, and the others as they were. */
+static void offline_holds(const bytes *want, const uint8_t *styles, size_t styles_size, unsigned from_online)
+{
+    uint8_t *raw;
+    size_t len, n;
+    gt7_records have, wanted;
+    unsigned found = 0;
+    CHECK(!read_file(OFFLINE, &raw, &len));
+    memcpy(&n, raw + 40, sizeof(n));
+    CHECK(!gt7_parse_offline(raw + 64, n, &have, err, sizeof(err)) && gt7_parse_memory(want->data, want->len, NULL, &wanted));
+    for (size_t i = 0; i < have.count; i++)
+    {
+        const gt7_record *w = gt7_find(&wanted, have.items[i].name);
+        const int is_styles = styles && !strcmp(have.items[i].name, "STYLEIV");
+        if (!w)
+            continue;
+        found++;
+        CHECK(have.items[i].size == (is_styles ? styles_size : w->size) && !memcmp(have.items[i].body, is_styles ? styles : w->body, have.items[i].size));
+    }
+    CHECK(found == from_online);
+    gt7_records_free(&have);
+    gt7_records_free(&wanted);
+    free(raw);
+}
+static char *moved(int dry) /* the answer of an import */
+{
+    text out = {0};
+    CHECK(!career_move(UID, "live", dry, &out, err, sizeof(err)));
+    return out.s;
+}
+static void says(char *answer, const char *what)
+{
+    if (!strstr(answer, what))
+        fprintf(stderr, "not %s in %s\n", what, answer);
+    CHECK(strstr(answer, what));
+    free(answer);
+}
+
+/* The career of a newer GT7 on the page: what 1.71 can have of it comes over, the online save stays as it is. */
+static void test_newer_career(void)
+{
+    static const made_car cars[] = {{3503, 0, 0, 0}, {60001, 1, 1, 1}, {1470, 2, 2, 0}, {60002, 3, 3, 1}, {3452, 4, 4, 0}}, own[] = {{2026, 0, 0, 0}};
+    static const full_career online = {61, cars, 5, 1, 88, 2}, offline = {62, own, 1, 0, 3, 0};
+    static const char fit[] = "\"fit\":{\"cars\":3,\"carsOut\":2,\"booksOut\":2,\"levelFrom\":88,\"stylesFirst\":0,\"stylesPlain\":0}";
+    phase = "career of a newer GT7";
+    fresh_root();
+    put_full_online(&online, &versions_173);
+    put_full_offline(&offline);
+    shell("cp " ONLINE " build/saves-test/first");
+    uint64_t before = image_hash(OFFLINE);
+    says(scanned(), fit);
+    says(scanned(), "\"career\":{\"cars\":5,\"playSeconds\":700000,"); /* read from what 1.71 gets */
+    says(scanned(), "\"tooNew\":\"CARDICIV, GAMECTX, GMSTATS, MLSTNACV, OPTION, PROGRESS, RACEASST\"");
+    says(moved(1), fit); /* a test run */
+    CHECK(image_hash(OFFLINE) == before && !count_kind(BACKUP_IMPORT));
+    says(moved(0), fit);
+    bytes want = full_memory(&online, &versions_171, 0, 0);
+    offline_holds(&want, NULL, 0, 21);
+    CHECK(count_kind(BACKUP_IMPORT) == 1 && same(ONLINE, "build/saves-test/first"));
+    /* What came of it is a save of 1.71 like any other. */
+    err[0] = 0;
+    CHECK(!do_backup() && !err[0]);
+    char id[64];
+    CHECK(import_there(id));
+    snprintf(restore_id, sizeof(restore_id), "%s", id);
+    CHECK(!do_restore() && image_hash(OFFLINE) == before && same(ONLINE, "build/saves-test/first"));
+    /* One part that nobody has seen so far: not at all. */
+    made_versions v = versions_173;
+    v.option++;
+    put_full_online(&online, &v);
+    says(scanned(), "\"fit\":null");
+    CHECK(do_move() == -1 && strstr(err, "newer version of GT7 than 1.71") && strstr(err, "OPTION") && image_hash(OFFLINE) == before);
+    /* Not at the start of GT7: there is no room for it. The page says where. */
+    put_full_online(&online, &versions_173);
+    CHECK(!unlink(OFFLINE) && do_next() == -1 && strstr(err, "then import on this page") && !import_next());
+    says(scanned(), fit);
+    free(want.data);
+}
+
+/* Offline play sold a car and bought another one, and wrote its styles into the online save. The cars in there are the old
+ * ones: those that lost their style get it back from the first copy. */
+static void test_lost_styles(void)
+{
+    static const made_car cars[] = {{3503, 0, 0, 0}, {1470, 1, 1, 0}, {3452, 2, 2, 0}}, sold[] = {{3503, 0, 0, 0}, {2026, 1, 1, 0}, {3452, 2, 2, 0}};
+    static const full_career online = {71, cars, 3, 0, 9, 0}, offline = {72, sold, 3, 0, 9, 0};
+    phase = "styles of other cars in the online save";
+    fresh_root();
+    put_full_online(&online, &versions_171);
+    CHECK(!do_after_game() && same(ONLINE, KEPT));
+    bytes b = {0}, whole = full_memory(&online, &versions_171, 1, 0);
+    gt7_records r;
+    gt7_parse_memory(whole.data, whole.len, NULL, &r);
+    for (size_t i = 0; i < r.count; i++)
+        if (strcmp(r.items[i].name, "STYLEIV"))
+            put(&b, whole.data + r.items[i].offset, 12 + r.items[i].size);
+    put_memory(&b, "STYLEIV", full_styles(&offline, 1));
+    while (b.len < 300000)
+        put_le(&b, 0, 4);
+    write_online(ONLINE, &b);
+    put_full_offline(&offline);
+    says(scanned(), "\"fit\":{\"cars\":3,\"carsOut\":0,\"booksOut\":0,\"levelFrom\":0,\"stylesFirst\":0,\"stylesPlain\":1}");
+    says(moved(0), "\"stylesFirst\":1,\"stylesPlain\":0}");
+    /* The two that fitted stay as they are now, the lost one is that of the first copy. */
+    static const made_car mixed_cars[] = {{3503, 0, 0, 0}, {1470, 1, 1, 0}, {3452, 2, 2, 0}};
+    bytes now = full_styles(&offline, 1), old = full_styles(&(full_career){71, mixed_cars, 3, 0, 9, 0}, 1);
+    const size_t blocks = 48 + 2 + 3 * 2, first = 352, second = 368; /* the same sizes in both */
+    CHECK(now.len == old.len && now.len == blocks + 2 * first + second);
+    memcpy(now.data + blocks + first, old.data + blocks + first, second);
+    offline_holds(&b, now.data, now.len, 21);
+    /* Without the first copy: a plain one. */
+    CHECK(!unlink(KEPT));
+    says(moved(0), "\"stylesFirst\":0,\"stylesPlain\":1}");
+    /* A save whose styles fit is not touched. */
+    put_full_online(&online, &versions_171);
+    says(scanned(), "\"tooNew\":\"\",\"fit\":null");
+    says(moved(0), "\"fit\":null");
+    offline_holds(&whole, NULL, 0, 21);
+    gt7_records_free(&r);
+    free(whole.data);
+    free(b.data);
+    free(now.data);
+    free(old.data);
+}
+
 static void put_broken_offline(const char *path, const char *name, long from)
 {
     bytes b = broken_off(made_offline(&offline_career), name, from);
@@ -2558,6 +2702,8 @@ int main(void)
     test_import_next();
     test_broken_off();
     test_too_new();
+    test_newer_career();
+    test_lost_styles();
     test_go_back();
     test_go_back_interrupted();
     test_gone();

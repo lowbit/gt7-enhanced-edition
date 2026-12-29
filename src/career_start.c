@@ -306,6 +306,8 @@ static void tell_failure(const CareerState *s, int dropped)
     }
     else if (s->load == CAREER_BUSY)
         snprintf(text, sizeof(text), "The console was still busy with the offline save. Nothing was changed. Start GT7 again.");
+    else if (s->load == CAREER_NO_SAVES)
+        snprintf(text, sizeof(text), "GT7 cannot use saves at all (%#x). Your career is not damaged. Very likely the file sce_sys/keystone is missing in this copy of GT7.", s->load);
     else if (s->load != CAREER_NOT_FOUND)
         snprintf(text, sizeof(text), "The offline save could not be read (%#x). Nothing was changed. Restore a backup on the GT7 EE page.", s->load);
     else if (too_new(s))
@@ -378,7 +380,7 @@ int career_start_look(int pid, const CareerState *state)
         else if (!strcmp(what, "online_broken"))
             notify("GT7 EE: %s", "The online save broke off: its end is missing. It was not imported, and the career in it stays as it is. This is a new one. The GT7 EE page says what you can do.");
         else if (!strcmp(what, "online_newer"))
-            notify("GT7 EE: %s", "The online save comes from a newer version of GT7, and this one cannot read it. It was not imported, and the career in it stays as it is. This is a new one.");
+            notify("GT7 EE: %s", "The online save comes from a newer version of GT7, so this is a new career. Most of a career of 1.72 or 1.73 can be brought over: go to the world map, close GT7, then import on the GT7 EE page.");
         else if (!strcmp(what, "new_career") && state->answer == CAREER_ANSWER_NEW)
             notify("GT7 EE: %s", "New career. Your online career stays in the online save. You can still import it later on the GT7 EE page.");
         else if (!strcmp(what, "new_career") && !listed(chosen, state->user))

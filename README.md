@@ -14,7 +14,7 @@ starts, the game files stay as they are.
 - **A page for all settings,** on the PS5 with the controller, or on a phone or PC.
 
 There is no credit editor. Two options that are off by default unlock add-ons of the PlayStation Store: one with cars, one
-with events, cars and 5,000,000 Cr. Both say so before you switch them on.
+with events. Both say so before you switch them on.
 
 ## What you need
 
@@ -23,7 +23,7 @@ with events, cars and 5,000,000 Cr. Both say so before you switch them on.
 
   | Firmware | What is known |
   |---|---|
-  | 13.00 | Tested up to 1.1.2, with `PPSA01317` and kstuff-ng 1.05 |
+  | 13.00 | Tested up to 1.2.0, with `PPSA01317` and kstuff-ng 1.05 |
   | 13.60 | Players have 1.1.0 running, with `PPSA01317` from disc and from the PlayStation Store, and with `PPSA01316` |
   | 13.42 | A player has 1.1.0 running, on a PS5 Pro |
   | 12.00 to 12.70, 13.20, 13.40 | Should work, not tested |
@@ -31,12 +31,14 @@ with events, cars and 5,000,000 Cr. Both say so before you switch them on.
   | 14.10 | A player has 1.1.1 running, with an unmodified dump of `PPSA01316` |
   | 14.23 | A player has 1.1.1 running, with `PPSA01316` |
   | 14.40 | A player has GT7 and an offline career running, with `PPSA01317`. Racing and saving are not reported yet |
-  | 14.42 | A player says that it works, without details |
-  | 14.00, 14.20, 14.22 | Nobody has tried it yet |
+  | 14.42 | A player has 1.1.1 running, with a cleaned `PPSA01317` package: races, saving and Balance work |
+  | 14.00 | A player says that it works, with PS VR2, too |
+  | 14.20, 14.22 | Nobody has tried it yet |
 
   On firmware 14 Race Display, More wheel offsets and Flag may be left out, and the file cleaner needs a PC. Below 13.00 the
   `eboot.bin` has to be in the game itself, see below. kstuff-lite 1.11 should work, but is not tested.
 - Gran Turismo 7 **version `01.710.000`**, as `PPSA01317` or `PPSA01316`. Do not update the game: 1.72 and later are not supported.
+  A career from an online save of 1.72 or 1.73 can be brought over, see below.
   Press Options on the game, then **Information**: it has to say 1.710.000. The PS5 does not show the title ID there. Look
   at the name of the package or game folder you installed: it is usually in it. `PPSA01316` works
   for players on 13.60, 14.10 and 14.23, but is not tested here: a report helps.
@@ -52,6 +54,20 @@ with events, cars and 5,000,000 Cr. Both say so before you switch them on.
 
 It checks the game at every start. When a place it looks at does not hold the game's own bytes, GT7 is closed a few
 seconds after its start, and a notification says so. The reason can be another GT7 mod in the files, made by someone else, and such a mod can empty your online career.
+
+## New in 1.2.0
+
+- **The career of a newer GT7** (1.72 or 1.73) can be brought into the offline game of 1.71: cars with their parts, tuning
+  sheets and paint, credits, menu books, results and licences. Start a new career, go to the world map, close GT7, then
+  import on the page. Cars and menu books that 1.71 does not have stay out, and the collector level ends at 70. The page
+  says before the import how many cars come over. Your online save is not changed, and **Undo the import** is there. It is
+  new: look at your cars after it. A part that only the newer GT7 has may be missing or wrong. The layout is known from a
+  save of 1.73; no real save of 1.72 has been tried yet. [More on it](docs/saves.md#the-career-of-a-newer-gt7).
+- **Paint and wheels stay with their cars.** After restoring an older backup, or after an import when cars had been sold
+  offline, cars could get the paint and wheels of another car. The offline game now uses its own, and the import on the page
+  gives such cars their old look back, or a plain one.
+- When GT7 cannot use saves at all (0x809f0001), the page says what is most likely missing in the copy of the game.
+- The Power Pack option does not bring credits: the text was wrong.
 
 ## New in 1.1.2
 
@@ -164,7 +180,7 @@ Not in this edition: the credit editor, Debug Settings and Debug Environment.
 | Right time in the game | On | The world map clock follows the PS5's clock |
 | Race Display | Off | Show or hide single items while driving, in the game or on the page |
 | Car DLC | Off | Puts the cars that are add-ons of the PlayStation Store into your garage, 37 cars in a test. GT7 saves them, and turning it off again may not take them out: make a backup first, the page offers it. Leaves out Race Display, More wheel offsets and Flag, which need the same place in the game |
-| Power Pack | Off | Unlocks Sony's paid add-on: about 50 more events with qualifying and 24 hour races, 6 cars and 5,000,000 Cr. In the game it opens after Menu Book 9 |
+| Power Pack | Off | Unlocks Sony's paid add-on: about 50 more events with qualifying and 24 hour races. In the game it opens after Menu Book 9 |
 | More wheel offsets | Off | More wheel offsets in GT Auto, front and rear on their own |
 | Downshift at any speed | Off | With manual gears. The car rolls without engine braking until it is slow enough for that gear |
 | Quick dealer rotation | Off | The used and legend car dealers change every minute. Needs Offline Mode |

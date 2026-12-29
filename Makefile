@@ -75,8 +75,8 @@ build/career_hook.elf: build/career_hook.o src/career_hook.ld
 	$(LD) --static -e career_load -T src/career_hook.ld $< -o $@
 build/career_hook_blob.h: build/career_hook.elf build_career_hook.py src/career_hook.h
 	python3 build_career_hook.py $(NM)
-SOURCES = src/main.c src/title.c src/overlay.c src/program.c build/clean_program.c src/cleaner.c src/sha256.c build/clean_files.c src/config.c src/engine.c src/mods.c src/takeover.c src/career.c src/career_files.c src/career_known.c src/career_backup.c src/career_import.c src/career_jobs.c src/save_image.c src/career_start.c src/dealers.c src/startup.c src/report.c src/kernel_access.c src/kstuff.c
-INPUTS = Makefile $(SOURCES) src/title.h src/overlay.h src/program.h src/mounts.h src/cleaner.h src/sha256.h src/dealers.h src/startup.h src/report.h build/log_lines.h src/career_hook.h src/career_start.h build/career_hook_blob.h src/config.h src/paths.h src/takeover.h src/career.h src/career_files.h src/career_known.h src/career_backup.h src/career_import.h src/career_jobs.h src/form.h src/save_image.h src/kernel_access.h src/kstuff.h tools/check_kernel_calls.py src/wheel_patch.h src/mods.h src/event_hook.h src/engine.h src/engine_diagnostics.h src/live_bridge.h src/hud_tree.h build/assets.h build/page.h build/race_menu_groups.h build/hook_blob.h build/live_blob.h build/event_hook_blob.h build/balance.h build/notify.o build/start.o build/run_start
+SOURCES = src/main.c src/title.c src/overlay.c src/program.c build/clean_program.c src/cleaner.c src/sha256.c build/clean_files.c src/config.c src/engine.c src/mods.c src/takeover.c src/career.c src/career_convert.c src/career_files.c src/career_known.c src/career_backup.c src/career_import.c src/career_jobs.c src/save_image.c src/career_start.c src/dealers.c src/startup.c src/report.c src/kernel_access.c src/kstuff.c
+INPUTS = Makefile $(SOURCES) src/title.h src/overlay.h src/program.h src/mounts.h src/cleaner.h src/sha256.h src/dealers.h src/startup.h src/report.h build/log_lines.h src/career_hook.h src/career_start.h build/career_hook_blob.h src/config.h src/paths.h src/takeover.h src/career.h src/career_convert.h src/known_cars.h src/career_files.h src/career_known.h src/career_backup.h src/career_import.h src/career_jobs.h src/form.h src/save_image.h src/kernel_access.h src/kstuff.h tools/check_kernel_calls.py src/wheel_patch.h src/mods.h src/event_hook.h src/engine.h src/engine_diagnostics.h src/live_bridge.h src/hud_tree.h build/assets.h build/page.h build/race_menu_groups.h build/hook_blob.h build/live_blob.h build/event_hook_blob.h build/balance.h build/notify.o build/start.o build/run_start
 # build-id: the same source gives the same file (the SDK's default is a random number)
 LIBS = -lSceSystemService -lSceUserService -lSceFsInternalForVsh -Wl,--build-id=sha1
 # The SDK functions that share one pipe. Our objects call the locked_ ones of
@@ -108,7 +108,7 @@ release: $(INPUTS)
 	$(call payload,build/gt7-ee.elf,)
 TEST_CFLAGS = -std=c11 -O1 -g -Wall -Wextra -Werror -D_GNU_SOURCE -Ibuild -Isrc -fsanitize=address,undefined
 # Host tests that need no game files.
-test: test-settings test-downshift test-dealers test-report test-read-report test-mods test-startup test-career-start test-saves test-title test-overlay test-main test-clean-files test-save-image test-kernel-access test-http
+test: test-settings test-downshift test-dealers test-report test-read-report test-mods test-startup test-career-start test-convert test-saves test-title test-overlay test-main test-clean-files test-save-image test-kernel-access test-http
 # The tool that reads a pasted report
 test-read-report:
 	python3 tests/test_read_report.py
@@ -149,8 +149,12 @@ test-career-start: build/assets.h build/balance.h build/career_hook_blob.h
 	build/test_career_start
 test-saves: build/assets.h build/balance.h build/career_hook_blob.h
 	for copy in USUAL EUROPE; do gcc $(TEST_CFLAGS) -Ivendor/notify -D$$copy -DCAREER_TEST -DCAREER_SECOND=200 -DPOLL_MICROSECONDS=2000 -DDATA_DIR='"build/saves-test/data"' -DUSER_HOME='"build/saves-test/home"' \
-		tests/test_saves.c src/career.c src/career_files.c src/career_known.c src/career_backup.c src/career_import.c src/career_jobs.c src/career_start.c src/title.c -lpthread -o build/test_saves && \
+		tests/test_saves.c src/career.c src/career_convert.c src/career_files.c src/career_known.c src/career_backup.c src/career_import.c src/career_jobs.c src/career_start.c src/title.c -lpthread -o build/test_saves && \
 	build/test_saves || exit 1; done
+# A newer GT7's career for 1.71, with made-up careers
+test-convert:
+	gcc $(TEST_CFLAGS) tests/test_convert.c src/career.c src/career_convert.c -o build/test_convert
+	build/test_convert
 # Which copy of GT7 the payload works with
 test-title:
 	gcc $(TEST_CFLAGS) -DSYSTEM_ROOT='"build/title-test"' tests/test_title.c src/title.c -o build/test_title
@@ -200,4 +204,4 @@ test-career: tests/test_career.c src/career.c src/career.h
 	gcc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined tests/test_career.c src/career.c -o build/test_career
 	build/test_career $(MEMORY) $(OFFLINE) $(EXPECTED)
 diagnostic: all
-.PHONY: all host release diagnostic test test-downshift test-dealers test-report test-read-report test-sites test-career-hook test-cleaner test-page test-settings test-mods test-career-start test-saves test-title test-overlay test-main test-clean-files test-save-image test-career test-kernel-access test-startup test-http
+.PHONY: all host release diagnostic test test-downshift test-dealers test-report test-read-report test-sites test-career-hook test-cleaner test-page test-settings test-mods test-career-start test-convert test-saves test-title test-overlay test-main test-clean-files test-save-image test-career test-kernel-access test-startup test-http

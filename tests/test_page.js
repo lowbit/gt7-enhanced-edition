@@ -540,10 +540,11 @@ const PARTS = {
         await t.page.evaluate(async () => { await getStart(); refresh(); });
         t.is('new career chosen, at home', await t.page.evaluate(() => INTRO.save()), ['New career at the next start', 'The online save broke off: its end is missing.']);
         t.mock({'start.new_career': []});
-        // A newer GT7 wrote it: the same, with that reason.
-        t.mock({'career.users.0.sources': [Object.assign({}, ONLINE, {tooNew: 'GMSTATS'})]});
+        // A newer GT7 wrote it: the same, with that reason, and the way that works.
+        const NEWER = Object.assign({}, ONLINE, {tooNew: 'GMSTATS', fit: {cars: 299, carsOut: 13, booksOut: 4, levelFrom: 90, stylesFirst: 0, stylesPlain: 0}});
+        t.mock({'career.users.0.sources': [NEWER]});
         await t.page.evaluate(async () => { await getCareer(); await getStart(); refresh(); });
-        t.is('newer, at home', await t.page.evaluate(() => INTRO.save()), ['The online save is from a newer GT7', 'GT7 1.71 cannot read it, so it is not offered. GT7 starts a new career.']);
+        t.is('newer, at home', await t.page.evaluate(() => INTRO.save()), ['The online save is from a newer GT7', 'Start a new career, go to the world map and close GT7. Then most of the online one can be imported here.']);
         await t.check('too-new-home');
         t.mock({'start.new_career': [me]});
         await t.page.evaluate(async () => { await getStart(); refresh(); });
@@ -555,13 +556,17 @@ const PARTS = {
         await t.page.evaluate(async () => { await getStart(); refresh(); });
         await t.keys('Enter', 'Enter');
         await shows('newer', 'The online save comes from a newer version of GT7. GT7 does not offer it and starts a new career.');
-        await shows('newer', 'GT7 1.71 cannot read it and would crash, so it is not imported.');
+        await shows('newer', 'Start a new career, go to the world map, close GT7, then import it here: most of it can be brought over.');
         await t.check('too-new');
-        // It broke off, too: another copy of it would not help.
+        // A version that nobody has seen.
+        t.mock({'career.users.0.sources': [Object.assign({}, NEWER, {fit: null})]});
+        await t.page.evaluate(async () => { await getCareer(); refresh(); });
+        await shows('unknown version', 'comes from a newer version of GT7 that GT7 EE does not know yet, so it is not imported.');
+        t.is('unknown version, at home', await t.page.evaluate(() => INTRO.save()[1]), 'GT7 EE does not know this version, so it is not offered. GT7 starts a new career.');
+        // It broke off, too: a whole copy of it helps.
         t.mock({'career.users.0.sources': [Object.assign({}, ONLINE, {tooNew: 'GMSTATS', broken: true})]});
         await t.page.evaluate(async () => { await getCareer(); refresh(); });
-        await shows('newer and broken', 'GT7 1.71 cannot read it and would crash, so it is not imported.');
-        t.is('one reason', await t.page.evaluate(() => /broke off/.test(scr.textContent)), false);
+        await shows('newer and broken', 'This online save broke off: its end is missing.');
         t.mock({'career.users.0.sources': []});
         await t.page.evaluate(async () => { await getCareer(); refresh(); });
         await shows('no online save', 'No online career was found on this PS5.');
@@ -1006,10 +1011,13 @@ const PARTS = {
         t.mock({'start.last': closed});
         await t.page.evaluate(async () => { await getStart(); refresh(); });
         t.has('after a refused start a restart still comes first', await card(), 'Restart the PS5.');
-        t.mock({'career.users.0.offline': UNREAD, 'start.last': last('load_failed', {load: '0x809f0003'})});
-        await again();
-        await t.page.evaluate(async () => { await getStart(); refresh(); });
-        t.has('busy is short trouble', await card(), 'It is read again by itself.');
+        // Busy, and a copy of GT7 that cannot use saves at all: no backup helps there.
+        for (const load of ['0x809f0003', '0x809f0001']) {
+            t.mock({'career.users.0.offline': UNREAD, 'start.last': last('load_failed', {load})});
+            await again();
+            await t.page.evaluate(async () => { await getStart(); refresh(); });
+            t.has(load + ' is no trouble of the save', await card(), 'It is read again by itself.');
+        }
         for (const [what, offline, start, text_] of [['GT7 could not either', UNREAD, closed, 'Neither GT7 nor this page could open this save.'], ['for minutes', long, last('loaded'), 'could not be read for several minutes']]) {
             t.mock({'career.users.0.offline': offline, 'start.last': start, 'career.users.0.backups': t.mock({reset: true}).career.users[0].backups});
             await t.page.evaluate(() => getStart());
@@ -1116,7 +1124,35 @@ const PARTS = {
         t.mock({'career.users.0.sources': [Object.assign({}, ONLINE, {tooNew: 'GAMECTX', newer: 'GAMECTX'})]});
         await again();
         await t.keys('Enter');
-        t.has('for no GT7 1.71', await t.page.evaluate(() => dlg.textContent), 'GT7 1.71 cannot read it and would crash');
+        t.has('for no GT7 1.71', await t.page.evaluate(() => dlg.textContent), 'GT7 EE does not know yet');
+        // One that can be converted: what comes over and what does not, before and after.
+        const fit = {cars: 299, carsOut: 13, booksOut: 4, levelFrom: 90, stylesFirst: 0, stylesPlain: 0};
+        t.mock({'career.users.0.sources': [Object.assign({}, ONLINE, {tooNew: 'GAMECTX, PROGRESS', fit})]});
+        await t.keys('Enter');
+        await again();
+        await t.to('Import online career');
+        await t.keys('Enter');
+        const said = await t.page.textContent('.under');
+        t.has('before', said, 'This career is from a newer GT7. 299 of 312 cars are brought over. Left out: 13 cars that GT7 1.71 does not have, 4 menu books of the newer GT7, notes that only the newer GT7 knows. Collector level 90 becomes 70. A part that only the newer GT7 has may be missing or wrong. Your online save is not changed.');
+        t.has('the cars that come', said, '300 cars become 299 cars');
+        await t.check('convert');
+        await t.hold('Enter');
+        await t.page.waitForFunction(() => scr._name === 'home' && $('note').classList.contains('y'), null, {timeout: 15000});
+        t.has('after', await t.page.textContent('#note'), '299 cars came over. Left out: 13 cars that GT7 1.71 does not have');
+        t.has('the way back', await t.page.textContent('#note'), 'Undo the import is in Save Data.');
+        await t.check('convert-done');
+        // Cars without a style of their own, in a save of 1.71.
+        t.mock({'career.users.0.sources': [Object.assign({}, ONLINE, {fit: {cars: 312, carsOut: 0, booksOut: 0, levelFrom: 0, stylesFirst: 2, stylesPlain: 1}})]});
+        await again();
+        await t.keys('Enter');
+        await t.to('Import online career');
+        await t.keys('Enter');
+        t.has('styles, before', await t.page.textContent('.under'), '3 cars had the paint and wheels of another car in the online save. They get the old look back, or a plain one.');
+        t.is('nothing of a newer GT7', /newer GT7|Left out/.test(await t.page.textContent('.under')), false);
+        await t.check('styles');
+        await t.hold('Enter');
+        await t.page.waitForFunction(() => scr._name === 'home' && $('note').classList.contains('y'), null, {timeout: 15000});
+        t.has('styles, after', await t.page.textContent('#note'), '2 cars got the old look back from the first copy of the online save, 1 car got a plain one: choose paint and wheels again.');
         return t;
     },
     async lost(b) {
@@ -1262,7 +1298,7 @@ const PARTS = {
         await t.start();
         const see = async (set, text) => { t.mock(set); await t.page.waitForFunction(x => $('state').textContent.includes(x), text, {timeout: 15000}).catch(async () => t.fail(`"${text}" does not show, it says "${await t.page.textContent('#state')}"`)); };
         const results = [['loading', 'before the career was loaded'], ['asking', 'so it comes again'], ['loaded', 'loaded the offline career'], ['imported', 'imported the online career'], ['new_career', 'began a new career'], ['not_asked', 'could not show its question'],
-            ['online_unreadable', 'no complete online save'], ['online_broken', 'its end is missing. GT7 did not import it and began a new career'], ['online_newer', 'comes from a newer version of GT7, and GT7 1.71 cannot read it. GT7 did not import it and began a new career'], ['load_failed', 'could not read the offline save'], ['import_failed', 'could not import'], ['something_new', 'not known']];
+            ['online_unreadable', 'no complete online save'], ['online_broken', 'its end is missing. GT7 did not import it and began a new career'], ['online_newer', 'comes from a newer version of GT7, so GT7 began a new career. Most of a career of 1.72 or 1.73 can be brought over: go to the world map, close GT7, then import it here.'], ['load_failed', 'could not read the offline save'], ['import_failed', 'could not import'], ['something_new', 'not known']];
         await t.page.evaluate(() => openScreen('saves'));
         await t.settle();
         for (const [result, text] of results) {
@@ -1272,7 +1308,7 @@ const PARTS = {
             t.is(result + ', colour', await t.page.evaluate(() => !!scr.querySelector('.under b')), /failed/.test(result));
         }
         await t.check('last-start');
-        for (const [more, text] of [[{load: '0x809f0003'}, 'still busy'], [{result: 'import_failed', import: '0x110'}, 'from a newer GT7'], [{result: 'import_failed', import: '0x310'}, 'not complete'], [{result: 'import_failed', import: '0x400'}, 'broke off: its end is missing. GT7 did not import it. Nothing was changed']]) {
+        for (const [more, text] of [[{load: '0x809f0003'}, 'still busy'], [{load: '0x809f0001'}, 'sce_sys/keystone is missing'], [{result: 'import_failed', import: '0x110'}, 'from a newer GT7'], [{result: 'import_failed', import: '0x310'}, 'not complete'], [{result: 'import_failed', import: '0x400'}, 'broke off: its end is missing. GT7 did not import it. Nothing was changed']]) {
             t.mock({'start.last': last('load_failed', more)});
             await t.page.evaluate(async () => { await getStart(); refresh(); });
             t.has(JSON.stringify(more), await t.page.textContent('.under'), text);

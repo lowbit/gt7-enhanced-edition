@@ -16,8 +16,9 @@ When you start GT7 without an offline save and the online save holds a career, G
 - **New career** is remembered for that user and not asked again. You can still import later on the page.
 - An online save that is not complete is not imported, and GT7 says so.
 - An online save that a newer GT7 wrote (1.72 or later) is not offered: GT7 1.71 cannot read it and would crash. GT7 starts
-  a new career, and a notification says why. The career in that save stays as it is. If you had chosen the import on the
-  page before, GT7 closes once, and the next start begins a new career.
+  a new career, and a notification says why. After that, most of the old one can be imported on the page,
+  [see below](#the-career-of-a-newer-gt7). If you had chosen the import on the page before, GT7 closes once, and the next
+  start begins a new career.
 - An online save that broke off, so that its end is missing, is not offered: GT7 starts a new career, and a notification says
   why. The career in that save stays as it is, and playing offline does not make it whole. Look at **Go back to the online
   save** first: when it says "Comes back: first copy", GT7 EE has a whole copy of its own. Or add a whole copy of the save
@@ -31,7 +32,8 @@ You can also decide before the start: **Save Data**, **At the next start** on th
 career* and *New career*.
 
 With both answers the online career stays in the online save as it is. Offline play only changes two records there, driver
-and styles, and uses the same liveries. When these cannot be read at a start, or a newer GT7 wrote them in a form that 1.71 does not
+and styles (paint, wheels and aero of the cars), and uses the same liveries. The offline save has styles of its own, and only
+those are used once there is one. When these cannot be read at a start, or a newer GT7 wrote them in a form that 1.71 does not
 know, GT7 goes on without them, and nothing is written over them until the next start. The payload still copies the save once for every user before anything else. Wait
 for "GT7 EE is ready" before you start GT7. The copy is kept in `/data/gt7-ee/career/online-original/`.
 
@@ -45,9 +47,13 @@ that user, which is backed up first. **Undo the import** brings it back, without
 
 - The new save is built in a copy, read back and checked, and only then takes the place of the old one in one step. If the
   payload or the console stops halfway, the old save is still there.
-- An online save that is not complete, that broke off, or that comes from a newer GT7, is refused, with the reason. That
-  is a GT7 newer than 1.71, or one newer than the offline career: after the import of an older save start GT7 once and play
-  until the world map opens.
+- An online save that is not complete or that broke off is refused, with the reason. So is one that is newer than the
+  offline career: after the import of an older save start GT7 once and play until the world map opens.
+- When cars were sold or bought offline, the styles in the online save no longer fit the cars in there. A car with the style
+  of another one gets back the one it had in the first copy of the online save, or a plain one: then choose paint and wheels
+  again.
+- Paint and wheels that 1.1.2 or an older version has mixed up in the offline save stay as they are: restore a backup from
+  before that, or choose them again.
 - Before you hold the button, the page says whose career is replaced, by which save, and how many cars there are now and
   will be then.
 - With **Phone or PC** you can add an online save you copied off this console earlier (`sdimg_sce_sdmemory`). It belongs to
@@ -55,6 +61,28 @@ that user, which is backed up first. **Undo the import** brings it back, without
   yourself has no player: everybody can take it, but only by choosing it under **Take it from**.
 - Left out, because only the online game uses them: changes waiting for the server (`BATCHQUE`) and broadcast data
   (`BROADCAS`). Liveries and the driver file have saves of their own, which Offline Mode uses as they are.
+
+## The career of a newer GT7
+
+GT7 1.72 and 1.73 write saves that 1.71 cannot read. The import on the page converts such a career. It needs an offline career
+to put it into: start a new one, go to the world map, close GT7, then choose **Import online career**. A copy added with
+**Phone or PC** works the same way.
+
+| | |
+|---|---|
+| Comes over | Cars that 1.71 has, with parts, tuning sheets, paint and wheels. Credits, menu books, event results, licences, missions, tickets, gifts, parts in store, statistics, settings |
+| Comes over changed | A collector level above 70 becomes 70, the highest of 1.71. The points stay |
+| Stays out | Cars that 1.71 does not have, on wish lists and in gifts, too, menu books that it does not have, and what only the newer GT7 notes |
+| Not known | A part that only the newer GT7 has: nothing tells it apart, so it may be missing or wrong on a car. Gifts, tickets and events that came with 1.72 or 1.73 |
+
+- The page says before the import how many cars come over and what stays out. When a part of the save is of a kind that
+  GT7 EE does not know, from a GT7 newer than 1.73 for example, nothing is imported.
+- The layout is known from a save of 1.73. No real save of 1.72 has been tried yet: it should work, because 1.73 only added to it.
+- The online save is not changed. The offline career is backed up first, and **Undo the import** brings it back.
+- This is new. Look at your cars after the import. If something is wrong, undo it and send a
+  [report](help.md#report-a-problem).
+- Liveries and the driver file are saves of their own. When a newer GT7 wrote those in a form that 1.71 does not know, GT7
+  goes on without them, and they stay as they are.
 
 ## Backups
 

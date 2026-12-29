@@ -46,7 +46,7 @@ function newState() {
     const uid = '1a2b3c4d', kinds = ['auto', 'import', 'manual', 'auto', 'auto', 'auto', 'kept', 'manual', 'damaged', 'auto', 'auto', ''];
     return {
         drop: false, failJob: '', refuse: '', slow: 1, startGame: true, startStage: 'saved patches applied', hookReports: true, looksLate: false, cut: [], marks: [], made: 0, revision: 1000, lose: '', scan: null,
-        status: {version: '1.1.2', title: 'PPSA01317', token: 'a'.repeat(32), engineRunning: true, engineActive: true, gameRunning: 0, message: 'Ready.',
+        status: {version: '1.2.0', title: 'PPSA01317', token: 'a'.repeat(32), engineRunning: true, engineActive: true, gameRunning: 0, message: 'Ready.',
             launch: {requests: 0, pid: 0, stage: 'waiting for a launch request', failed: ''},
             hook: {state: 'in', address: '0x567868c0', locked: true, repairs: 0, problem: ''},
             config: {patches: ['offline_mode', 'opening_movie_skip', 'clock_fix'], preset: 0, units: 0, language: -1, country: -1, speed: 0, mass: 0, power: 2, torque: 2, temperature: 1, autostart: 1, aspect: -1, important: 1, career_check: 1},
@@ -310,12 +310,12 @@ function create() {
                 if (!from) stop('That online save is not there any more.');
                 holdsCareer(from);
                 if (from.missing) stop(`This online save is not complete: ${from.missing} missing. Nothing was changed.`);
-                if (from.tooNew) stop(`This online save is from a newer version of GT7 than 1.71 (${from.tooNew}). GT7 cannot read it. Nothing was changed.`);
+                if (from.tooNew && !from.fit) stop(`This online save is from a newer version of GT7 than 1.71, and this part of it cannot be converted: ${from.tooNew}. Nothing was changed.`);
                 if (from.newer) stop(`This online save is from a newer version of GT7 than the offline save (${from.newer}). Nothing was changed. After an import of an older save, start GT7 once, go to the world map and close it.`);
                 s.marks.push(addBackup(u, 'import', 'Before the online career was moved in'));
                 lastImport(u);
                 replaced(u, from.career);
-                return {dry: false, carried: 33, salvaged: from.salvaged, bytes: 1, backup: u.lastImport, dropped: 'BATCHQUE, BROADCAS', kept: 'DATALOGGER, LRDTINV, LRTTINV, PPRECIV' + s.kept};
+                return {dry: false, carried: 33, salvaged: from.salvaged, bytes: 1, backup: u.lastImport, dropped: 'BATCHQUE, BROADCAS', kept: 'DATALOGGER, LRDTINV, LRTTINV, PPRECIV' + s.kept, fit: from.fit || null};
             }));
             if (what === 'backup') return json(runJob(s, 'backup', u.uid, ['Checking the save', 'Backing up the offline save'], () => {
                 if (!off.found) stop('This user has no offline save yet.');

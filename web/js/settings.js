@@ -120,7 +120,7 @@ const EXTRAS = [
     {id: 'downshift_any_speed', name: 'Downshift at any speed', sub: 'With manual gears. The car rolls without engine braking until it is slow enough for that gear'},
     {id: 'quick_store_rotation', name: 'Quick dealer rotation', sub: 'Used Cars and Legend Cars offer other cars every minute, so the one you want comes sooner. Needs Offline Mode'},
     {id: DLC, name: 'Car DLC', sub: 'Puts the cars that are add-ons of the PlayStation Store into your garage. GT7 saves them there'},
-    {id: 'unlock_power_pack', name: 'Power Pack', sub: "Sony's paid add-on: about 50 more events with qualifying and 24 hour races, 6 cars and 5,000,000 Cr. In the game it opens after Menu Book 9"},
+    {id: 'unlock_power_pack', name: 'Power Pack', sub: "Sony's paid add-on: about 50 more events with qualifying and 24 hour races. In the game it opens after Menu Book 9"},
 ];
 SCREENS.extras = () => {
     const s = el(), f = D.status.freeCamera;
