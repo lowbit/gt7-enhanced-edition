@@ -233,7 +233,7 @@ async function open({browser, ps5}, name, view, host) {
 }
 
 // Players, saves and last starts for the parts below.
-const ONLINE = {key: 'live', label: '', date: '2026-09-30 21:04', hasCareer: true, salvaged: false, career: {cars: 312, playSeconds: 770400, earned: 78312000, spent: 74880000, drivenKm: 24396}, broken: false, missing: '', newer: '', error: ''};
+const ONLINE = {key: 'live', label: '', date: '2026-09-30 21:04', hasCareer: true, salvaged: false, career: {cars: 312, playSeconds: 770400, earned: 78312000, spent: 74880000, drivenKm: 24396}, broken: false, missing: '', tooNew: '', newer: '', error: ''};
 const NO_OFFLINE = {found: false, usable: false, date: '', from: '', career: null, error: ''};
 const NEW_PLAYER = {uid: '5e6f7a8b', name: 'player_two', offline: NO_OFFLINE, sources: [ONLINE], lastImport: '', backups: []};
 const last = (result, more) => Object.assign({result, user: '1a2b3c4d', load: '0x1', online: '0', import: '0', refused: ''}, more);
@@ -540,8 +540,28 @@ const PARTS = {
         await t.page.evaluate(async () => { await getStart(); refresh(); });
         t.is('new career chosen, at home', await t.page.evaluate(() => INTRO.save()), ['New career at the next start', 'The online save broke off: its end is missing.']);
         t.mock({'start.new_career': []});
+        // A newer GT7 wrote it: the same, with that reason.
+        t.mock({'career.users.0.sources': [Object.assign({}, ONLINE, {tooNew: 'GMSTATS'})]});
+        await t.page.evaluate(async () => { await getCareer(); await getStart(); refresh(); });
+        t.is('newer, at home', await t.page.evaluate(() => INTRO.save()), ['The online save is from a newer GT7', 'GT7 1.71 cannot read it, so it is not offered. GT7 starts a new career.']);
+        await t.check('too-new-home');
+        t.mock({'start.new_career': [me]});
+        await t.page.evaluate(async () => { await getStart(); refresh(); });
+        t.is('newer, new career chosen, at home', await t.page.evaluate(() => INTRO.save()), ['New career at the next start', 'The online save comes from a newer version of GT7.']);
+        t.mock({'start.new_career': [], 'start.import_next': [me]});
+        await t.page.evaluate(async () => { await getStart(); refresh(); });
+        t.is('newer, import chosen, at home', await t.page.evaluate(() => INTRO.save()), ['Import at the next start', 'That does not work now. Choose again in Save Data.']);
+        t.mock({'start.import_next': []});
         await t.page.evaluate(async () => { await getStart(); refresh(); });
         await t.keys('Enter', 'Enter');
+        await shows('newer', 'The online save comes from a newer version of GT7. GT7 does not offer it and starts a new career.');
+        await shows('newer', 'GT7 1.71 cannot read it and would crash, so it is not imported.');
+        await t.check('too-new');
+        // It broke off, too: another copy of it would not help.
+        t.mock({'career.users.0.sources': [Object.assign({}, ONLINE, {tooNew: 'GMSTATS', broken: true})]});
+        await t.page.evaluate(async () => { await getCareer(); refresh(); });
+        await shows('newer and broken', 'GT7 1.71 cannot read it and would crash, so it is not imported.');
+        t.is('one reason', await t.page.evaluate(() => /broke off/.test(scr.textContent)), false);
         t.mock({'career.users.0.sources': []});
         await t.page.evaluate(async () => { await getCareer(); refresh(); });
         await shows('no online save', 'No online career was found on this PS5.');
@@ -1092,6 +1112,11 @@ const PARTS = {
         await t.to('Import online career');
         await t.keys('Enter');
         t.has('none that works', await t.page.evaluate(() => dlg.textContent), 'comes from a newer GT7');
+        await t.keys('Enter');
+        t.mock({'career.users.0.sources': [Object.assign({}, ONLINE, {tooNew: 'GAMECTX', newer: 'GAMECTX'})]});
+        await again();
+        await t.keys('Enter');
+        t.has('for no GT7 1.71', await t.page.evaluate(() => dlg.textContent), 'GT7 1.71 cannot read it and would crash');
         return t;
     },
     async lost(b) {
@@ -1237,7 +1262,7 @@ const PARTS = {
         await t.start();
         const see = async (set, text) => { t.mock(set); await t.page.waitForFunction(x => $('state').textContent.includes(x), text, {timeout: 15000}).catch(async () => t.fail(`"${text}" does not show, it says "${await t.page.textContent('#state')}"`)); };
         const results = [['loading', 'before the career was loaded'], ['asking', 'so it comes again'], ['loaded', 'loaded the offline career'], ['imported', 'imported the online career'], ['new_career', 'began a new career'], ['not_asked', 'could not show its question'],
-            ['online_unreadable', 'no complete online save'], ['online_broken', 'its end is missing. GT7 did not import it and began a new career'], ['load_failed', 'could not read the offline save'], ['import_failed', 'could not import'], ['something_new', 'not known']];
+            ['online_unreadable', 'no complete online save'], ['online_broken', 'its end is missing. GT7 did not import it and began a new career'], ['online_newer', 'comes from a newer version of GT7, and GT7 1.71 cannot read it. GT7 did not import it and began a new career'], ['load_failed', 'could not read the offline save'], ['import_failed', 'could not import'], ['something_new', 'not known']];
         await t.page.evaluate(() => openScreen('saves'));
         await t.settle();
         for (const [result, text] of results) {
@@ -1968,7 +1993,7 @@ const PARTS = {
         await t.start(4400);
         t.has('update', await t.page.textContent('#ver'), '9.1.0 is available');
         // A test version comes before the release of the same number.
-        const V = ['1.0.0', '1.1.0-test1', '1.1.0-test2', '1.1.0', '1.1.1', '1.2.0-test1', '1.10.0'];
+        const V = ['1.0.0', '1.1.0-test1', '1.1.0-test2', '1.1.0', '1.1.2', '1.2.0-test1', '1.10.0'];
         t.is('order of versions', await t.page.evaluate(v => v.every((a, i) => v.every((b, j) => newer(a, 'v' + b) === i > j)), V), true);
         t.is('no version', await t.page.evaluate(() => ['1.1', '1.1.0-beta', '1.1.0-test', '', 'v2'].some(x => newer(x, '1.0.0') || newer('9.0.0', x))), false);
         await t.page.evaluate(() => focusOn(targets()[5]));

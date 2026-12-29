@@ -8,8 +8,8 @@
  *    this console holds a career, the player chooses "Import" or "New career".
  *    A choice made on the page before the start counts without the question.
  *    Import hands every online record to the game through GT7's own code; the
- *    game writes its offline save soon after. One that broke off is not offered
- *    and not imported, and stays as it is.
+ *    game writes its offline save soon after. One that broke off, or that a newer
+ *    GT7 wrote, is not offered and not imported, and stays as it is.
  *    When this player had an offline save, the message says that it is gone:
  *    close, or go on as above. When a backup waits to be restored, the check
  *    makes an empty save for it (only GT7 can) and the payload closes GT7.
@@ -73,10 +73,11 @@
 /* CareerState.online: 2 = read. Also at the end of a start, then for driver,
  * liveries and styles: only what was read is written back. */
 #define CAREER_ONLINE_NO_FILES 3 /* no livery or driver file: normal for who never played online */
+#define CAREER_ONLINE_NEWER 4    /* a newer GT7 wrote one of them: none was handed over */
 
 /* CareerState.import */
 #define CAREER_IMPORTED 2      /* the game took every record */
-#define CAREER_IMPORT_TOO_NEW 0x100 /* + index: record larger than this GT7 knows; nothing was handed over */
+#define CAREER_IMPORT_TOO_NEW 0x100 /* + index: a newer GT7 wrote this record, or it is larger than this one knows: not offered, or nothing was handed over */
 #define CAREER_IMPORT_CHANGED 0x200 /* not every record that was read was handed over */
 #define CAREER_IMPORT_MISSING 0x300 /* + index: not in the online save; nothing was handed over */
 #define CAREER_IMPORT_BROKEN 0x400 /* the online save broke off: not offered, or nothing was handed over */

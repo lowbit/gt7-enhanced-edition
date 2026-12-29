@@ -860,7 +860,7 @@ int career_after_game(char *err, size_t errlen)
 
 int career_import_next(const char *uid, text *out, char *err, size_t errlen)
 {
-    char online[256], offline[256], missing[512];
+    char online[256], offline[256], missing[512], newer[512];
     const char *why = "";
     uint8_t *mem;
     size_t len;
@@ -883,9 +883,12 @@ int career_import_next(const char *uid, text *out, char *err, size_t errlen)
         return fail(err, errlen, "The online save cannot be read: %s.", why);
     gt7_parse_memory(mem, len, NULL, &records);
     int career = gt7_has_career(&records), broken = gt7_broken_off(&records);
+    gt7_too_new(&records, newer, sizeof(newer));
     gt7_missing(&records, NULL, missing, sizeof(missing));
     gt7_records_free(&records);
     free(mem);
+    if (newer[0])
+        return fail(err, errlen, "This online save is from a newer version of GT7 than 1.71 (%.120s). GT7 cannot read it.", newer);
     if (broken)
         return fail(err, errlen, "This online save broke off, its end is missing.");
     if (!career)
@@ -1041,7 +1044,7 @@ static int build_target(const char *image, const uint8_t *merged, size_t len, ch
 
 int career_move(const char *uid, const char *source, int dry, text *out, char *err, size_t errlen)
 {
-    char save[256], src[320], why[160] = "", note[400], missing[512];
+    char save[256], src[320], why[160] = "", note[400], missing[512], newer[512];
     const char *reason = "";
     uint8_t *mem = NULL, *merged = NULL;
     size_t mem_len = 0, merged_len = 0;
@@ -1089,6 +1092,12 @@ int career_move(const char *uid, const char *source, int dry, text *out, char *e
         goto done;
     }
     gt7_parse_memory(mem, mem_len, &s.records, &online);
+    gt7_too_new(&online, newer, sizeof(newer));
+    if (newer[0])
+    {
+        fail(err, errlen, "This online save is from a newer version of GT7 than 1.71 (%.120s). GT7 cannot read it. Nothing was changed.", newer);
+        goto done;
+    }
     if (gt7_broken_off(&online))
     {
         fail(err, errlen, "This online save broke off, its end is missing. Nothing was changed.");
@@ -1168,19 +1177,22 @@ done:
 static int check_backup(const char *image, char *err, size_t errlen)
 {
     offline_save s;
-    char missing[512] = "";
+    char missing[512] = "", newer[512];
     job_step("Checking the backup");
     offline_read(image, image, 0, &s);
     int rc = s.usable ? 0 : s.damaged ? READ_DAMAGED : READ_NOT_NOW, broken = gt7_broken_off(&s.records);
     if (s.usable) /* every save that GT7 writes has them, also one of a career that has just begun */
         gt7_missing(&s.records, NULL, missing, sizeof(missing));
+    gt7_too_new(&s.records, newer, sizeof(newer));
     if (rc)
         fail(err, errlen, "This backup %s: %s. Nothing was changed.", s.damaged ? "is damaged" : "could not be read right now", s.error);
     else if (broken)
         fail(err, errlen, "This backup is damaged: the save in it broke off, its end is missing. Nothing was changed.");
     else if (missing[0])
         fail(err, errlen, "This backup is not complete: %.200s missing. Nothing was changed.", missing);
-    if (broken || missing[0])
+    else if (newer[0])
+        fail(err, errlen, "This backup is from a newer version of GT7 than 1.71 (%.120s). GT7 cannot read it. Nothing was changed.", newer);
+    if (broken || missing[0] || newer[0])
         rc = READ_DAMAGED;
     offline_free(&s);
     return rc;
@@ -1520,7 +1532,7 @@ static const char *go_back(const online_seen *live, const online_seen *kept, int
 
 static void scan_source(const char *uid, const char *key, const offline_save *offline, text *t, online_seen *seen)
 {
-    char path[320], twin[320], when[24], label[96], err[160] = "", missing[512] = "";
+    char path[320], twin[320], when[24], label[96], err[160] = "", missing[512] = "", newer[512] = "";
     time_t mtime;
     const char *why = "";
     uint8_t *mem, *merged;
@@ -1551,7 +1563,10 @@ static void scan_source(const char *uid, const char *key, const offline_save *of
         broken = gt7_broken_off(&online);
         gt7_read_stats(&online, &stats);
         if (career)
+        {
             gt7_missing(&online, pattern, missing, sizeof(missing));
+            gt7_too_new(&online, newer, sizeof(newer));
+        }
         if (seen)
         {
             seen->whole = career && !broken && !missing[0] && !online.salvaged;
@@ -1582,6 +1597,8 @@ static void scan_source(const char *uid, const char *key, const offline_save *of
     add_career(t, &stats);
     add(t, ",\"missing\":");
     add_str(t, missing);
+    add(t, ",\"tooNew\":");
+    add_str(t, newer);
     add(t, ",\"newer\":");
     add_str(t, rep.newer);
     add(t, ",\"error\":");

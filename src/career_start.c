@@ -268,6 +268,7 @@ static void log_state(int pid, const CareerState *s)
             s->loaded_ms, s->online_ms, s->answered_ms, s->done_ms, s->blocked);
     fclose(f);
 }
+static int too_new(const CareerState *s) { return s->import >= CAREER_IMPORT_TOO_NEW && s->import < CAREER_IMPORT_CHANGED; }
 /* What happened, for the page. */
 static const char *outcome(const CareerState *s)
 {
@@ -284,9 +285,12 @@ static const char *outcome(const CareerState *s)
         return "imported";
     if (s->import == CAREER_IMPORT_BROKEN)
         return "online_broken";
-    return s->answer == CAREER_ANSWER_NOT_SHOWN ? "not_asked" : s->online != 2 && s->answer != CAREER_ANSWER_NEW ? "online_unreadable" : "new_career";
+    if (too_new(s))
+        return "online_newer";
+    return s->answer == CAREER_ANSWER_NOT_SHOWN ? "not_asked" : s->online != 2 && s->online != CAREER_ONLINE_NEWER && s->answer != CAREER_ANSWER_NEW ? "online_unreadable" : "new_career";
 }
-static void tell_failure(const CareerState *s)
+/* dropped: the import was chosen on the page, and that choice is gone now. */
+static void tell_failure(const CareerState *s, int dropped)
 {
     char text[240], words[CAREER_WORDS];
     const char *again = listed(wanted, s->user) ? " Change your choice on the GT7 EE page." : "";
@@ -304,8 +308,9 @@ static void tell_failure(const CareerState *s)
         snprintf(text, sizeof(text), "The console was still busy with the offline save. Nothing was changed. Start GT7 again.");
     else if (s->load != CAREER_NOT_FOUND)
         snprintf(text, sizeof(text), "The offline save could not be read (%#x). Nothing was changed. Restore a backup on the GT7 EE page.", s->load);
-    else if (s->import >= CAREER_IMPORT_TOO_NEW && s->import < CAREER_IMPORT_CHANGED)
-        snprintf(text, sizeof(text), "The online save comes from a newer version of GT7 (record %u). Nothing was changed.%s", s->import - CAREER_IMPORT_TOO_NEW, again);
+    else if (too_new(s))
+        snprintf(text, sizeof(text), "The online save comes from a newer version of GT7 (record %u). Nothing was changed.%s", s->import - CAREER_IMPORT_TOO_NEW,
+                 dropped ? " The next start begins a new career." : again);
     else if (s->import >= CAREER_IMPORT_MISSING && s->import < CAREER_IMPORT_MISSING + CAREER_RECORDS)
     {
         record_words(s->import - CAREER_IMPORT_MISSING, words);
@@ -372,15 +377,28 @@ int career_start_look(int pid, const CareerState *state)
             notify("GT7 EE: %s", "No offline save and no complete online save found. This is a new career.");
         else if (!strcmp(what, "online_broken"))
             notify("GT7 EE: %s", "The online save broke off: its end is missing. It was not imported, and the career in it stays as it is. This is a new one. The GT7 EE page says what you can do.");
+        else if (!strcmp(what, "online_newer"))
+            notify("GT7 EE: %s", "The online save comes from a newer version of GT7, and this one cannot read it. It was not imported, and the career in it stays as it is. This is a new one.");
         else if (!strcmp(what, "new_career") && state->answer == CAREER_ANSWER_NEW)
             notify("GT7 EE: %s", "New career. Your online career stays in the online save. You can still import it later on the GT7 EE page.");
         else if (!strcmp(what, "new_career") && !listed(chosen, state->user))
             notify("GT7 EE: %s", "No offline save found, and no career in the online save. This is a new career.");
-        if (state->online != 2 && state->online != CAREER_ONLINE_NO_FILES && strcmp(what, "online_unreadable"))
+        if (state->online == CAREER_ONLINE_NEWER)
+            notify("GT7 EE: %s", "Your liveries, driver and styles in the online save come from a newer version of GT7. This one goes on without them, and they stay as they are.");
+        else if (state->online != 2 && state->online != CAREER_ONLINE_NO_FILES && strcmp(what, "online_unreadable"))
             notify("GT7 EE: %s", "GT7 could not read your liveries, driver and styles at this start. They are safe, but changes to them are not saved until the next start.");
     }
     if (state->step >= CAREER_STEP_FAILED && before.step < CAREER_STEP_FAILED)
-        tell_failure(state);
+    {
+        /* Such a save can never go in: chosen once, GT7 would close at every start. */
+        int dropped = state->answer == CAREER_ANSWER_IMPORT && too_new(state) && listed(wanted, state->user);
+        if (dropped)
+        {
+            take_out(wanted, state->user);
+            (void)save_choices();
+        }
+        tell_failure(state, dropped);
+    }
     if (state->blocked && state->step == CAREER_STEP_NONE && !blocked_told)
     {
         blocked_told = 1;

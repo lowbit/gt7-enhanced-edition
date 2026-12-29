@@ -46,6 +46,8 @@ NAMES = {0: "BRCRPLY", 1: "CARCOLIV", 4: "CARDICIV", 5: "CUSSTSIV", 7: "DATALOGG
          41: "STGDBK", 44: "STOCKPIV", 45: "DRIVERIV", 46: "DRFILEIV", 48: "LIVERYIV", 51: "STYLEIV", 53: "VCIV", 55: "WHEELIV", 57: "BCWLIV",
          58: "LCWLIV", 59: "UCWLIV"}
 KIND2 = (46, 48)
+# The versions that this GT7 gives its records, from the check of the page.
+OWN = {name: int(version) for name, version in re.findall(r'\{"(\w+)", (\d+)\}', (ROOT / "src/career.c").read_text())}
 EXTRAS = [45, 46, 48, 51]
 NO_FILES = {46: [-9], 48: [-9]}
 
@@ -59,8 +61,10 @@ def fresh(i):
     return bytes([0xF0]) + bytes(0x20 + i)
 
 
-def body(i, mark):
-    return bytes([mark]) + bytes((i * 7 + k) & 255 for k in range(size_of(i) - 1))
+def body(i, mark, more=0):
+    """more: that much newer than this GT7."""
+    data = bytes([mark]) + bytes((i * 7 + k) & 255 for k in range(size_of(i) - 1))
+    return data[:4] + struct.pack(">H", OWN[NAMES[i]] + more) + data[6:]
 
 
 def offline_save(mark=0xA0, skip=(), change=None):
@@ -161,7 +165,8 @@ class Game(Avx):
     """One start of GT7: CreateInitialUserData, the login thread, and what is then written to the online save."""
 
     def __init__(self, image, offline=None, online=None, mount=None, buttons=(), refuse=(), users=(), import_users=(), had=(), restore=(), make_error=None, anyway=(0, ()), sdmem_fails=0, dialog_error=0,
-                 waits=400, reload_during_import=False, network=0, real_offline=False, files=None, account=b"", thread=None, room=0):
+                 waits=400, reload_during_import=False, network=0, real_offline=False, files=None, account=b"", thread=None, room=0, newer_files=()):
+        self.newer_files = newer_files  # a newer GT7 wrote these
         self.offline, self.online, self.mount_errors = offline, online, list(mount or [])
         self.buttons, self.refuse, self.sdmem_fails, self.dialog_error = list(buttons), set(refuse), sdmem_fails, dialog_error
         self.waits, self.reload = waits, reload_during_import
@@ -485,7 +490,8 @@ class Game(Avx):
             return 1
         self.taken.append((i, self.u.mem_read(data, 1)[0]))
         self.now[i] = good = bytes(self.u.mem_read(data, n))
-        assert self.real or good == body(i, good[0]), f"record {i} arrived damaged"
+        assert struct.unpack(">H", good[4:6])[0] <= OWN[NAMES[i]], f"record {i} of a newer GT7 was handed over"
+        assert self.real or good == body(i, good[0], struct.unpack(">H", good[4:6])[0] - OWN[NAMES[i]]), f"record {i} arrived damaged"
         if self.reload:  # another thread reads the online save again, with four records
             self.w64(self.object + 0x1ed0, 4)
         return 0 if i in self.refuse else 1
@@ -496,6 +502,7 @@ class Game(Avx):
             self.copies.add(data if n < 0x1000 else self.r64(data - 8))
         if n:
             self.taken.append((i, self.now[i][0]))
+            assert struct.unpack(">H", self.now[i][4:6])[0] <= OWN[NAMES[i]], f"record {i} of a newer GT7 was handed over"
         return i not in self.refuse
     def rec_load2(self, r): return 1
     def rec_done2(self, r): return 0
@@ -521,7 +528,7 @@ class Game(Avx):
         self.file_mounts += 1
         answers = self.files[self.reading]
         return answers.pop(0) if len(answers) > 1 else answers[0]
-    def second_get(self, o, vector): self.u.mem_write(self.r64(vector), body(self.reading, 0xB0))
+    def second_get(self, o, vector): self.u.mem_write(self.r64(vector), body(self.reading, 0xB0, self.reading in self.newer_files))
     def to_error(self, x, code): return code & 0xffffffff
     def error_dialog(self, *_): self.error_dialogs += 1
     def real_save(self): self.saves += 1; return 0
@@ -535,7 +542,7 @@ class Game(Avx):
             self.w64(begin - 8, raw)
         self.u.mem_write(begin, data)
         self.w64(at, begin); self.w64(at + 8, begin + len(data)); self.w64(at + 16, begin + len(data))
-    def rec_version(self, r): return 1
+    def rec_version(self, r): return OWN[NAMES[self.index(r)]]
     def rec_pack(self, r, out): self.vector_of(out, self.now[self.index(r)]); return 1
     def rec_pack2(self, r, out, flag): self.vector_of(out, self.now[self.index(r)]); return 1
     def rec_parts2(self, r): return 1
@@ -967,8 +974,12 @@ def main():
 
     for i in imported:
         scenario(f"online record {i} refused", import_fails(0xffffffff), online=online, buttons=[1], refuse=[i], waits=60)
+    def not_offered(g, s, answer=0, result=0x400):
+        there = dict(split(g.online))
+        goes_on(g, s, NOT_FOUND, [i for i in EXTRAS if i in KIND2 or NAMES[i] in there])
+        assert s["import_"] == result and s["answer"] == answer and s["online"] == 2 and not g.shown, s
     for i in (13, 16, 59):
-        scenario(f"online record {i} too large", import_fails(0x100 + i, []), online=online_save(larger=i), buttons=[1], waits=60)
+        scenario(f"online record {i} too large", lambda g, s, i=i: not_offered(g, s, result=0x100 + i), online=online_save(larger=i))
     scenario("online records replaced meanwhile", import_fails(0x200), online=online, buttons=[1], waits=60, reload_during_import=True)
     # Not whole: nothing is handed over.
     cut = online_save(skip=[i for i in all_ if i > 16])
@@ -982,25 +993,22 @@ def main():
     # Driver and styles behind it do not make it whole.
     def broken_at(i, stays):
         """From this byte of that record on it is zeros."""
-        at = online.index(NAMES[i].encode().ljust(8, b"\0")) + 8 + stays
-        return online[:at] + bytes(len(online) - at)
+        save = online_save(change={16: body(16, 0xB0) + bytes([0xB0]) * 200}) if i == 16 else online  # more cars: it breaks behind their number
+        at = save.index(NAMES[i].encode().ljust(8, b"\0")) + 8 + stays
+        return save[:at] + bytes(len(save) - at)
 
-    def not_offered(g, s, answer=0):
-        there = dict(split(g.online))
-        goes_on(g, s, NOT_FOUND, [i for i in EXTRAS if i in KIND2 or NAMES[i] in there])
-        assert s["import_"] == 0x400 and s["answer"] == answer and s["online"] == 2 and not g.shown, s
     whole = size_of(59)
     for stays in (0, 1, whole - 129, whole - 128):
         scenario(f"broke off, {whole - stays} zeros", not_offered, online=broken_at(59, stays))
     for i in (16, 41, 58):  # in the cars, and with the parts that a career needs
-        scenario(f"broke off in record {i}", not_offered, online=broken_at(i, 60))
+        scenario(f"broke off in record {i}", not_offered, online=broken_at(i, 100))
     broken = broken_at(59, 60)
     scenario("broke off, no record behind it", not_offered, online=broken[:-64] + struct.pack("<I", 16) + b"BAD name" + bytes(80))
     for stays in (whole - 127, whole - 1, whole):
         scenario(f"whole, {whole - stays} zeros at its end", new_career(2, 1), online=broken_at(59, stays), buttons=[2])
     scenario("whole, zeros in the middle", new_career(2, 1), online=online_save(change={33: body(33, 0xB0)[:-150] + bytes(150)}), buttons=[2])
     for i in (16, 59):
-        scenario(f"broke off in record {i}, import chosen before", import_fails(0x400, [], asked=False), online=broken_at(i, 60), import_users=[USER], waits=60)
+        scenario(f"broke off in record {i}, import chosen before", import_fails(0x400, [], asked=False), online=broken_at(i, 100), import_users=[USER], waits=60)
     scenario("broke off, new career chosen before", new_career(0, 0), online=broken, users=[USER])
     scenario("broke off, save gone, go on", then(lambda g, s: not_offered(g, s, 5), 1), online=broken, had=[USER], buttons=[2])
     scenario("broke off, there is an offline save", loaded, offline=good, online=broken)
@@ -1031,7 +1039,7 @@ def main():
                 expected(again, again.start())
         return check
     for at in (16, 41, 44):  # in the cars; the last part that a career needs; behind it
-        scenario(f"broke off in record {at}, played on", refused_again(not_offered), online=broken_at(at, 60), buttons=[1])
+        scenario(f"broke off in record {at}, played on", refused_again(not_offered), online=broken_at(at, 100), buttons=[1])
     at = 41
     # What a start without the career check leaves is the same.
     scenario("broke off, played on by another version", refused_again(lambda g, s: None), online=broken_at(41, 60), image=unchecked)
@@ -1041,9 +1049,9 @@ def main():
         goes_on(g, s, NOT_FOUND, [i for i in EXTRAS if i in KIND2 or NAMES[i] in there])
         assert not s["import_"] and s["answer"] == 2 and g.shown == [question], s
     # With more cars than the made-up ones: the emulated GT7 then takes records as they are, zeros too.
-    needed = online_save(skip=[i for i in all_ if i > 41], change={16: b"\xD0" * 2000})[:-64]
+    needed = online_save(skip=[i for i in all_ if i > 41], change={16: b"\xD0" * 4 + b"\0\4" + b"\xD0" * 1994})[:-64]
     ends = needed[:-128] + bytes(128)  # in the middle of STGDBK
-    driver, styles, other = (record(n, b"\xD1" * 60) for n in ("DRIVERIV", "STYLEIV", "UCWLIV"))
+    driver, styles, other = (record(n, b"\xD1" * 4 + b"\0\1" + b"\xD1" * 54) for n in ("DRIVERIV", "STYLEIV", "UCWLIV"))
     cut_driver, cut_styles, cut_other = (record(n, b"\xD1" + bytes(150)) for n in ("DRIVERIV", "STYLEIV", "UCWLIV"))
     for title, save, refused in (
             ("driver only behind it", ends + driver, True),
@@ -1061,6 +1069,42 @@ def main():
     full = needed + cut_other
     scenario("the last record fills the file", not_offered, online=full, room=len(full))
     scenario("the last record is longer than the file", offered, online=needed + struct.pack("<I", 152) + cut_other[4:], room=len(full), buttons=[2])
+
+    # Written by a newer GT7, whatever part of it: this one would read it wrong. Never handed over, not offered.
+    def newer_save(i, more=1, **setup):
+        return online_save(change={i: body(i, 0xB0, more)}, **setup)
+
+    def not_offered_newer(i, answer=0, extras=EXTRAS):
+        def check(g, s):
+            goes_on(g, s, NOT_FOUND, extras)
+            assert s["import_"] == 0x100 + i and s["answer"] == answer and s["online"] == (2 if extras else 4) and not g.shown, s
+        return check
+    def newer(i):
+        return dict(online=online, newer_files=[i]) if i in KIND2 else dict(online=newer_save(i))
+    for i in imported:
+        scenario(f"newer record {i}", not_offered_newer(i, extras=[] if i in EXTRAS else EXTRAS), **newer(i))
+        scenario(f"newer record {i}, import chosen before", import_fails(0x100 + i, [], asked=False), import_users=[USER], waits=60, **newer(i))
+        if OWN[NAMES[i]] > 1 and i not in KIND2:
+            scenario(f"older record {i}", imports, online=newer_save(i, -1), buttons=[1])
+    scenario("newer by far", not_offered_newer(14), online=newer_save(14, 0x100))
+    scenario("newer, new career chosen before", new_career(0, 0), online=newer_save(14), users=[USER])
+    scenario("newer, save gone, go on", then(not_offered_newer(14, 5), 1), online=newer_save(14), had=[USER], buttons=[2])
+    scenario("newer, there is an offline save", loaded, offline=good, online=newer_save(14))
+    scenario("newer and not complete, import chosen before", import_fails(0x100 + 14, [], asked=False), online=newer_save(14, skip=(33,)), import_users=[USER], waits=60)
+    scenario("newer, no cars", new_career(0, 0), online=newer_save(14, skip=(16,)))
+    scenario("newer and broke off", not_offered_newer(14), online=(lambda b: b[:b.index(b"UCWLIV") + 8] + bytes(size_of(59) + 64))(newer_save(14)))
+    scenario("newer and too large", lambda g, s: not_offered(g, s, result=0x100 + 14), online=newer_save(14, larger=16))
+
+    def newer_extras(check):
+        """None of driver, styles and liveries goes in, and GT7 writes nothing over them."""
+        def both(g, s):
+            check(g, s)
+            assert s["online"] == 4 and not g.error_dialogs
+            nothing_kept_back(g, g.online)
+        return both
+    for i in EXTRAS:
+        scenario(f"offline save, newer {NAMES[i]}", newer_extras(lambda g, s: goes_on(g, s, 1, kept)), offline=good, **newer(i))
+        scenario(f"new career chosen before, newer {NAMES[i]}", newer_extras(lambda g, s: goes_on(g, s, NOT_FOUND, [])), users=[USER], **newer(i))
 
     # Chosen on the page before the start: no question, and never a new career by accident.
     def without_question(g, s):

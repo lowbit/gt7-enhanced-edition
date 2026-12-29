@@ -112,6 +112,32 @@ static void test_page_choices(void)
     s = (CareerState){.step = CAREER_STEP_CLOSE, .user = other, .load = CAREER_NOT_FOUND, .online = 2, .answer = CAREER_ANSWER_IMPORT, .import = CAREER_IMPORT_BROKEN};
     assert(career_start_look(409, &s) && strstr(career_start_message, "broke off: its end is missing. It was not imported and stays as it is") && told("Change your choice"));
     assert(career_start_json(1, json, sizeof(json)) > 0 && strstr(json, "\"result\":\"import_failed\"") && strstr(json, "\"import\":\"0x400\""));
+    assert(imports(&first) == 1 && first == other);
+    /* A newer GT7 wrote it. Chosen before: GT7 closes once and says why, then the choice is gone. */
+    s.step = CAREER_STEP_IMPORTING;
+    s.import = 0;
+    assert(!career_start_look(413, &s) && !told("GT7"));
+    s.step = CAREER_STEP_FAILED;
+    s.import = CAREER_IMPORT_TOO_NEW + 14;
+    assert(!career_start_look(413, &s) && strstr(career_start_message, "newer version of GT7 (record 14). Nothing was changed.") && told("The next start begins a new career.") && !imports(&first));
+    s.step = CAREER_STEP_CLOSE;
+    assert(career_start_look(413, &s) && !told("GT7"));
+    career_start_begin(dir); /* also after a restart */
+    assert(!imports(&first) && users(&first) == 1 && first == me);
+    /* Then, and without a choice: not offered, a new career, and why. */
+    for (int gone = 0; gone < 2; gone++)
+    {
+        s = (CareerState){.step = CAREER_STEP_DONE, .user = other, .load = CAREER_NOT_FOUND, .online = 2, .answer = gone ? CAREER_ANSWER_GO_ON : CAREER_ANSWER_NONE, .import = CAREER_IMPORT_TOO_NEW + 14};
+        assert(!career_start_look(414 + gone, &s) && strstr(career_start_message, "newer version of GT7, and this one cannot read it. It was not imported") && told("This is a new one"));
+        assert(career_start_json(1, json, sizeof(json)) > 0 && strstr(json, "\"result\":\"online_newer\"") && users(&first) == 1 && first == me);
+    }
+    /* Only liveries, driver or styles are newer: no word of an online save that could not be read. */
+    for (int loaded = 0; loaded < 2; loaded++)
+    {
+        s = (CareerState){.step = CAREER_STEP_DONE, .user = other, .load = loaded ? CAREER_LOADED : CAREER_NOT_FOUND, .online = CAREER_ONLINE_NEWER};
+        assert(!career_start_look(416 + loaded, &s) && strstr(career_start_message, "come from a newer version of GT7") && told("they stay as they are"));
+        assert(career_start_json(1, json, sizeof(json)) > 0 && strstr(json, loaded ? "\"result\":\"loaded\"" : "\"result\":\"new_career\""));
+    }
     career_start_ask_again("");
 }
 

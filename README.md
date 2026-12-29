@@ -21,24 +21,28 @@ with events, cars and 5,000,000 Cr. Both say so before you switch them on.
 - A jailbroken PS5 with one of these firmwares. Does it work on yours, or not? A
   [report](docs/help.md#report-a-problem) is welcome either way.
 
-  | Firmware | Version 1.1.1 |
+  | Firmware | What is known |
   |---|---|
-  | 13.00 | Tested, with `PPSA01317` and kstuff-ng 1.05 |
+  | 13.00 | Tested up to 1.1.2, with `PPSA01317` and kstuff-ng 1.05 |
   | 13.60 | Players have 1.1.0 running, with `PPSA01317` from disc and from the PlayStation Store, and with `PPSA01316` |
   | 13.42 | A player has 1.1.0 running, on a PS5 Pro |
   | 12.00 to 12.70, 13.20, 13.40 | Should work, not tested |
   | 9.60 to 11.60 | Nobody has tried it yet |
-  | 14.23 | With a test version of 1.1.1 a player has it running, with `PPSA01316`: an hour of play, and the save was there after it |
-  | 14.00 to 14.22, 14.40, 14.42 | Nobody has tried it yet |
+  | 14.10 | A player has 1.1.1 running, with an unmodified dump of `PPSA01316` |
+  | 14.23 | A player has 1.1.1 running, with `PPSA01316` |
+  | 14.40 | A player has GT7 and an offline career running, with `PPSA01317`. Racing and saving are not reported yet |
+  | 14.42 | A player says that it works, without details |
+  | 14.00, 14.20, 14.22 | Nobody has tried it yet |
 
   On firmware 14 Race Display, More wheel offsets and Flag may be left out, and the file cleaner needs a PC. Below 13.00 the
   `eboot.bin` has to be in the game itself, see below. kstuff-lite 1.11 should work, but is not tested.
-- Gran Turismo 7 **version `01.710.000`**, as `PPSA01317` or `PPSA01316`. Do not update the game: 1.720 is not supported.
+- Gran Turismo 7 **version `01.710.000`**, as `PPSA01317` or `PPSA01316`. Do not update the game: 1.72 and later are not supported.
   Press Options on the game, then **Information**: it has to say 1.710.000. The PS5 does not show the title ID there. Look
   at the name of the package or game folder you installed: it is usually in it. `PPSA01316` works
-  for players on 13.60, but is not tested here: a report helps.
-- An original copy, from disc or from the PlayStation Store, works as it is, with 1.0.1 or newer, up to firmware 13.60. On
-  firmware 14 the PS5 can lock such a copy: then nothing goes in, and a message says so.
+  for players on 13.60, 14.10 and 14.23, but is not tested here: a report helps.
+- An original copy, from disc or from the PlayStation Store, works as it is, with 1.0.1 or newer, up to firmware 13.60.
+  **On firmware 14 the PS5 can lock such a copy,** as seen with one from disc: GT7 EE leaves a locked copy alone, and a
+  message says so. A dump of the game works there.
 - If your copy already has another GT7 mod in its files, made by someone else, [clean it](docs/help.md#clean-older-game-files) first,
   right on the PS5 with ShadowMountPlus on firmware 13.00 to 13.60, or on a PC.
 - **The `eboot.bin` has to be in the game itself,** in the package or the game folder, not in a `backports` folder of
@@ -49,10 +53,16 @@ with events, cars and 5,000,000 Cr. Both say so before you switch them on.
 It checks the game at every start. When a place it looks at does not hold the game's own bytes, GT7 is closed a few
 seconds after its start, and a notification says so. The reason can be another GT7 mod in the files, made by someone else, and such a mod can empty your online career.
 
+## New in 1.1.2
+
+- **An online save of a newer GT7** (1.72 or later) is not offered at the start of GT7 any more and not imported: GT7 1.71
+  cannot read it and crashed. The career in it stays as it is, and a notification says why. When a newer GT7 also changed
+  driver, styles or liveries, they are left out while you play offline, and nothing is written over them.
+
 ## New in 1.1.1
 
-- **Firmware 14:** 1.1.0 could not set itself up on 14.40, this version should. On 14.23 a player has it running. The PS5
-  can keep a copy of GT7 locked there: then a message says so, and GT7 runs unchanged.
+- **Firmware 14:** 1.1.0 could not set itself up on 14.40, this version can. The PS5 can keep a copy of GT7 locked there:
+  then a message says so, and GT7 runs unchanged.
 - **An online save that broke off,** so that its end is missing, is not offered at the start of GT7 any more and not
   imported. The career in it stays as it is, and a notification says why. A few breaks
   [cannot be seen](docs/saves.md#no-offline-career-yet-gt7-asks).

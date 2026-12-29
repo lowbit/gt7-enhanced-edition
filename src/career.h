@@ -115,6 +115,11 @@ size_t gt7_parse_memory(const uint8_t *data, size_t len, const gt7_records *patt
  * in the styles after offline play has written whole ones in their place. */
 int gt7_broken_off(const gt7_records *r);
 
+/* The names of the records that a GT7 newer than 01.710.000 wrote, empty when
+ * there is none. GT7 does not look at the version: it reads such a record wrong
+ * and can crash. */
+void gt7_too_new(const gt7_records *r, char *out, size_t len);
+
 /* The names of the records an online career lacks, empty when it is whole. A
  * list that was cut or searched for (above) has to hold everything the offline
  * save has; otherwise the ones no career is without are enough. offline may be

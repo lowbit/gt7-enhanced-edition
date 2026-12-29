@@ -26,13 +26,17 @@
 - "The PS5 did not lock the memory of GT7, so nothing went in" (firmware 14): without that the PS5 can take a patch out
   again in the middle of a game, which could spoil a save. GT7 runs as without this payload. A report helps.
 - "This copy of GT7 is locked by the PS5 on firmware 14": there the PS5 can keep the program of a copy from disc or from
-  the PlayStation Store locked, so that nobody can read or change it. Nothing went in and GT7 runs unchanged, so **Offline
+  the PlayStation Store locked, so that nobody can read or change it. A dump of the game works there. Nothing went in and GT7 runs unchanged, so **Offline
   Mode is not on** and your offline career does not load. It is not lost. The file cleaner does not help, nothing is wrong with your files.
 - "The online save broke off: its end is missing": GT7 does not import such a save, because a part of your career would be
   gone. The career in it stays as it is, and GT7 starts a new one. If you had chosen the import on the page before, GT7
   closes instead: change that under **At the next start** in Save Data. Look at **Go back to the online save** in Save Data
   first: when it says "Comes back: first copy", GT7 EE has a whole copy of its own. Or add a whole copy of that save from
   this PS5 with **Phone or PC** and import it there.
+- "The online save comes from a newer version of GT7": you played online with 1.72 or later, and GT7 1.71 cannot read that
+  save. It is not imported, the career in it stays as it is, and GT7 starts a new one. If you had chosen the import on the
+  page before, GT7 closes once and forgets that choice. Only an online save from before the update of GT7 can be imported:
+  add a copy of it from this PS5 with **Phone or PC**, if you have one.
 - You want to use another save tool: only after a restart of the PS5 without GT7 EE loaded, so take GT7 EE out of the
   autoload first. On a PS5 where GT7 EE had run, the console switched itself off twice when a save tool was loaded. The
   cause is not known.
@@ -63,8 +67,9 @@ from 1.0.1:
 - **Below 13.00 a USB drive was asleep:** GT7 is closed once. Wait a moment and start it again.
 - **`PPSA01316`:** 1.0.1 left it alone, now it gets patches, too. With both copies on one PS5, GT7 EE works with
   `PPSA01317` until you start the other one and then restart the PS5.
-- **Firmware 14:** 1.0.1 did nothing there. Now the patches go in on 14.23, and nobody has confirmed the other versions
-  yet. A copy of GT7 that the PS5 keeps locked runs without them. Copy your saves before the first start.
+- **Firmware 14:** 1.0.1 did nothing there. Now players have it running on 14.10, 14.23, 14.40 and 14.42, with a dump of
+  the game. Nobody has tried 14.00, 14.20 and 14.22 yet. The PS5 can lock an original copy there, as seen with
+  one from disc: it runs without patches. Copy your saves before the first start.
 
 **Do you want GT7 to start as without GT7 EE?** Take it out of the autoload and restart the PS5. Settings, careers and
 backups stay, but the offline career needs GT7 EE. Copy your saves first when another GT7 mod is in the files: then nothing

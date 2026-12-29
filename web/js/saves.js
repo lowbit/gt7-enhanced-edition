@@ -97,8 +97,11 @@ function partWords(names) {
     if (rest) known.push(plural(rest, known.length ? 'other part' : 'part'));
     return known.length > 1 ? known.slice(0, -1).join(', ') + ' and ' + known[known.length - 1] : known.join('');
 }
+// Why GT7 does not offer the online save at its start.
+const notOffered = s => s.tooNew ? 'The online save comes from a newer version of GT7.' : 'The online save broke off: its end is missing.';
 // Why nothing can be imported from this online save, or ''.
 function onlineProblem(s) {
+    if (s.tooNew) return 'This online save comes from a newer version of GT7. GT7 1.71 cannot read it and would crash, so it is not imported. The career in it stays as it is.';
     if (s.broken) return 'This online save broke off: its end is missing. Go back to the online save, in Save Data, may offer a whole first copy. Or add a whole copy in Phone or PC.';
     if (s.missing) return `This online save is not complete. Missing: ${partWords(s.missing)}.`;
     if (s.newer) return 'This online save comes from a newer GT7 than your offline career. If you imported an older save just now: start GT7, play until the world map opens, close it, then try again.';
@@ -111,7 +114,7 @@ function onlineProblem(s) {
 function startChoice(u) {
     if (!D.start || !D.start.enabled || !patch('offline_mode') || u.offline.found) return null;
     const id = u.uid.toLowerCase(), has = l => l.indexOf(id) >= 0, live = u.sources.filter(s => s.key === 'live' && s.hasCareer)[0];
-    return {choice: has(D.start.import_next) ? 'import' : has(D.start.new_career) ? 'new' : 'ask', live, asks: !!live && !live.broken,
+    return {choice: has(D.start.import_next) ? 'import' : has(D.start.new_career) ? 'new' : 'ask', live, asks: !!live && !live.broken && !live.tooNew,
         why: live ? onlineProblem(live) : D.career.scanned ? 'No online career was found on this PS5.' : 'The online save has not been read yet. Try again in a moment.'};
 }
 const NEXT = {
@@ -140,6 +143,7 @@ function lastStart() {
     case 'new_career': return 'The last start began a new career.';
     case 'not_asked': return 'GT7 could not show its question and began a new career. The online career can still be imported.';
     case 'online_broken': return 'The online save broke off: its end is missing. GT7 did not import it and began a new career. The career in it stays as it is. Go back to the online save may offer a whole first copy. Or add a whole copy in Phone or PC and import it.';
+    case 'online_newer': return 'The online save comes from a newer version of GT7, and GT7 1.71 cannot read it. GT7 did not import it and began a new career. The career in it stays as it is.';
     case 'online_unreadable': return 'GT7 found no complete online save and began a new career.';
     case 'load_failed': return u && refusedPart(u) ? `GT7 could not read one part of the offline save: ${refusedPart(u)}. Nothing was changed.`
         : parseInt(l.load, 16) === 0x809f0003 ? 'The PS5 was still busy with the offline save. Nothing was changed. Start GT7 again.' : 'GT7 could not read the offline save. Nothing was changed.';
@@ -321,7 +325,7 @@ SCREENS.next = () => {
         return savesLocked() ? lock(r, savesLocked()) : why ? blocked(r, why) : r;
     };
     const rows = [
-        item('ask', 'Ask me', n.asks ? 'GT7 shows a question when it starts: import your online career, or start a new one.' : n.live ? 'The online save broke off: its end is missing. GT7 does not offer it and starts a new career. The career in it stays as it is.' : 'There is no online career on this PS5 to ask about, so GT7 starts a new career.', '', () => post('ask-again')),
+        item('ask', 'Ask me', n.asks ? 'GT7 shows a question when it starts: import your online career, or start a new one.' : n.live ? notOffered(n.live) + ' GT7 does not offer it and starts a new career. The career in it stays as it is.' : 'There is no online career on this PS5 to ask about, so GT7 starts a new career.', '', () => post('ask-again')),
         item('import', 'Import my online career', esc([summary(n.live && n.live.career), 'GT7 does not ask. It is saved by itself soon after the start.'].filter(Boolean).join('. ')), n.why, () =>
             jobDialog('Looking at the online career', '/api/career/import-at-start', {uid: u.uid}, () => dialog('GT7 imports it at its next start', 'It is saved by itself soon after the start.', [['Start GT7', () => closeDialog(startGame), 'main'], ['Close', closeDialog]]))),
         item('new', 'New career', n.live ? `GT7 does not ask. The online career stays${n.asks ? ', and you can still import it later' : ''}.` : 'GT7 starts from zero.', '', () => post('new-career')),

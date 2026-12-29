@@ -27,6 +27,7 @@ TEXT text_made[] = "The PS5 made room for your backup.\n"
 GAME volatile CareerState state;
 typedef struct Record Record; /* one of GT7's save records: a C++ object */
 /* Virtual functions of a record, by offset in its vtable. */
+#define VERSION(r) ((uint16_t (*)(Record *))(*(void ***)(r))[0x18 / 8])(r) /* the one this GT7 writes */
 #define NAME(r) ((const char *(*)(Record *))(*(void ***)(r))[0x28 / 8])(r)
 #define KIND(r) ((int (*)(Record *))(*(void ***)(r))[0x30 / 8])(r) /* 0 in the online save, 2 has its own save */
 #define TAKE(r, body, size) ((char (*)(Record *, uint64_t *, const void *, uint64_t))(*(void ***)(r))[0x60 / 8])(r, &(uint64_t){0}, body, size)
@@ -276,6 +277,15 @@ static int ask(const char *text, const char *more, const char *first, const char
     }
     return -1;
 }
+/* Asks until a button is pressed: 1, 2 or -1, see above. */
+__attribute__((noinline)) static int choose(const char *text, const char *first, const char *second)
+{
+    int button;
+    state.step = CAREER_STEP_ASKING;
+    while (!(button = ask(text, 0, first, second)))
+        game_wait(300000);
+    return button;
+}
 /* Nothing is saved from here on. The payload closes the game; until then, or
  * when it is not running, the message stays. */
 __attribute__((noreturn)) static void stop(const char *text, const char *more)
@@ -299,94 +309,82 @@ static uint32_t read_online(Online *online, uint32_t all)
     state.all_records = 0;
     return read != 2 && !online_manager->file->error && own_files->work->error == NOT_THERE ? CAREER_ONLINE_NO_FILES : (uint32_t)read;
 }
-/* Driver, liveries and styles come from the online save at every start. The
- * list holds copies, a large livery file among them, so it is emptied then. */
-static void online_extras(Online *online)
-{
-    state.online = read_online(online, 0);
-    if (state.online == 2)
-        state.online = (uint32_t)online_apply(online);
-    online_forget(online);
-}
-
-/* Index + 1 of an online record that this GT7 has no room for, else 0: the
- * game's own reader skips such a record without an error. */
-static uint32_t too_large(void)
-{
-    uint32_t found = 0;
-    mutex_lock(online_manager->lock);
-    const OnlineFile *file = online_manager->file;
-    for (uint32_t i = 0; i < RECORDS && !found; i++)
-    {
-        Record *record = game_record(i);
-        if (!record || KIND(record))
-            continue;
-        const char *name = NAME(record);
-        uint64_t at = 0;
-        while (at + 12 <= file->size)
-        {
-            uint32_t size = *(const uint32_t *)(file->data + at);
-            const char *stored = (const char *)file->data + at + 4;
-            uint32_t k = 0;
-            if (!size)
-                break;
-            while (k < 8 && name[k] && name[k] == stored[k])
-                k++;
-            if (!name[k] && (k == 8 || !stored[k]))
-            {
-                if (size > SIZE(record))
-                    found = i + 1;
-                break;
-            }
-            at += size + 12ull;
-        }
-    }
-    mutex_unlock(online_manager->lock);
-    return found;
-}
-/* Did the online save break off? The rule of gt7_broken_off (career.c): the last
+/* What GT7's own reader does not say about the online save, as a number for
+ * CareerState.import, or 0.
+ * TOO_NEW: it has no room for a record, and skips it without an error.
+ * BROKEN: the save broke off, by the rule of gt7_broken_off (career.c): the last
  * record ends in 128 zeros or more, or the last one in front of driver and
  * styles, which offline play has put behind it. The game takes such a record. */
-static int broken_off(void)
+static uint32_t look(void)
 {
+    uint32_t large = 0, broken = 0;
     mutex_lock(online_manager->lock);
     const unsigned char *at = online_manager->file->data, *end = at + online_manager->file->size;
-    int broken = 0;
     while (end - at >= 12)
     {
         uint32_t size = *(const uint32_t *)at;
         uint64_t name = *(const uint64_t *)(at + 4), rest = name;
         unsigned char c;
+        if (!size)
+            break;
+        for (uint32_t i = 0; i < RECORDS; i++)
+        {
+            Record *record = game_record(i);
+            if (!record)
+                continue;
+            /* The one name with more than 8 letters is in no online save, and fits none. */
+            const char *letter = NAME(record);
+            uint64_t known = 0;
+            for (uint32_t bits = 0; *letter; bits += 8)
+                known |= (uint64_t)*letter++ << (bits & 63);
+            if (known == name && size > SIZE(record))
+                large = CAREER_IMPORT_TOO_NEW + i;
+        }
         while (c = (unsigned char)rest, (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')
             rest >>= 8;
-        if (!name || rest || !size || size >= 0x1000000 || size > end - at - 12)
+        if (!name || rest || size >= 0x1000000 || size > end - at - 12)
             break;
         at += size + 12;
         int left = 16; /* times eight zeros */
         while (size >= 128 && left && !((const uint64_t *)at)[-left])
             left--;
         if (!left)
-            broken = 1;
+            broken = CAREER_IMPORT_BROKEN;
         else if (name != DRIVER && name != STYLES)
             broken = 0;
     }
     mutex_unlock(online_manager->lock);
-    return broken;
+    return large ? large : broken;
 }
-/* A bit for each record that was read from the online save. A garage (version
- * 4) without a car is none: offline play once emptied such saves. */
-static uint64_t held(const Online *online)
+/* GT7's list from this node on: a bit for each record that was read from the
+ * online save. A garage (version 4) without a car is none: offline play once
+ * emptied such saves.
+ * newer: TOO_NEW with a record that a newer GT7 wrote. This GT7 does not look
+ * at the version: it reads such a record wrong and can crash. */
+static uint64_t held(const Node *node, uint32_t *newer)
 {
-    uint64_t found = 0;
-    for (int i = 0; i < RECORDS; i++)
+    if (node->nil)
+        return 0;
+    uint64_t found = held(node->left, newer) | held(node->right, newer);
+    uint32_t i = (uint32_t)node->index;
+    uint16_t version = __builtin_bswap16(*(const uint16_t *)(node->body + 4));
+    Record *record = game_record(i);
+    if (version > VERSION(record))
+        *newer = CAREER_IMPORT_TOO_NEW + i;
+    return i == GARAGE && version == 4 && !*(const uint16_t *)(node->body + 0x60) ? found : found | 1ull << i;
+}
+/* Driver, liveries and styles come from the online save at every start. The
+ * list holds copies, a large livery file among them, so it is emptied then. */
+static void online_extras(Online *online)
+{
+    uint32_t newer = 0;
+    state.online = read_online(online, 0);
+    if (state.online == 2)
     {
-        const Node *node = online->records->parent;
-        while (!node->nil && node->index != i)
-            node = node->index < i ? node->right : node->left;
-        if (!node->nil && (i != GARAGE || *(const uint16_t *)(node->body + 0x60) || *(const uint16_t *)(node->body + 4) != 0x0400))
-            found |= 1ull << i;
+        held(online->records->parent, &newer);
+        state.online = newer ? CAREER_ONLINE_NEWER : (uint32_t)online_apply(online);
     }
-    return found;
+    online_forget(online);
 }
 /* Is this user's bit set in one of the lists of CareerChoices? */
 __attribute__((noinline)) static int listed(uint32_t list)
@@ -419,10 +417,7 @@ static uint32_t save_gone(uint32_t load)
     }
     else if (load == CAREER_NOT_FOUND && listed(career_choices.had_users) && !state.answer)
     {
-        int button;
-        state.step = CAREER_STEP_ASKING;
-        while (!(button = ask(text_gone, 0, text_close, text_go_on)))
-            game_wait(300000);
+        int button = choose(text_gone, text_close, text_go_on);
         state.answer = button == 2 ? CAREER_ANSWER_GO_ON : CAREER_ANSWER_CLOSE;
         if (button != 2)
         {
@@ -451,43 +446,38 @@ int career_load(void)
     {
         if (load != CAREER_NOT_FOUND)
             stop(text_load_failed, text_closing);
-        uint32_t large = 0;
-        int broken = 0;
-        uint64_t records = 0, count = 0;
+        uint32_t result = 0, career = 0;
+        uint64_t count = 0, records = 0;
         state.step = CAREER_STEP_ONLINE;
         state.online = read_online(online, 1);
         state.online_ms = now();
         if (state.online == 2)
         {
             count = online->count;
-            large = too_large();
-            records = held(online);
-            broken = broken_off();
+            result = look();
+            career = result & CAREER_IMPORT_TOO_NEW; /* that could be the cars */
+            records = held(online->records->parent, &result);
+            career |= records >> GARAGE & 1;
         }
         if (listed(career_choices.import_users))
             state.answer = CAREER_ANSWER_IMPORT;
-        int offer = (large || records >> GARAGE & 1) && (!state.answer || state.answer == CAREER_ANSWER_GO_ON) && !listed(career_choices.new_users);
-        if (offer && broken)
-            state.import = CAREER_IMPORT_BROKEN;
-        else if (offer)
+        if (career && (!state.answer || state.answer == CAREER_ANSWER_GO_ON) && !listed(career_choices.new_users))
         {
-            int button;
-            state.step = CAREER_STEP_ASKING;
-            while (!(button = ask(text_ask, 0, text_import, text_new)))
-                game_wait(300000);
-            state.answer = button < 0 ? CAREER_ANSWER_NOT_SHOWN : (uint32_t)button;
-            state.answered_ms = now();
+            state.import = result;
+            if (!result)
+            {
+                int button = choose(text_ask, text_import, text_new);
+                state.answer = button < 0 ? CAREER_ANSWER_NOT_SHOWN : (uint32_t)button;
+                state.answered_ms = now();
+            }
         }
         if (state.answer == CAREER_ANSWER_IMPORT)
         {
-            uint32_t result = CAREER_IMPORT_TOO_NEW + large - 1;
-            records = CAREER_NEEDED & ~records;
+            uint64_t missing = CAREER_NEEDED & ~records;
             state.step = CAREER_STEP_IMPORTING;
-            if (broken)
-                result = CAREER_IMPORT_BROKEN;
-            else if (!large && records)
-                result = CAREER_IMPORT_MISSING + (uint32_t)__builtin_ctzll(records);
-            else if (!large)
+            if (!result && missing)
+                result = CAREER_IMPORT_MISSING + (uint32_t)__builtin_ctzll(missing);
+            else if (!result)
             {
                 result = (uint32_t)online_apply(online);
                 /* GT7 also says so for a list that was emptied in the meantime. */

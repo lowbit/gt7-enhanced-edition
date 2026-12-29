@@ -331,6 +331,30 @@ static int in(const char *const *names, size_t count, const char *name)
     return 0;
 }
 
+/* The versions that GT7 01.710.000 itself gives its records: what its record
+ * objects answer when they are asked (vtable +0x18), and what it writes. */
+static const struct
+{
+    char name[12];
+    int version;
+} own[] = {{"BRCRPLY", 1}, {"CARCOLIV", 2}, {"CARDICIV", 2}, {"CUSSTSIV", 1}, {"DATALOGGER", 2}, {"ETMTIV", 1}, {"EVTRECIV", 3},
+           {"FVTDCAL", 1}, {"GAMECTX", 24}, {"GMSTATS", 14}, {"GARAGE", 4}, {"INVITEIV", 3}, {"GIFTIV", 4}, {"LRDTINV", 1},
+           {"LCLRKG", 5}, {"LRTTINV", 1}, {"MLSTNACV", 1}, {"MISC", 3}, {"OPTION", 55}, {"PAINTIV", 1}, {"PPRECIV", 12},
+           {"PROGRESS", 27}, {"QSTARCIV", 1}, {"QUEST", 4}, {"RACEASST", 9}, {"RESID", 2}, {"SCAPES", 5}, {"STGDBK", 1},
+           {"STOCKPIV", 3}, {"DRIVERIV", 1}, {"DRFILEIV", 1}, {"LIVERYIV", 3}, {"STYLEIV", 1}, {"VCIV", 1}, {"WHEELIV", 1},
+           {"BCWLIV", 3}, {"LCWLIV", 3}, {"UCWLIV", 3}};
+
+void gt7_too_new(const gt7_records *r, char *out, size_t len)
+{
+    out[0] = 0;
+    for (size_t i = 0; i < sizeof(own) / sizeof(own[0]); i++)
+    {
+        const gt7_record *rec = gt7_find(r, own[i].name);
+        if (rec && rec->flag != GT7_EXTERNAL && gt7_record_version(rec) > own[i].version)
+            append_name(out, len, own[i].name);
+    }
+}
+
 void gt7_missing(const gt7_records *online, const gt7_records *offline, char *out, size_t len)
 {
     static const char *const needed[] = {"GARAGE", "PROGRESS", "QUEST", "GAMECTX", "GMSTATS", "EVTRECIV", "STGDBK"};

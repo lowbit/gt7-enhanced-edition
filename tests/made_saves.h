@@ -110,7 +110,7 @@ static bytes made_stats(const made_career *c, unsigned version)
 static bytes made_other(const char *magic, uint32_t seed, size_t size)
 {
     bytes b = {0};
-    body_header(&b, magic, 2, &seed);
+    body_header(&b, magic, 1, &seed); /* no record of this GT7 has an older one */
     put_noise(&b, &seed, size);
     return b;
 }

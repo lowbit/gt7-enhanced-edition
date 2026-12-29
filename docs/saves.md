@@ -15,6 +15,9 @@ When you start GT7 without an offline save and the online save holds a career, G
   before that, it asks again.
 - **New career** is remembered for that user and not asked again. You can still import later on the page.
 - An online save that is not complete is not imported, and GT7 says so.
+- An online save that a newer GT7 wrote (1.72 or later) is not offered: GT7 1.71 cannot read it and would crash. GT7 starts
+  a new career, and a notification says why. The career in that save stays as it is. If you had chosen the import on the
+  page before, GT7 closes once, and the next start begins a new career.
 - An online save that broke off, so that its end is missing, is not offered: GT7 starts a new career, and a notification says
   why. The career in that save stays as it is, and playing offline does not make it whole. Look at **Go back to the online
   save** first: when it says "Comes back: first copy", GT7 EE has a whole copy of its own. Or add a whole copy of the save
@@ -28,8 +31,8 @@ You can also decide before the start: **Save Data**, **At the next start** on th
 career* and *New career*.
 
 With both answers the online career stays in the online save as it is. Offline play only changes two records there, driver
-and styles, and uses the same liveries. When these cannot be read at a start, GT7 goes on without them, and nothing is
-written over them until the next start. The payload still copies the save once for every user before anything else. Wait
+and styles, and uses the same liveries. When these cannot be read at a start, or a newer GT7 wrote them in a form that 1.71 does not
+know, GT7 goes on without them, and nothing is written over them until the next start. The payload still copies the save once for every user before anything else. Wait
 for "GT7 EE is ready" before you start GT7. The copy is kept in `/data/gt7-ee/career/online-original/`.
 
 Use another save tool only after a restart of the PS5 without GT7 EE loaded (take it out of the autoload first): on a PS5
@@ -42,8 +45,9 @@ that user, which is backed up first. **Undo the import** brings it back, without
 
 - The new save is built in a copy, read back and checked, and only then takes the place of the old one in one step. If the
   payload or the console stops halfway, the old save is still there.
-- An online save that is not complete, that broke off, or that comes from a newer GT7 than the offline career, is refused,
-  with the reason.
+- An online save that is not complete, that broke off, or that comes from a newer GT7, is refused, with the reason. That
+  is a GT7 newer than 1.71, or one newer than the offline career: after the import of an older save start GT7 once and play
+  until the world map opens.
 - Before you hold the button, the page says whose career is replaced, by which save, and how many cars there are now and
   will be then.
 - With **Phone or PC** you can add an online save you copied off this console earlier (`sdimg_sce_sdmemory`). It belongs to

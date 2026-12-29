@@ -866,6 +866,15 @@ static void test_incomplete(void)
     CHECK(image_hash(OFFLINE) == old_hash && !count_kind(BACKUP_IMPORT));
 }
 
+static void set_version(bytes *b, const char *name, unsigned version, size_t body)
+{
+    uint8_t *at = b->data;
+    while (memcmp(at, name, strlen(name) < 8 ? strlen(name) + 1 : 8))
+        at++;
+    at[body + 4] = (uint8_t)(version >> 8);
+    at[body + 5] = (uint8_t)version;
+}
+
 static int import_next(void)
 {
     CareerChoices c;
@@ -1685,6 +1694,67 @@ static void put_broken_offline(const char *path, const char *name, long from)
     write_image(path, "gt7save.bin", b.data, b.len);
     free(b.data);
 }
+
+/* Written by a GT7 newer than 1.71: no way leads into this one, with an offline career or without. */
+static void test_too_new(void)
+{
+    /* The version that 1.71 gives them. */
+    static const struct
+    {
+        const char *name;
+        unsigned version;
+    } own[] = {{"GAMECTX", 24}, {"GMSTATS", 14}, {"PROGRESS", 27}, {"GARAGE", 4}, {"DRIVERIV", 1}};
+    char list[512];
+    gt7_records r;
+    phase = "online save of a newer GT7";
+    for (unsigned i = 0; i < 2 * sizeof(own) / sizeof(own[0]); i++)
+    {
+        const char *name = own[i / 2].name;
+        unsigned version = own[i / 2].version + i % 2;
+        fault_at = (int)i;
+        bytes b = made_memory(&online_career, 1);
+        set_version(&b, name, version, 8);
+        gt7_parse_memory(b.data, b.len, NULL, &r);
+        gt7_too_new(&r, list, sizeof(list));
+        CHECK(!strcmp(list, i % 2 ? name : ""));
+        gt7_records_free(&r);
+        fresh_root();
+        write_online(ONLINE, &b);
+        free(b.data);
+        shell("cp " ONLINE " build/saves-test/first");
+        CHECK(!unlink(OFFLINE));
+        char *said = scanned();
+        snprintf(list, sizeof(list), "\"tooNew\":\"%s\"", i % 2 ? name : "");
+        CHECK(strstr(said, list) && strstr(said, "\"hasCareer\":true"));
+        free(said);
+        if (!(i % 2))
+        {
+            CHECK(!do_next() && import_next());
+            continue;
+        }
+        CHECK(do_next() == -1 && strstr(err, "newer version of GT7 than 1.71") && strstr(err, name) && !import_next());
+        CHECK(same(ONLINE, "build/saves-test/first") && same(ONLINE, KEPT)); /* kept as it is, for the way back */
+        /* The offline career has the same new version: still nothing for this GT7. */
+        fresh_root();
+        shell("cp build/saves-test/first " ONLINE);
+        bytes offline = made_offline(&offline_career);
+        set_version(&offline, name, version, 32);
+        write_image(OFFLINE, "gt7save.bin", offline.data, offline.len);
+        free(offline.data);
+        uint64_t before = image_hash(OFFLINE);
+        CHECK(do_move() == -1 && strstr(err, "newer version of GT7 than 1.71") && strstr(err, name));
+        CHECK(image_hash(OFFLINE) == before && !count_kind(BACKUP_IMPORT) && same(ONLINE, "build/saves-test/first"));
+        /* Such a backup does not come back. */
+        CHECK(!do_backup());
+        backup_list l;
+        CHECK(!backup_list_read(UID, &l) && l.count == 1);
+        snprintf(restore_id, sizeof(restore_id), "%s", l.items[0].id);
+        backup_list_free(&l);
+        CHECK(do_restore() == -1 && strstr(err, "This backup is from a newer version of GT7 than 1.71") && image_hash(OFFLINE) == before && !count_kind(BACKUP_RESTORE));
+    }
+    fault_at = 0;
+}
+
 static void test_broken_off(void)
 {
     static const char *const records[] = {"GARAGE", "STGDBK", "CARCOLIV"}; /* behind the last one nothing important is missing */
@@ -2487,6 +2557,7 @@ int main(void)
     test_start_anyway();
     test_import_next();
     test_broken_off();
+    test_too_new();
     test_go_back();
     test_go_back_interrupted();
     test_gone();
